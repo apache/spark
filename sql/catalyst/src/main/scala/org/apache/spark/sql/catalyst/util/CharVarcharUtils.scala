@@ -65,14 +65,16 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     removeUnionMergeMetadataInType(schema).asInstanceOf[StructType]
 
   private def removeUnionMergeMetadataInType(dt: DataType): DataType = dt match {
-    case s: StructType =>
-      val fields = s.fields.map { f =>
+    case StructLike(oldFields) =>
+      val fields = oldFields.map { f =>
         f.copy(dataType = removeUnionMergeMetadataInType(f.dataType),
           metadata = removeUnionMergeMetadata(f.metadata))
       }
-      if (fields.zip(s.fields).forall { case (n, o) =>
+      if (fields.zip(oldFields).forall { case (n, o) =>
           (n.dataType eq o.dataType) && (n.metadata eq o.metadata) }) {
-        s
+        dt
+      } else if (dt.isInstanceOf[SqlObjectType]) {
+        SqlObjectType(fields)
       } else {
         StructType(fields)
       }
@@ -208,6 +210,12 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
             field.copy(dataType = recur(field.dataType, struct(i).dataType))
           }
         })
+      case (SqlObjectType(fields), obj: SqlObjectType) =>
+        SqlObjectType(fields.map { field =>
+          obj.getFieldIndex(field.name).fold(field) { i =>
+            field.copy(dataType = recur(field.dataType, obj.fields(i).dataType))
+          }
+        })
       case (a: ArrayType, d: ArrayType) =>
         a.copy(elementType = recur(a.elementType, d.elementType))
       case (m: MapType, d: MapType) =>
@@ -228,6 +236,10 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       StructType(fields.map { field =>
         field.copy(dataType = replaceCharWithVarchar(field.dataType))
       })
+    case SqlObjectType(fields) =>
+      SqlObjectType(fields.map { field =>
+        field.copy(dataType = replaceCharWithVarchar(field.dataType))
+      })
     case c: CharType => VarcharType(c.length, c.collation)
     case _ => dt
   }
@@ -237,17 +249,17 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
    * warning message if it has char or varchar types
    */
   def replaceCharVarcharWithStringForCast(dt: DataType): DataType = {
-    // standardSemantics takes precedence over legacy charVarcharAsString.
-    if (SQLConf.get.charVarcharAsString && !SQLConf.get.charVarcharStandardSemantics) {
-      replaceCharVarcharWithString(dt)
-    } else if (hasCharVarchar(dt) && !SQLConf.get.charVarcharFirstClassTypes) {
-      logWarning(log"The Spark cast operator does not support char/varchar type and simply treats" +
-        log" them as string type. Please use string type directly to avoid confusion. Otherwise," +
-        log" you can set ${MDC(CONFIG, SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key)} " +
-        log"to true, so that Spark treat them as string type as same as Spark 3.0 and earlier")
-      replaceCharVarcharWithString(dt)
-    } else {
+    // First-class CHAR/VARCHAR types take precedence over legacy charVarcharAsString.
+    if (SQLConf.get.charVarcharFirstClassTypes || !hasCharVarchar(dt)) {
       dt
+    } else {
+      if (!SQLConf.get.charVarcharAsString) {
+        logWarning(log"The Spark cast operator does not support char/varchar type and simply " +
+          log"treats them as string type. Please use string type directly to avoid confusion. " +
+          log"Otherwise, you can set ${MDC(CONFIG, SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key)} " +
+          log"to true, so that Spark treat them as string type as same as Spark 3.0 and earlier")
+      }
+      replaceCharVarcharWithStringAlways(dt)
     }
   }
 
@@ -317,7 +329,7 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
 
   /** Parses a type string that was stored in the metadata of a column. */
   private[sql] def parseRawType(raw: String): DataType = {
-    StoredSqlText.withStoredText(CatalystSqlParser.parseDataType(raw))
+    StoredSqlText.withColumnType(CatalystSqlParser.parseDataType(raw))
   }
 
   // `catalogString` leaves struct field names (as Hive expects) and object field names unquoted,
@@ -369,14 +381,15 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           case c: CharType if c.toStringType == s => c
           case v: VarcharType if v.toStringType == s => v
         }.getOrElse(s)
-      case StructType(fields) =>
-        lazy val rawFields = rawType.collect { case StructType(fs) => fs }
-        StructType(fields.zipWithIndex.map { case (field, i) =>
+      case StructLike(fields) =>
+        lazy val rawFields = rawType.collect { case StructLike(fs) => fs }
+        val restored = fields.zipWithIndex.map { case (field, i) =>
           val fieldType = restore(field.dataType, getRawType(field.dataType, field.metadata)
             .orElse(rawFields.flatMap(_.lift(i)).filter(_.name == field.name).map(_.dataType)))
           field.copy(dataType = fieldType,
             metadata = field.metadata.withKeyRemoved(CHAR_VARCHAR_TYPE_STRING_METADATA_KEY))
-        })
+        }
+        if (dt.isInstanceOf[SqlObjectType]) SqlObjectType(restored) else StructType(restored)
       case a: ArrayType =>
         a.copy(elementType = restore(a.elementType,
           rawType.collect { case r: ArrayType => r.elementType }))
@@ -397,7 +410,63 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   // left alone.
   private def quoteRawFieldNames(dataType: => DataType, raw: String): String = {
     if (!raw.contains("struct<") && !raw.contains("object<")) return raw
-    val dt = dataType
+    respellRawType(
+      dataType, raw, _.typeName, _.typeName, QuotingUtils.quoteIdentifier, (_, token) => token)
+      .getOrElse(raw)
+  }
+
+  /**
+   * Writes "struct" for each OBJECT in the type string `raw` of a column or field of type
+   * `dataType`, and corrects the string types in it (see `currentStringType`). Returns None if
+   * `raw` does not match the structure of `dataType`, as `respellRawType` checks it. See
+   * [[ObjectTypeEncoding]].
+   */
+  private[util] def replaceObjectInRawType(dataType: DataType, raw: String): Option[String] =
+    respellRawType(
+      dataType, raw, _.typeName, _ => "struct", identity[String], currentStringType)
+
+  /**
+   * The inverse of [[replaceObjectInRawType]]. `dataType` has the OBJECTs. Also accepts a type
+   * string that has them already.
+   */
+  private[util] def restoreObjectInRawType(dataType: DataType, raw: String): Option[String] =
+    respellRawType(
+      dataType, raw, _ => "struct", _.typeName, identity[String], currentStringType)
+      .orElse(respellRawType(
+        dataType, raw, _.typeName, _.typeName, identity[String], currentStringType))
+
+  /**
+   * The type that a type string should have for `dt`, where it now has `token`. A CHAR or VARCHAR
+   * in the type is up to date. A STRING can stand for a CHAR or VARCHAR of the same collation that
+   * only the type string declares.
+   */
+  private def currentStringType(dt: StringType, token: String): String = {
+    def hasSameCollation: Boolean = parseRawType(token) match {
+      case s: StringType => s.collationId == dt.collationId
+      case _ => false
+    }
+    val declaresString = Seq("string", "char(", "varchar(").exists(token.startsWith)
+    // Most strings are up to date, so do not parse the type's own spelling.
+    val keep = token == dt.catalogString ||
+      (!hasCharVarchar(dt) && declaresString && hasSameCollation)
+    if (keep) token else dt.catalogString
+  }
+
+  /**
+   * Rewrites the type string `raw`, which is the `catalogString` of `dt` except for the types at
+   * the positions of STRING, CHAR and VARCHAR: there, any text up to the next ',' or '>' is
+   * accepted, because the string can declare a CHAR or VARCHAR where `dt` has STRING. `from` and
+   * `to` give the name of a STRUCT or OBJECT type in `raw` and in the result, `fieldName` rewrites
+   * the field names, and `stringType` rewrites the text at the positions above. Returns None if
+   * the nesting, the field names or the other types of `raw` do not match `dt`.
+   */
+  private def respellRawType(
+      dt: DataType,
+      raw: String,
+      from: DataType => String,
+      to: DataType => String,
+      fieldName: String => String,
+      stringType: (StringType, String) => String): Option[String] = {
     val result = new java.lang.StringBuilder(raw.length)
     var pos = 0
     def take(token: String, spelling: String): Boolean = {
@@ -409,24 +478,23 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     def copy(token: String): Boolean = take(token, token)
     def visit(t: DataType): Boolean = t match {
       case StructLike(fields) =>
-        copy(t.typeName + "<") && fields.indices.forall { i =>
+        take(from(t) + "<", to(t) + "<") && fields.indices.forall { i =>
           val field = fields(i)
           (i == 0 || copy(",")) &&
-            take(field.name + ":", QuotingUtils.quoteIdentifier(field.name) + ":") &&
+            take(field.name + ":", fieldName(field.name) + ":") &&
             visit(field.dataType)
         } && copy(">")
       case ArrayType(et, _) => copy("array<") && visit(et) && copy(">")
       case MapType(kt, vt, _) => copy("map<") && visit(kt) && copy(",") && visit(vt) && copy(">")
       case u: UserDefinedType[_] => visit(u.sqlType)
-      case _: StringType =>
-        // The annotation can have CHAR(n) or VARCHAR(n) where the physical type is STRING.
+      case s: StringType =>
         val start = pos
         while (pos < raw.length && raw(pos) != ',' && raw(pos) != '>') pos += 1
-        result.append(raw, start, pos)
+        result.append(stringType(s, raw.substring(start, pos)))
         pos > start
       case other => copy(other.catalogString)
     }
-    if (visit(dt) && pos == raw.length) result.toString else raw
+    if (visit(dt) && pos == raw.length) Some(result.toString) else None
   }
 
   /**
@@ -631,9 +699,9 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           stringArg :: Literal(v.length) :: Nil,
           returnNullable = false)
 
-      case StructType(fields) =>
+      case StructLike(fields) =>
         val inputFields = expr.dataType match {
-          case st: StructType if trustNestedNotNull && st.length == fields.length => Some(st.fields)
+          case StructLike(fs) if trustNestedNotNull && fs.length == fields.length => Some(fs)
           case _ => None
         }
         // The fields of the rebuilt struct are only evaluated where `expr` is not NULL, so a field
@@ -663,7 +731,8 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           })
           // A struct that is known not to be NULL here needs no NULL guard of its own, which also
           // keeps it a plain named_struct that extracts of its fields fold through.
-          if (knownNotNull) struct else nullSafeRebuiltStruct(expr, struct)
+          val rebuilt = withObjectTypeOf(expr, struct)
+          if (knownNotNull) rebuilt else nullSafeRebuiltStruct(expr, rebuilt)
         }
 
       case ArrayType(et, containsNull) =>
@@ -691,12 +760,20 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
     }
   }
 
+  /** Turns the struct rebuilt from the fields of `expr` into an OBJECT if `expr` is one. */
+  private def withObjectTypeOf(expr: Expression, struct: CreateNamedStruct): Expression = {
+    expr.dataType match {
+      case SqlObjectType(fields) => StructToObject(struct, fields.map(_.metadata).toSeq)
+      case _ => struct
+    }
+  }
+
   /**
-   * Guard a rebuilt named_struct so a NULL input stays NULL. Use CaseWhen rather than If:
+   * Guard a rebuilt struct or OBJECT so a NULL input stays NULL. Use CaseWhen rather than If:
    * CollationTypeCoercion rewrites If (no same-type skip) and can widen VARCHAR collations
    * inside the struct to unbounded STRING. CaseWhen skips that when the branches already match.
    */
-  private def nullSafeRebuiltStruct(expr: Expression, struct: CreateNamedStruct): Expression = {
+  private def nullSafeRebuiltStruct(expr: Expression, struct: Expression): Expression = {
     if (expr.nullable) {
       CaseWhen(Seq((IsNull(expr), Literal(null, struct.dataType))), Some(struct))
     } else {
@@ -735,6 +812,11 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   private def withNullabilityOf(dt: DataType, like: DataType): DataType = (dt, like) match {
     case (StructType(fields), StructType(likeFields)) if fields.length == likeFields.length =>
       StructType(fields.zip(likeFields).map { case (f, l) =>
+        f.copy(dataType = withNullabilityOf(f.dataType, l.dataType), nullable = l.nullable)
+      })
+    case (SqlObjectType(fields), SqlObjectType(likeFields))
+        if fields.length == likeFields.length =>
+      SqlObjectType(fields.zip(likeFields).map { case (f, l) =>
         f.copy(dataType = withNullabilityOf(f.dataType, l.dataType), nullable = l.nullable)
       })
     case (ArrayType(et, _), ArrayType(likeEt, likeContainsNull)) =>
@@ -860,21 +942,37 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       attrs
     } else {
       val typeWithTargetCharLength = rawTypes.map(_.get).reduce(typeWithWiderCharLength)
+      val trustNestedNotNull = trustsNestedNotNull(SQLConf.get)
       attrs.zip(rawTypes.map(_.get)).map { case (attr, rawType) =>
-        padCharToTargetLength(attr, rawType, typeWithTargetCharLength, alwaysPad).getOrElse(attr)
+        padCharToTargetLength(
+          attr, rawType, typeWithTargetCharLength, alwaysPad, trustNestedNotNull).getOrElse(attr)
       }
     }
   }
 
+  /**
+   * The type whose CHAR lengths both types are padded to, or `NullType`, also nested, where there
+   * is nothing to pad. This includes types that cannot be compared: `CheckAnalysis` rejects them
+   * later, and unless only nested types differ, the error names what the user wrote. The result is
+   * combined with the type of the next value of an IN list, so an OBJECT has to stay an OBJECT
+   * with the same names.
+   */
   private def typeWithWiderCharLength(type1: DataType, type2: DataType): DataType = {
+    def widerFields(
+        fields1: Array[StructField],
+        fields2: Array[StructField]): Array[StructField] = {
+      fields1.zip(fields2).map { case (left, right) =>
+        StructField(left.name, typeWithWiderCharLength(left.dataType, right.dataType))
+      }
+    }
     (type1, type2) match {
       case (c1: CharType, c2: CharType) =>
         CharType(math.max(c1.length, c2.length), c1.collation)
-      case (StructType(fields1), StructType(fields2)) =>
-        assert(fields1.length == fields2.length)
-        StructType(fields1.zip(fields2).map { case (left, right) =>
-          StructField("", typeWithWiderCharLength(left.dataType, right.dataType))
-        })
+      case (StructType(fields1), StructType(fields2)) if fields1.length == fields2.length =>
+        StructType(widerFields(fields1, fields2))
+      case (SqlObjectType(fields1), SqlObjectType(fields2))
+          if Cast.haveSameNamesInOrder(fields1, fields2, SQLConf.get.caseSensitiveAnalysis) =>
+        SqlObjectType(widerFields(fields1, fields2))
       case (ArrayType(et1, _), ArrayType(et2, _)) =>
         ArrayType(typeWithWiderCharLength(et1, et2))
       case _ => NullType
@@ -885,13 +983,23 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
       expr: Expression,
       rawType: DataType,
       typeWithTargetCharLength: DataType,
-      alwaysPad: Boolean): Option[Expression] = {
+      alwaysPad: Boolean,
+      trustNestedNotNull: Boolean): Option[Expression] = {
     (rawType, typeWithTargetCharLength) match {
       case (c: CharType, t: CharType) if alwaysPad || t.length > c.length =>
         Some(createStringRPad(expr, Literal(t.length)))
 
-      case (StructType(fields), StructType(targets)) =>
+      case (StructLike(fields), StructLike(targets)) =>
         assert(fields.length == targets.length)
+        // The raw type does not record NOT NULL. The fields of the rebuilt struct are only
+        // evaluated where `expr` is not NULL, so a field that its type declares NOT NULL is not
+        // NULL there. This is only trusted while `trustNestedNotNull` holds: otherwise a write
+        // does not check a nested NOT NULL, so the field can be NULL.
+        val knownNotNull = expr.dataType match {
+          case StructLike(fs) if trustNestedNotNull && fs.length == fields.length =>
+            fs.map(!_.nullable)
+          case _ => Array.fill(fields.length)(false)
+        }
         var i = 0
         var needPadding = false
         val createStructExprs = mutable.ArrayBuffer.empty[Expression]
@@ -899,12 +1007,14 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           val field = fields(i)
           val fieldExpr = GetStructField(expr, i, Some(field.name))
           val padded = padCharToTargetLength(
-            fieldExpr, field.dataType, targets(i).dataType, alwaysPad)
+            fieldExpr, field.dataType, targets(i).dataType, alwaysPad, trustNestedNotNull)
           // Accumulate: any single field needing padding means the struct must be rebuilt,
           // otherwise the padding computed for earlier fields would be discarded.
           needPadding |= padded.isDefined
           createStructExprs += Literal(field.name)
-          createStructExprs += padded.getOrElse(fieldExpr)
+          val value = padded.getOrElse(fieldExpr)
+          createStructExprs +=
+            (if (knownNotNull(i) && value.nullable) KnownNotNull(value) else value)
           i += 1
         }
         if (needPadding) {
@@ -913,14 +1023,20 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
           // GetStructField on a NULL struct yields NULL fields, which CreateNamedStruct would
           // turn into a non-NULL struct of NULLs. Guard it the same way the scan-side rewrite
           // in processStringForCharVarchar does.
-          Some(nullSafeRebuiltStruct(expr, struct))
+          Some(nullSafeRebuiltStruct(expr, withObjectTypeOf(expr, struct)))
         } else {
           None
         }
 
       case (ArrayType(et, containsNull), ArrayType(target, _)) =>
-        val param = NamedLambdaVariable("x", replaceCharVarcharWithString(et), containsNull)
-        padCharToTargetLength(param, et, target, alwaysPad).map { padded =>
+        val elementType = replaceCharVarcharWithString(et)
+        // As above, the nullability comes from the type of `expr` if it is trusted.
+        val param = expr.dataType match {
+          case ArrayType(inputType, inputContainsNull) if trustNestedNotNull =>
+            NamedLambdaVariable("x", withNullabilityOf(elementType, inputType), inputContainsNull)
+          case _ => NamedLambdaVariable("x", elementType, containsNull)
+        }
+        padCharToTargetLength(param, et, target, alwaysPad, trustNestedNotNull).map { padded =>
           val func = LambdaFunction(padded, Seq(param))
           ArrayTransform(expr, func)
         }

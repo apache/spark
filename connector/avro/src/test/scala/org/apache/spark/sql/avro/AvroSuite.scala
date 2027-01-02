@@ -4025,6 +4025,60 @@ abstract class AvroSuite
     }
   }
 
+  test("SPARK-63483: attribute names that Avro does not support") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        Seq("STRUCT", "OBJECT").foreach { rowType =>
+          val e = intercept[AnalysisException] {
+            sql(s"CREATE TABLE t (o $rowType<`a b`: INT>) USING avro")
+          }
+          assert(e.getCondition === "INVALID_COLUMN_NAME_AS_PATH", rowType)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: an Avro union as an OBJECT") {
+    val avroSchema =
+      """{"type": "record", "name": "r", "fields": [
+        |  {"name": "u", "type": ["null", "int", "string"]}]}""".stripMargin
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq("STRUCT<member0: INT, member1: STRING>", "OBJECT<member0 INT, member1 STRING>").foreach {
+        rowType =>
+          withTempPath { dir =>
+            val path = dir.getCanonicalPath
+            sql(s"SELECT CAST(col1 AS $rowType) AS u FROM VALUES " +
+              "(named_struct('member0', 1, 'member1', CAST(NULL AS STRING))), " +
+              "(named_struct('member0', NULL, 'member1', 'x')), (NULL)")
+              .write.format("avro").option("avroSchema", avroSchema).save(path)
+            val df = spark.read.schema(s"u $rowType").format("avro").load(path)
+            checkAnswer(df, Seq(Row(Row(1, null)), Row(Row(null, "x")), Row(null)))
+          }
+      }
+    }
+  }
+
+  test("SPARK-63483: OBJECT columns of an Avro table") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t", "t2") {
+        sql("CREATE TABLE t (id INT, o OBJECT<a INT, n ARRAY<OBJECT<b STRING>>>) USING avro")
+        sql("INSERT INTO t VALUES " +
+          "(1, object('a', 1, 'n', array(object('b', 'x'), NULL))), (2, NULL)")
+        val rows = Seq(Row(1, Row(1, Seq(Row("x"), null))), Row(2, null))
+        checkAnswer(sql("SELECT * FROM t"), rows)
+        checkAnswer(sql("SELECT o.n[0].b FROM t WHERE o.a = 1"), Row("x"))
+        sql("CREATE TABLE t2 USING avro AS SELECT * FROM t")
+        checkAnswer(sql("SELECT * FROM t2"), rows)
+        assert(spark.table("t2").schema("o").dataType === spark.table("t").schema("o").dataType)
+      }
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        sql("SELECT object('a', 1) AS o").write.format("avro").save(path)
+        checkAnswer(spark.read.schema("o OBJECT<a INT>").format("avro").load(path), Row(Row(1)))
+      }
+    }
+  }
+
   test("SPARK-58814: Avro infers nested CHAR/VARCHAR schema and values") {
     withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
       withTempPath { dir =>
@@ -4198,6 +4252,30 @@ class AvroV2Suite extends AvroSuite with ExplainSuiteHelper {
     super
       .sparkConf
       .set(SQLConf.USE_V1_SOURCE_LIST, "")
+
+  test("SPARK-62609: Avro V2 keeps null checks but skips UUID UDT comparisons") {
+    import org.apache.spark.sql.catalyst.expressions.UuidAsStringTestUDT
+    import org.apache.spark.sql.execution.datasources.InMemoryFileIndex
+    import org.apache.spark.sql.util.CaseInsensitiveStringMap
+    import org.apache.spark.sql.v2.avro.AvroScanBuilder
+
+    val schema = new StructType().add("id", new UuidAsStringTestUDT).add("n", IntegerType)
+    val index = new InMemoryFileIndex(spark, Seq.empty, Map.empty, Some(schema))
+    val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+    val eq = sources.EqualTo("id", id)
+    val in = sources.In("id", Array[Any](id))
+    val nulls = sources.Or(sources.IsNull("id"), sources.IsNotNull("n"))
+    val mixed = sources.Or(eq, sources.IsNull("n"))
+    for (enabled <- Seq("false", "true")) {
+      withSQLConf(
+          SQLConf.UUID_TYPE_ENABLED.key -> enabled,
+          SQLConf.AVRO_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+        val options = CaseInsensitiveStringMap.empty()
+        val builder = AvroScanBuilder(spark, index, schema, schema, options)
+        assert(builder.pushDataFilters(Array(eq, in, nulls, mixed)).toSeq == Seq(nulls))
+      }
+    }
+  }
 
   test("SPARK-59108: two positional reads of different columns share one widened scan") {
     // SPARK-57205 withheld SCAN_MERGING from AvroTable under this option, so the two subqueries

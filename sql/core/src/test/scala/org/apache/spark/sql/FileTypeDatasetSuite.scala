@@ -127,25 +127,62 @@ class FileTypeDatasetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
-  test("a FILE nested in another type does not cast to STRING") {
-    val df = Seq(FileRecord(1, f2, Seq(f2))).toDF()
+  test("a FILE nested in another type casts to STRING by reading the file") {
+    // A directory that does not exist on any host, so that the result does not depend on one.
+    val missing = new FileRef("file:///no/such/dir/b.txt", null, null, null, null)
+    val df = Seq(FileRecord(1, missing, Seq(missing))).toDF()
     Seq("true", "false").foreach { ansi =>
-      withSQLConf(SQLConf.ANSI_ENABLED.key -> ansi) {
-        Seq(
-          ("files", "files", "\"ARRAY<FILE>\""),
-          ("named_struct('f', file)", "named_struct(f, file)", "\"STRUCT<f: FILE>\"")
-        ).foreach { case (expr, exprSql, srcType) =>
-          val cast = s"CAST($expr AS STRING)"
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> ansi,
+          SQLConf.LEGACY_COMPLEX_TYPES_TO_STRING.key -> "false") {
+        // FileTypeContentSuite reads files that exist.
+        Seq("files", "named_struct('f', file)").foreach { expr =>
           checkError(
-            exception = intercept[AnalysisException](df.selectExpr(cast).collect()),
-            condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
-            parameters = Map(
-              "sqlExpr" -> s"\"CAST($exprSql AS STRING)\"",
-              "srcType" -> srcType,
-              "targetType" -> "\"STRING\""),
-            context = ExpectedContext(fragment = cast, start = 0, stop = cast.length - 1))
+            exception = intercept[SparkRuntimeException](
+              df.selectExpr(s"CAST($expr AS STRING)").collect()),
+            condition = "LOAD_FILE_ERROR.FILE_NOT_EXISTS",
+            sqlState = Some("22KD1"),
+            parameters = Map("path" -> missing.uri))
         }
+        checkAnswer(
+          df.selectExpr("TRY_CAST(files AS STRING)", "TRY_CAST(named_struct('f', file) AS STRING)"),
+          Row("[null]", "{null}"))
+        // A nested FILE still casts to no other type than FILE, BINARY and STRING.
+        val cast = "CAST(files AS ARRAY<INT>)"
+        checkError(
+          exception = intercept[AnalysisException](df.selectExpr(cast).collect()),
+          condition = "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION",
+          parameters = Map(
+            "sqlExpr" -> "\"files\"",
+            "srcType" -> "\"ARRAY<FILE>\"",
+            "targetType" -> "\"ARRAY<INT>\""),
+          context = ExpectedContext(fragment = cast, start = 0, stop = cast.length - 1))
       }
+    }
+  }
+
+  test("nested FILE casts respect nullability added by an outer join") {
+    val files = Seq(FileRecord(1, f1, Nil)).toDF().select($"id", $"file")
+    val right = files.select($"id", org.apache.spark.sql.functions.struct($"file").as("s"))
+    assert(!right.schema("s").nullable)
+    val ids = Seq(2).toDF("id")
+    val joined = ids.join(right, ids("id") === right("id"), "left_outer")
+    val source = right("s")
+
+    Seq("true" -> "CODEGEN_ONLY", "false" -> "NO_CODEGEN").foreach {
+      case (codegen, factory) =>
+        withSQLConf(
+            SQLConf.FILE_TYPE_ENABLED.key -> "true",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+            SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+            SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> codegen,
+            SQLConf.CODEGEN_FACTORY_MODE.key -> factory) {
+          val casts = joined.select(
+            source.cast("string"), source.cast("struct<file: string>"))
+          checkAnswer(casts, Row(null, null))
+          checkAnswer(
+            joined.filter(source.cast("struct<file: string>").isNull).select(ids("id")), Row(2))
+        }
     }
   }
 

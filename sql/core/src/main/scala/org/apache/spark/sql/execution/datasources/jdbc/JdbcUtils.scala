@@ -1339,6 +1339,23 @@ object JdbcUtils extends Logging with SQLConfHelper {
     try f finally scopedLegacyIntegralCastPushdown.set(old)
   }
 
+  private val scopedLegacyBooleanInPushdown = new ThreadLocal[Option[Boolean]] {
+    override def initialValue: Option[Boolean] = None
+  }
+
+  // Whether SQL Server gets boolean literals in IN as (1 = 1) and (1 = 0). Inside
+  // `withLegacyBooleanInPushdown`, the value of the options passed there instead of the conf.
+  private[sql] def legacyBooleanInPushdown: Boolean =
+    scopedLegacyBooleanInPushdown.get.getOrElse(conf.legacyMsSqlServerBooleanInPushdownEnabled)
+
+  // Tasks compile pushed predicates under the value pushdown used, so none drops out of the
+  // WHERE clause.
+  private[sql] def withLegacyBooleanInPushdown[T](options: JDBCOptions)(f: => T): T = {
+    val old = scopedLegacyBooleanInPushdown.get
+    scopedLegacyBooleanInPushdown.set(Some(options.legacyBooleanInPushdown))
+    try f finally scopedLegacyBooleanInPushdown.set(old)
+  }
+
   private case class TimestampPushdown(legacySessionZoneLiteral: Boolean, wallClockCasts: Boolean)
 
   private val scopedTimestampPushdown = new ThreadLocal[Option[TimestampPushdown]] {

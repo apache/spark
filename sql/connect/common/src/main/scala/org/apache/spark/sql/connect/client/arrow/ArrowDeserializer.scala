@@ -341,7 +341,8 @@ object ArrowDeserializers {
           }
         }
 
-      case (r @ RowEncoder(fields), StructVectors(struct, vectors)) =>
+      case (r: BaseRowEncoder, StructVectors(struct, vectors)) if r != UnboundRowEncoder =>
+        val fields = r.fields
         // Row allows duplicate column names, so bind by position rather than by name.
         if (fields.length > vectors.length) {
           throw new SparkRuntimeException(
@@ -432,7 +433,7 @@ object ArrowDeserializers {
           override def get(i: Int): Any = codec.decode(deserializer.get(i))
         }
 
-      case (CalendarIntervalEncoder | UuidEncoder | _: UDTEncoder[_] | _: ObjectRowEncoder, _) =>
+      case (CalendarIntervalEncoder | UuidEncoder | _: UDTEncoder[_], _) =>
         throw ExecutionErrors.unsupportedDataTypeError(encoder.dataType)
 
       case _ =>

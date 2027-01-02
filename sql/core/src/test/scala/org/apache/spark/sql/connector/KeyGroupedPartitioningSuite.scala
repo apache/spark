@@ -24,7 +24,7 @@ import scala.collection.immutable.BitSet
 import org.apache.logging.log4j.Level
 import org.apache.logging.log4j.core.LogEvent
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, TaskContext}
 import org.apache.spark.rdd.SortedMergeCoalescedRDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -36,6 +36,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.plans.physical
 import org.apache.spark.sql.catalyst.plans.physical.{HASH_ROUTING, KeyedPartitioning, PartitioningCollection, REPLICATED_FOR_JOIN, ROUTING_LOST, SPLIT_FOR_JOIN}
 import org.apache.spark.sql.catalyst.util.GenericArrayData
+import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.{BufferedRows, Column, Identifier, InMemoryBaseTable, InMemoryCatalog, InMemoryCatalystRuntimeFilterCatalog, InMemoryTable, InMemoryTableCatalog, InMemoryWithV2FilterCatalog}
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.catalog.functions._
@@ -47,7 +48,7 @@ import org.apache.spark.sql.connector.read.partitioning.{KeyGroupedPartitioning,
 import org.apache.spark.sql.execution.{ColumnarToRowExec, ExtendedMode, FormattedMode, InputAdapter,
   InSubqueryExec, LocalTableScanExec, ProjectExec, RDDScanExec, SimpleMode, SortExec, SparkPlan,
   SparkStrategy, SubqueryExec, UnionExec, WholeStageCodegenExec}
-import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, ResultQueryStageExec, ShuffleQueryStageExec}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, AQEShuffleReadExec, ResultQueryStageExec, ShuffleQueryStageExec, TableCacheQueryStageExec}
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, HashAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation, GroupPartitionsExec}
@@ -57,7 +58,7 @@ import org.apache.spark.sql.execution.metric.SQLMetricsTestUtils
 import org.apache.spark.sql.execution.ui.SparkPlanGraphNode
 import org.apache.spark.sql.execution.window.{Final, Partial, WindowGroupLimitExec, WindowGroupLimitMode}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, count, lit, max, row_number}
+import org.apache.spark.sql.functions.{col, count, lit, max, row_number, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf._
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
@@ -2614,6 +2615,198 @@ class KeyGroupedPartitioningSuite
             assert(metricValue(metricValues, distributeSide,
               "number of coalesced partitions") === "0")
             assert(metricValue(metricValues, distributeSide, "max partitions per group") === "1")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63362: partial clustering does not replicate a nondeterministic side") {
+    withUserDefinedFunction("keep_in_first_task" -> true, "keep_all" -> true) {
+      // The filter keeps a row only in the task of partition 0. A replicated side runs its scan
+      // and filter again in every task that holds a copy, so copies outside partition 0 would
+      // drop the row, and the rows of the other side in those tasks would lose their match.
+      spark.udf.register("keep_in_first_task",
+        udf(() => TaskContext.get().partitionId() == 0).asNondeterministic())
+      // Non-deterministic in name only: it keeps every row, so a spread side may carry it.
+      spark.udf.register("keep_all", udf(() => true).asNondeterministic())
+      withSQLConf(
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        withTable(s"testcat.ns.$items", s"testcat.ns.$purchases") {
+          createTable(items, itemsColumns, Array(identity("id")))
+          sql(s"INSERT INTO testcat.ns.$items VALUES " +
+              s"(1, 'aa', 40.0, cast('2020-01-01' as timestamp))")
+          // One split per row: purchases holds 8 splits of key 1. Items is the smaller side, so
+          // partial clustering picks it to replicate, on either side of the join.
+          createTable(purchases, purchasesColumns, Array(identity("item_id")))
+          sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
+              (1 to 8).map(i => s"(1, $i.0, cast('2020-01-01' as timestamp))").mkString(", "))
+
+          val filteredItems = s"(SELECT id FROM testcat.ns.$items WHERE keep_in_first_task())"
+          val filteredPurchases = s"(SELECT item_id, price FROM testcat.ns.$purchases " +
+            "WHERE keep_all())"
+          def joins(left: String, right: String): Seq[String] = Seq(
+            s"SELECT p.price FROM $left p JOIN $right i ON p.item_id = i.id",
+            s"SELECT p.price FROM $right i JOIN $left p ON i.id = p.item_id")
+          Seq(false, true).foreach { aqe =>
+            withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+              // The picked side is not deterministic: both sides group, one partition each.
+              joins(s"testcat.ns.$purchases", filteredItems).foreach { query =>
+                val df = sql(query)
+                checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
+                val plan = stripAQEPlan(df.queryExecution.executedPlan)
+                assert(collectShuffles(plan).isEmpty, s"aqe=$aqe: the join stays SPJ:\n$plan")
+                val gpes = collectGroupPartitions(plan)
+                assert(gpes.size == 2 && gpes.forall(_.ungroupingOrigin.isEmpty) &&
+                  gpes.forall(_.outputPartitioning.numPartitions == 1),
+                  s"aqe=$aqe: both sides group instead of spreading:\n$plan")
+              }
+              // Only the picked side must be deterministic: a non-deterministic spread side
+              // still spreads, against a deterministic side that repeats.
+              joins(filteredPurchases, s"testcat.ns.$items").foreach { query =>
+                val df = sql(query)
+                checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
+                val plan = stripAQEPlan(df.queryExecution.executedPlan)
+                assert(collectShuffles(plan).isEmpty, s"aqe=$aqe: the join stays SPJ:\n$plan")
+                assert(collectGroupPartitions(plan).flatMap(_.ungroupingOrigin).toSet ==
+                  Set(SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN),
+                  s"aqe=$aqe: one side spreads and the other repeats:\n$plan")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Joins `purchases` (8 splits of key 1) with each cached view of `items` in both orders, with
+   * AQE off and on. Each view holds key 1 in one partition, so partial clustering picks it to
+   * repeat; the boolean says whether it may. A view that may not makes both sides group.
+   */
+  private def checkCachedJoins(views: Seq[(String, Boolean)]): Unit = {
+    Seq(false, true).foreach { aqe =>
+      withSQLConf(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString) {
+        views.foreach { case (view, repeats) =>
+          Seq(
+            s"SELECT p.price FROM testcat.ns.$purchases p JOIN $view i ON p.item_id = i.id",
+            s"SELECT p.price FROM $view i JOIN testcat.ns.$purchases p ON i.id = p.item_id"
+          ).foreach { query =>
+            val df = sql(query)
+            checkAnswer(df, (1 to 8).map(i => Row(i.toFloat)))
+            val plan = stripAQEPlan(df.queryExecution.executedPlan)
+            assert(collect(plan) { case s: InMemoryTableScanExec => s }.nonEmpty,
+              s"aqe=$aqe, $view: the join reads the cache:\n$plan")
+            // `collect` descends into query stages, so the scan alone does not show the stage.
+            assert(aqe == collect(plan) { case s: TableCacheQueryStageExec => s }.nonEmpty,
+              s"aqe=$aqe, $view: the cache scan runs in a table cache stage under AQE only:\n$plan")
+            assert(collectShuffles(plan).isEmpty, s"aqe=$aqe, $view: the join stays SPJ:\n$plan")
+            val gpes = collectGroupPartitions(plan)
+            if (repeats) {
+              assert(gpes.flatMap(_.ungroupingOrigin).toSet ==
+                Set(SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN),
+                s"aqe=$aqe, $view: one side spreads and the cached side repeats:\n$plan")
+            } else {
+              assert(gpes.size == 2 && gpes.forall(_.ungroupingOrigin.isEmpty),
+                s"aqe=$aqe, $view: both sides group instead of spreading:\n$plan")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63362: partial clustering does not replicate a cached nondeterministic side") {
+    // `SparkPlan.deterministic` does not look into the plan a cached scan reads. Where the cache
+    // misses, every task that holds a copy of the replicated side runs that plan itself, so the
+    // copies can disagree like those of an uncached side.
+    withUserDefinedFunction("keep_in_first_task" -> true) {
+      spark.udf.register("keep_in_first_task",
+        udf(() => TaskContext.get().partitionId() == 0).asNondeterministic())
+      withSQLConf(
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        withTable(s"testcat.ns.$items", s"testcat.ns.$purchases") {
+          createTable(items, itemsColumns, Array(identity("id")))
+          sql(s"INSERT INTO testcat.ns.$items VALUES " +
+              s"(1, 'aa', 40.0, cast('2020-01-01' as timestamp))")
+          createTable(purchases, purchasesColumns, Array(identity("item_id")))
+          sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
+              (1 to 8).map(i => s"(1, $i.0, cast('2020-01-01' as timestamp))").mkString(", "))
+
+          // Cached lazily: the first join's own tasks fill the cache.
+          val cachedItems = sql(s"SELECT id FROM testcat.ns.$items WHERE keep_in_first_task()")
+          cachedItems.cache()
+          // The deterministic control: a cached side that may repeat still does.
+          val cachedAllItems = sql(s"SELECT id FROM testcat.ns.$items")
+          cachedAllItems.cache()
+          try {
+            cachedItems.createOrReplaceTempView("cached_items")
+            cachedAllItems.createOrReplaceTempView("cached_all_items")
+            checkCachedJoins(Seq("cached_items" -> false, "cached_all_items" -> true))
+          } finally {
+            cachedItems.unpersist()
+            cachedAllItems.unpersist()
+            spark.catalog.dropTempView("cached_items")
+            spark.catalog.dropTempView("cached_all_items")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63362: partial clustering does not replicate a cached adaptive nondeterministic " +
+      "side") {
+    // A cached plan built adaptively is an `AdaptiveSparkPlanExec`, a leaf. Once that plan is
+    // final, the scan over the cache reports the keyed partitioning of its result stage, so the
+    // scan can be picked to replicate, and on a cache miss every copy runs the plan again.
+    withUserDefinedFunction("keep_in_first_task" -> true) {
+      spark.udf.register("keep_in_first_task",
+        udf(() => TaskContext.get().partitionId() == 0).asNondeterministic())
+      withSQLConf(
+          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+          SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "true",
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+        withTable(s"testcat.ns.$items", s"testcat.ns.$purchases") {
+          createTable(items, itemsColumns, Array(identity("id")))
+          sql(s"INSERT INTO testcat.ns.$items VALUES " +
+              s"(1, 'aa', 40.0, cast('2020-01-01' as timestamp))")
+          createTable(purchases, purchasesColumns, Array(identity("item_id")))
+          sql(s"INSERT INTO testcat.ns.$purchases VALUES " +
+              (1 to 8).map(i => s"(1, $i.0, cast('2020-01-01' as timestamp))").mkString(", "))
+
+          def cacheAdaptively(query: String): Dataset[Row] = withSQLConf(
+              SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+              SQLConf.ADAPTIVE_EXECUTION_FORCE_APPLY.key -> "true") {
+            val df = sql(query)
+            df.cache()
+            df.count()
+            df
+          }
+          val cachedItems =
+            cacheAdaptively(s"SELECT id FROM testcat.ns.$items WHERE keep_in_first_task()")
+          // The deterministic control: a cached side that may repeat still does.
+          val cachedAllItems = cacheAdaptively(s"SELECT id FROM testcat.ns.$items")
+          try {
+            Seq(cachedItems, cachedAllItems).foreach { df =>
+              val cached = spark.sharedState.cacheManager.lookupCachedData(df).get
+              cached.cachedRepresentation.cachedPlan match {
+                case adaptive: AdaptiveSparkPlanExec =>
+                  assert(adaptive.isFinalPlan, s"the cached plan is final:\n$adaptive")
+                case other => fail(s"the cached plan runs adaptively:\n$other")
+              }
+            }
+            cachedItems.createOrReplaceTempView("cached_items")
+            cachedAllItems.createOrReplaceTempView("cached_all_items")
+            checkCachedJoins(Seq("cached_items" -> false, "cached_all_items" -> true))
+          } finally {
+            cachedItems.unpersist()
+            cachedAllItems.unpersist()
+            spark.catalog.dropTempView("cached_items")
+            spark.catalog.dropTempView("cached_all_items")
           }
         }
       }
@@ -7449,13 +7642,47 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-63200: a zero-partition layout cannot serve as a one-side shuffle target") {
+    withTable("testcat.ns.a", "testcat.ns.b", "testcat.ns.c") {
+      val cols = Array(Column.create("id", IntegerType))
+      createTable("a", cols, Array(identity("id")))
+      createTable("b", cols, Array(identity("id")))
+      createTable("c", cols, Array.empty)
+      sql("INSERT INTO testcat.ns.a VALUES (1), (2)")
+      sql("INSERT INTO testcat.ns.b VALUES (3), (4)")
+      sql("INSERT INTO testcat.ns.c VALUES (5), (6)")
+
+      // The inner join has no common keys. Shuffling c onto its empty layout would drop
+      // both rows with no reduce tasks, or divide by zero when AQE materializes the shuffle.
+      val numPartitions = 4
+      Seq(false, true).foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.SHUFFLE_PARTITIONS.key -> numPartitions.toString,
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+          val df = sql(
+            """SELECT c.id FROM testcat.ns.c c LEFT OUTER JOIN (
+              |  SELECT a.id FROM testcat.ns.a a JOIN testcat.ns.b b ON a.id = b.id
+              |) d ON c.id = d.id""".stripMargin)
+          val plan = df.queryExecution.executedPlan
+          assert(collectGroupPartitions(plan).count(_.outputPartitioning.numPartitions == 0) == 2)
+          val exchanges = allExchanges(plan)
+          assert(exchanges.size == 2)
+          assert(exchanges.forall(_.outputPartitioning.numPartitions == numPartitions))
+          checkAnswer(df, Seq(Row(5), Row(6)))
+          assert(satisfiesRequirements(plan))
+        }
+      }
+    }
+  }
+
   test("SPARK-59187: a shuffled side keeps its own struct field names over shared empty keys") {
-    // End to end because the point is that the planner reaches this shape, not that two hand-built
-    // partitionings agree. `createPartitioning` puts the other child's expressions over this side's
-    // keys, so the two members of the join's partitioning carry `struct<a:int>` and `struct<b:int>`
-    // over one shared key list. Struct equality ignores field names, so the join is legal, and with
-    // the keys pruned to nothing each member answers for its key types from its own expressions.
-    // The two answers describe the same key space and must not be held against each other.
+    // Shuffle c1 onto a1's nonempty layout, then prune their shared layout to nothing by
+    // joining with b1. The two members must still agree on the key space even though their
+    // expressions carry struct<a:int> and struct<b:int>.
     withTable("a1", "b1", "c1") {
       createTable("a1", Array(Column.create("id", structA)), Array(identity("id")))
       sql("INSERT INTO testcat.ns.a1 VALUES (named_struct('a', 1))")
@@ -7464,26 +7691,32 @@ class KeyGroupedPartitioningSuite
       createTable("c1", Array(Column.create("k", structB)), Array.empty)
       sql("INSERT INTO testcat.ns.c1 VALUES (named_struct('b', 1))")
 
-      withSQLConf(
-          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
-          SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
-          SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> "true",
-          SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
-        // The GROUP BY is what asks the join for its `outputPartitioning`.
-        val df = sql(
-          """SELECT id, count(*) FROM (
-            |  SELECT j.id, c1.k FROM
-            |    (SELECT a1.id AS id FROM testcat.ns.a1 JOIN testcat.ns.b1 ON a1.id = b1.id) j
-            |    JOIN testcat.ns.c1 ON j.id = c1.k
-            |) GROUP BY id
-            |""".stripMargin)
-        val plan = df.queryExecution.executedPlan
-        val members = keyedPartitioningsOf(collect(plan) { case j: SortMergeJoinExec => j })
-        assert(members.map(_.expressions).distinct.size > 1,
-          "test setup: a join reports the two sides' expressions over one layout")
-        assert(members.map(_.keyDataTypes).distinct.size === 1,
-          "and they answer for one key space, whatever each side calls its struct field")
-        checkAnswer(df, Nil)
+      Seq(false, true).foreach { aqe =>
+        withSQLConf(
+            SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> aqe.toString,
+            SQLConf.V2_BUCKETING_PUSH_PART_VALUES_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTITION_FILTER_ENABLED.key -> "true",
+            SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false",
+            SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true") {
+          val df = sql(
+            """SELECT j.id, j.k FROM
+              |  (SELECT a1.id, c1.k FROM testcat.ns.a1 JOIN testcat.ns.c1 ON a1.id = c1.k) j
+              |  JOIN testcat.ns.b1 ON j.id = b1.id
+              |""".stripMargin)
+          val plan = df.queryExecution.executedPlan
+          assert(keyedPartitioningsOf(allExchanges(plan)).exists(_.numPartitions > 0))
+          val membersByNode = collectAllGroupPartitions(plan)
+            .map(node => keyedPartitioningsOf(Seq(node)).filter(_.partitionKeys.isEmpty))
+          val members = membersByNode.find { nodeMembers =>
+            nodeMembers.flatMap(_.expressions.map(_.dataType)).toSet == Set(structA, structB)
+          }.getOrElse(fail(
+            "test setup: one node reports both sides' expressions over one empty layout"))
+          assert(members.map(_.expressions).distinct.size > 1,
+            "test setup: a join reports the two sides' expressions over one layout")
+          assert(members.map(_.keyDataTypes).distinct.size === 1,
+            "and they answer for one key space, whatever each side calls its struct field")
+          checkAnswer(df, Nil)
+        }
       }
     }
   }
@@ -12950,9 +13183,12 @@ class KeyGroupedPartitioningSuite
   private def idVsTruncateSpecs(width: Literal)
       : (physical.KeyedShuffleSpec, physical.KeyedShuffleSpec) = {
     val data = AttributeReference("data", StringType)()
-    val identity = physical.KeyedPartitioning(Seq(data), Seq.empty)
+    // One key each, so that `canEvaluatePartitioning` answers for the transform alone: an empty
+    // layout cannot receive a shuffled child whatever its transform.
+    val key = Seq(InternalRow(UTF8String.fromString("ab")))
+    val identity = physical.KeyedPartitioning(Seq(data), key)
     val truncated = physical.KeyedPartitioning(
-      Seq(TransformExpression(TruncateFunction, Seq(data, width), BitSet(1))), Seq.empty)
+      Seq(TransformExpression(TruncateFunction, Seq(data, width), BitSet(1))), key)
     val dist = physical.ClusteredDistribution(Seq(data))
     (physical.KeyedShuffleSpec(identity, dist), physical.KeyedShuffleSpec(truncated, dist))
   }

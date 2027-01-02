@@ -19,12 +19,13 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
+import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery.{withoutPlaceholders, WithPlaceholders}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.physical.KeyedPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, LOAD_FILE_CONTENT, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{COPY_FILE, CREATE_FILE, EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, LOAD_FILE_CONTENT, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF, TO_FILE}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
 import org.apache.spark.sql.internal.SQLConf
@@ -266,8 +267,9 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
   /**
    * Extracts either a safely materialized leaf with accurate statistics or a simple selective
    * filter over a scan. Filter conditions and the expressions they reference must remain simple,
-   * so the runtime-filter subquery does not introduce expensive computation. The extracted plan
-   * must produce a superset of the creation side's join keys.
+   * so the runtime-filter subquery does not introduce expensive computation. The creation key
+   * must not read a file, even through a projection. The extracted plan must produce a superset
+   * of the creation side's join keys.
    */
   private def extractSelectiveFilterOverScan(
       plan: LogicalPlan,
@@ -275,37 +277,36 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
       allowMaterializedCache: Boolean,
       applicationDistinctCount: => Option[BigInt],
       onMaterializedLeaf: => Unit = ()): Option[FilterCreationSide] = {
+    def extractFrom(p: LogicalPlan, key: Expression): Option[FilterCreationSide] = {
+      if (LoadFileContent.readsFile(key)) {
+        None
+      } else {
+        extract(p, AttributeSet.empty, key.references, hasHitSelectiveFilter = false, p, key)
+      }
+    }
+
     def extract(
         p: LogicalPlan,
         predicateReference: AttributeSet,
-        hasHitFilter: Boolean,
+        keyReferences: AttributeSet,
         hasHitSelectiveFilter: Boolean,
         currentPlan: LogicalPlan,
         targetKey: Expression): Option[FilterCreationSide] = p match {
-      case Project(projectList, child) if hasHitFilter =>
-        // We need to make sure all expressions referenced by filter predicates are simple
-        // expressions.
-        val referencedExprs = projectList.filter(predicateReference.contains)
-        if (referencedExprs.forall(isSimpleExpression)) {
-          extract(
-            child,
-            referencedExprs.map(_.references).foldLeft(AttributeSet.empty)(_ ++ _),
-            hasHitFilter,
-            hasHitSelectiveFilter,
-            currentPlan,
-            targetKey)
+      case Project(projectList, child) =>
+        val predicateExprs = projectList.filter(predicateReference.contains)
+        val keyExprs = projectList.filter(keyReferences.contains)
+        if (predicateExprs.forall(isSimpleExpression) &&
+            !keyExprs.exists(LoadFileContent.readsFile)) {
+          extract(child, AttributeSet(predicateExprs), AttributeSet(keyExprs),
+            hasHitSelectiveFilter, currentPlan, targetKey)
         } else {
           None
         }
-      case Project(_, child) =>
-        assert(predicateReference.isEmpty && !hasHitSelectiveFilter)
-        extract(child, predicateReference, hasHitFilter, hasHitSelectiveFilter, currentPlan,
-          targetKey)
       case Filter(condition, child) if isSimpleExpression(condition) =>
         extract(
           child,
           predicateReference ++ condition.references,
-          hasHitFilter = true,
+          keyReferences,
           hasHitSelectiveFilter = hasHitSelectiveFilter || isLikelySelective(condition),
           currentPlan,
           targetKey)
@@ -319,8 +320,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
         // We assume other rules have already pushed predicates through join if possible.
         // So the predicate references won't pass on anymore.
         if (left.output.exists(_.semanticEquals(targetKey))) {
-          extract(left, AttributeSet.empty, hasHitFilter = false, hasHitSelectiveFilter = false,
-            currentPlan = left, targetKey = targetKey).orElse {
+          extractFrom(left, targetKey).orElse {
             // An example that extract from the right side if the join keys are transitive.
             //     left table: 1, 2, 3
             //     right table, 3, 4
@@ -328,18 +328,13 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             //     right key output: 3, 4
             if (canPruneLeft(joinType)) {
               lkeys.zip(rkeys).find(_._1.semanticEquals(targetKey)).map(_._2)
-                .flatMap { newTargetKey =>
-                  extract(right, AttributeSet.empty,
-                    hasHitFilter = false, hasHitSelectiveFilter = false, currentPlan = right,
-                    targetKey = newTargetKey)
-                }
+                .flatMap(extractFrom(right, _))
             } else {
               None
             }
           }
         } else if (right.output.exists(_.semanticEquals(targetKey))) {
-          extract(right, AttributeSet.empty, hasHitFilter = false, hasHitSelectiveFilter = false,
-            currentPlan = right, targetKey = targetKey).orElse {
+          extractFrom(right, targetKey).orElse {
             // An example that extract from the left side if the join keys are transitive.
             // left table: 1, 2, 3
             // right table, 3, 4
@@ -347,11 +342,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             // left key output: 1, 2, 3
             if (canPruneRight(joinType)) {
               rkeys.zip(lkeys).find(_._1.semanticEquals(targetKey)).map(_._2)
-                .flatMap { newTargetKey =>
-                  extract(left, AttributeSet.empty,
-                    hasHitFilter = false, hasHitSelectiveFilter = false, currentPlan = left,
-                    targetKey = newTargetKey)
-                }
+                .flatMap(extractFrom(left, _))
             } else {
               None
             }
@@ -416,8 +407,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     }
 
     if (!plan.isStreaming) {
-      extract(plan, AttributeSet.empty, hasHitFilter = false, hasHitSelectiveFilter = false,
-        currentPlan = plan, targetKey = filterCreationSideKey)
+      extractFrom(plan, filterCreationSideKey)
     } else {
       None
     }
@@ -425,7 +415,8 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
 
   private def isSimpleExpression(e: Expression): Boolean = {
     !e.containsAnyPattern(PYTHON_UDF, SCALA_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY,
-      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF, LOAD_FILE_CONTENT)
+      REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, EXTERNAL_UDF, LOAD_FILE_CONTENT, CREATE_FILE,
+      COPY_FILE, TO_FILE)
   }
 
   // A broadcast hash join can build only a side that its join type allows, and a hint can rule it

@@ -79,6 +79,83 @@ abstract class JsonSuite
   override protected def sparkConf: SparkConf =
     super.sparkConf.set(SQLConf.ANSI_ENABLED.key, "false")
 
+  test("SPARK-62609: declared UUIDs round trip as canonical JSON strings") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+      val text = "00112233445566778899AABBCCDDEEFF"
+      val df = sql(s"SELECT UUID '$text' AS id, array(UUID '$text', NULL) AS a, " +
+        s"map('k', named_struct('u', UUID '$text')) AS m")
+      val expected = Row(id, Seq(id, null), Map("k" -> Row(id)))
+      val json = s"""{"id":"$id","a":["$id",null],"m":{"k":{"u":"$id"}}}"""
+      withTempPath { path =>
+        df.write.json(path.getCanonicalPath)
+        checkAnswer(spark.read.text(path.getCanonicalPath), Row(json))
+        val read = spark.read.schema(df.schema).json(path.getCanonicalPath)
+        checkAnswer(read, expected)
+        assert(spark.read.json(path.getCanonicalPath).schema("id").dataType == StringType)
+      }
+      val input = Seq(json.replace(id.toString, text)).toDF("s")
+      val parsed = input.select(F.from_json($"s", df.schema).as("v"))
+      checkAnswer(parsed.select("v.*"), expected)
+      checkAnswer(parsed.select(F.to_json($"v")), Row(json))
+      // Enabling the UUID preview must not change how the ordinary decimal option works.
+      val digits = Seq("""{"id":"12345678901234567890123456789012"}""").toDS()
+      assert(spark.read.option("prefersDecimal", "true").json(digits).schema("id").dataType ==
+        DecimalType(32, 0))
+    }
+  }
+
+  test("SPARK-62609: invalid UUID fields follow JSON parse modes") {
+    withSQLConf(
+        SQLConf.UUID_TYPE_ENABLED.key -> "true",
+        SQLConf.LEGACY_ALLOW_EMPTY_STRING_IN_JSON.key -> "false") {
+      val schema = new StructType().add("id", UuidType).add("_corrupt_record", StringType)
+      val malformed = Seq("\"bad\"", "\"\"", "123", "true", "{}", "[]")
+        .map(value => s"""{"id":$value}""")
+      val input = (malformed :+ """{"id":null}""").toDS()
+      def read(mode: String): DataFrame =
+        spark.read.option("mode", mode).schema(schema).json(input)
+      checkAnswer(read("PERMISSIVE"), malformed.map(s => Row(null, s)) :+ Row(null, null))
+      checkAnswer(read("DROPMALFORMED"), Row(null, null))
+      val error = intercept[SparkRuntimeException] {
+        spark.read.option("mode", "FAILFAST").schema(schema).json(Seq(malformed.head).toDS())
+          .collect()
+      }
+      assert(error.getCondition == "MALFORMED_RECORD_IN_PARSING.CANNOT_PARSE_STRING_AS_DATATYPE")
+      for ((json, schema, field) <- Seq(
+          ("""["bad"]""", "ARRAY<UUID>", "`/0`"),
+          ("""["bad"]""", "ARRAY<FLOAT>", "`/0`"),
+          ("""["bad"]""", "ARRAY<DOUBLE>", "`/0`"),
+          ("""{"a..b":"bad"}""", "`a..b` UUID", "`a..b`"),
+          ("""{"a`b":"bad"}""", "`a``b` UUID", "`a``b`"))) {
+        val e = intercept[SparkRuntimeException] {
+          sql(s"SELECT from_json('$json', '$schema', map('mode', 'FAILFAST'))").collect()
+        }
+        assert(e.getCondition == "MALFORMED_RECORD_IN_PARSING.CANNOT_PARSE_STRING_AS_DATATYPE")
+        assert(e.getMessageParameters.get("fieldName") == field)
+      }
+      withSQLConf(SQLConf.LEGACY_ALLOW_EMPTY_STRING_IN_JSON.key -> "true") {
+        checkAnswer(sql("""SELECT from_json('{"id":""}', 'id UUID',
+          |  map('mode', 'FAILFAST')).id""".stripMargin), Row(null))
+      }
+    }
+  }
+
+  test("SPARK-62609: generic JSON reads reject UUID map keys during analysis") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTempPath { path =>
+        Seq("""{"m":{"00112233-4455-6677-8899-aabbccddeeff":42}}""").toDS()
+          .write.text(path.getCanonicalPath)
+        for (dt <- Seq("MAP<UUID, INT>", "MAP<INT, UUID>")) {
+          val e = intercept[AnalysisException] {
+            spark.read.format("json").schema(s"m $dt").load(path.getCanonicalPath).schema
+          }
+          assert(e.getCondition == "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+        }
+      }
+    }
+  }
+
   test("Type promotion") {
     def checkTypePromotion(expected: Any, actual: Any): Unit = {
       assert(expected.getClass == actual.getClass,
@@ -3074,6 +3151,125 @@ abstract class JsonSuite
           assert(readback === expected)
         }
       }
+    }
+  }
+
+  test("skip leading BOM when reading JSON with explicit encoding") {
+    val bom = 0xFEFF.toChar.toString
+    val schema = new StructType().add("a", LongType).add("b", StringType)
+    val encodings = Seq("UTF-8", "UTF-16BE", "UTF-16LE", "UTF-32BE", "UTF-32LE")
+    withSQLConf(SQLConf.LEGACY_JAVA_CHARSETS.key -> "true") {
+      for {
+        encoding <- encodings
+        multiLine <- Seq(false, true)
+      } {
+        withClue(s"encoding=$encoding, multiLine=$multiLine") {
+          withTempDir { dir =>
+            val file = new File(dir, "test.json")
+            val content = if (multiLine) {
+              """[{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]"""
+            } else {
+              "{\"a\": 1, \"b\": \"x\"}\n{\"a\": 2, \"b\": \"y\"}\n"
+            }
+            Files.write(file.toPath, (bom + content).getBytes(encoding))
+
+            val baseOpts = Map(
+              "encoding" -> encoding,
+              "multiLine" -> multiLine.toString,
+              "lineSep" -> "\n")
+
+            // Schema inference + read.
+            val inferred = spark.read.options(baseOpts).json(file.getCanonicalPath)
+            assert(inferred.schema.fieldNames.toSeq === Seq("a", "b"))
+            checkAnswer(inferred, Seq(Row(1L, "x"), Row(2L, "y")))
+
+            // Explicit schema in FAILFAST mode.
+            val explicit = spark.read
+              .schema(schema)
+              .options(baseOpts + ("mode" -> "FAILFAST"))
+              .json(file.getCanonicalPath)
+            checkAnswer(explicit, Seq(Row(1L, "x"), Row(2L, "y")))
+          }
+        }
+      }
+    }
+  }
+
+  test("round-trip JSON written with UTF-16 and read back as UTF-16BE in line mode") {
+    withTempPath { path =>
+      val df = Seq((1L, "a"), (2L, "b"), (3L, "c")).toDF("id", "val").coalesce(1)
+      df.write
+        .option("encoding", "UTF-16")
+        .option("lineSep", "\n")
+        .json(path.getCanonicalPath)
+
+      val readBack = spark.read
+        .option("encoding", "UTF-16BE")
+        .option("lineSep", "\n")
+        .json(path.getCanonicalPath)
+      assert(readBack.schema.fieldNames.toSeq === Seq("id", "val"))
+      checkAnswer(readBack, df)
+    }
+  }
+
+  test("explicit encoding BOM handling edge cases") {
+    val bom = 0xFEFF.toChar.toString
+    val schema = new StructType().add("a", LongType)
+
+    withTempDir { dir =>
+      // Endian-neutral UTF-16 with a UTF-16LE BOM must keep the BOM for Java's decoder.
+      val utf16LeFile = new File(dir, "utf16le.json")
+      Files.write(utf16LeFile.toPath, (bom + """{"a": 1}""").getBytes("UTF-16LE"))
+      checkAnswer(
+        spark.read
+          .schema(schema)
+          .option("encoding", "UTF-16")
+          .option("multiLine", "true")
+          .json(utf16LeFile.getCanonicalPath),
+        Seq(Row(1L)))
+
+      // A mismatched BOM (UTF-16LE bytes read as UTF-16BE) must still fail in FAILFAST mode.
+      for (multiLine <- Seq(false, true)) {
+        intercept[SparkException] {
+          spark.read
+            .schema(schema)
+            .option("encoding", "UTF-16BE")
+            .option("multiLine", multiLine.toString)
+            .option("lineSep", "\n")
+            .option("mode", "FAILFAST")
+            .json(utf16LeFile.getCanonicalPath)
+            .collect()
+        }
+      }
+
+      // BOM-only file yields no rows cleanly in both line mode and multiLine mode.
+      for {
+        encoding <- Seq("UTF-8", "UTF-16BE", "UTF-16LE")
+        multiLine <- Seq(false, true)
+      } {
+        val bomOnlyFile = new File(dir, s"bom_only_${encoding}_$multiLine.json")
+        Files.write(bomOnlyFile.toPath, bom.getBytes(encoding))
+        checkAnswer(
+          spark.read
+            .schema(schema)
+            .option("encoding", encoding)
+            .option("multiLine", multiLine.toString)
+            .option("lineSep", "\n")
+            .option("mode", "FAILFAST")
+            .json(bomOnlyFile.getCanonicalPath),
+          Seq.empty)
+      }
+
+      // MultiLine UTF-8 input shorter than the 3-byte UTF-8 BOM.
+      val shortFile = new File(dir, "short.json")
+      Files.write(shortFile.toPath, "{}".getBytes(StandardCharsets.UTF_8))
+      checkAnswer(
+        spark.read
+          .schema(schema)
+          .option("encoding", "UTF-8")
+          .option("multiLine", "true")
+          .json(shortFile.getCanonicalPath),
+        Seq(Row(null)))
     }
   }
 

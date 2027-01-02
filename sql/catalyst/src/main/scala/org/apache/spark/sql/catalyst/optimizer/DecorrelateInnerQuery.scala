@@ -25,9 +25,10 @@ import org.apache.spark.sql.catalyst.expressions.SubExprUtils._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.OUTER_REFERENCE
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DecimalType, IntegralType, SqlObjectType}
+import org.apache.spark.sql.types.{DecimalType, IntegralType}
 import org.apache.spark.util.collection.Utils
 
 /**
@@ -208,7 +209,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
   }
 
   private[optimizer] def rejectObjectCorrelationKeys(keys: Iterable[Expression]): Unit = {
-    keys.find(_.dataType.existsRecursively(_.isInstanceOf[SqlObjectType])).foreach { expr =>
+    keys.find(key => TypeUtils.hasObjectType(key.dataType)).foreach { expr =>
       throw QueryCompilationErrors.unsupportedCorrelatedReferenceDataTypeError(
         expr = expr,
         dataType = expr.dataType,
@@ -443,7 +444,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
       // can be found from the join condition.
       if (domainAttrMap.size == domainAttrs.size) {
         val groupingExprs = domainAttrs.map(domainAttrMap)
-        // Domain joins group outer references, which OBJECT hashing does not support.
+        // Outer references of type OBJECT are not supported as the keys of a domain join yet.
         rejectObjectCorrelationKeys(groupingExprs)
         val aggregateExprs = groupingExprs.zip(domainAttrs).map {
           // Rebuild the aliases.

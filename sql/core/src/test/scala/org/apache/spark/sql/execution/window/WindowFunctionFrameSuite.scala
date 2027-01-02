@@ -27,7 +27,7 @@ import scala.util.Try
 import org.apache.spark.{LocalSparkContext, SparkConf, SparkContext, SparkException, SparkFunSuite}
 import org.apache.spark.internal.config.UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GapFillNeighbors, GenericInternalRow, InterpolateBFill, InterpolateFFill, InterpolateFunction, InterpolateLinear, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, GapFillNeighbors, GenericInternalRow, InterpolateBFill, InterpolateLinear, Lag, Literal, MutableProjection, NamedExpression, NthValue, OffsetWindowFunction, SortOrder, SpecificInternalRow, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.plans.logical.GapFillMethod
 import org.apache.spark.sql.execution.ExternalAppendOnlyUnsafeRowArray
 import org.apache.spark.sql.execution.metric.SQLMetric
@@ -179,10 +179,10 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
 
   test("an INTERPOLATE frame writes its results from its position in the result row") {
     val v = AttributeReference("v", IntegerType)()
-    val t = AttributeReference("t", IntegerType)()
+    val t = AttributeReference("t", DateType)()
     val rows = new ExternalAppendOnlyUnsafeRowArray(
       null, null, null, null, 1024, 1L, 100, Long.MaxValue, 100, Long.MaxValue)
-    val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, IntegerType))
+    val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, DateType))
     val values = Seq[Integer](null, 10, null, 30, null)
     values.zipWithIndex.foreach { case (value, i) =>
       rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](value, i))))
@@ -190,7 +190,7 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
     // The first position belongs to another frame of the same window.
     val result = new SpecificInternalRow(Seq(IntegerType, IntegerType, IntegerType))
     val frame = new InterpolateWindowFunctionFrame(result, 1,
-      Array[InterpolateFunction](InterpolateFFill(v, Seq(t)), InterpolateBFill(v, Seq(t))),
+      Array(InterpolateLinear(v, Seq(t)), InterpolateBFill(v, Seq(t))),
       Seq(v, t), newProjection)
     frame.prepare(rows)
     val fills = (0 until rows.length.toInt).map { i =>
@@ -199,18 +199,18 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
       assert(result.getInt(0) == -1, s"row $i")
       (Option(result.get(1, IntegerType)), Option(result.get(2, IntegerType)))
     }
-    assert(fills == Seq((None, Some(10)), (Some(10), Some(10)), (Some(10), Some(30)),
-      (Some(30), Some(30)), (Some(30), None)))
+    assert(fills == Seq((None, Some(10)), (Some(10), Some(10)), (Some(20), Some(30)),
+      (Some(30), Some(30)), (None, None)))
   }
 
   test("an INTERPOLATE frame keeps the fill state of each function apart") {
     val a = AttributeReference("a", IntegerType)()
     val b = AttributeReference("b", IntegerType)()
-    val t = AttributeReference("t", IntegerType)()
+    val t = AttributeReference("t", DateType)()
     val rows = new ExternalAppendOnlyUnsafeRowArray(
       null, null, null, null, 1024, 1L, 100, Long.MaxValue, 100, Long.MaxValue)
     val toUnsafeRow =
-      UnsafeProjection.create(Array[DataType](IntegerType, IntegerType, IntegerType))
+      UnsafeProjection.create(Array[DataType](IntegerType, IntegerType, DateType))
     // a and b have their NULL values on different rows, and their next values on other rows.
     val values = Seq[(Integer, Integer)](
       (null, 2), (1, null), (null, 3), (null, null), (5, null), (null, 6))
@@ -218,23 +218,24 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
       rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](x, y, i))))
     }
     val result = new SpecificInternalRow(Seq.fill(4)(IntegerType))
-    val frame = new InterpolateWindowFunctionFrame(result, 0, Array[InterpolateFunction](
-      InterpolateFFill(a, Seq(t)), InterpolateBFill(a, Seq(t)),
-      InterpolateFFill(b, Seq(t)), InterpolateBFill(b, Seq(t))), Seq(a, b, t), newProjection)
+    val frame = new InterpolateWindowFunctionFrame(result, 0, Array(
+      InterpolateLinear(a, Seq(t)), InterpolateBFill(a, Seq(t)),
+      InterpolateLinear(b, Seq(t)), InterpolateBFill(b, Seq(t))), Seq(a, b, t), newProjection)
     frame.prepare(rows)
     val iterator = rows.generateIterator()
     val fills = values.indices.map { i =>
       frame.write(i, iterator.next())
       (0 until 4).map(f => Option(result.get(f, IntegerType)))
     }
-    // FFILL and BFILL of a, then FFILL and BFILL of b.
+    // LINEAR and BFILL of a, then LINEAR and BFILL of b. The row index is the day, and a LINEAR
+    // fill rounds half away from zero.
     assert(fills == Seq(
       Seq(None, Some(1), Some(2), Some(2)),
-      Seq(Some(1), Some(1), Some(2), Some(3)),
-      Seq(Some(1), Some(5), Some(3), Some(3)),
-      Seq(Some(1), Some(5), Some(3), Some(6)),
-      Seq(Some(5), Some(5), Some(3), Some(6)),
-      Seq(Some(5), None, Some(6), Some(6))))
+      Seq(Some(1), Some(1), Some(3), Some(3)),
+      Seq(Some(2), Some(5), Some(3), Some(3)),
+      Seq(Some(4), Some(5), Some(4), Some(6)),
+      Seq(Some(5), Some(5), Some(5), Some(6)),
+      Seq(None, None, Some(6), Some(6))))
   }
 
   test("a LINEAR fill between two sources that share its ORDER BY value takes one of them") {
@@ -251,7 +252,7 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
     }
     val result = new SpecificInternalRow(Seq(IntegerType))
     val frame = new InterpolateWindowFunctionFrame(result, 0,
-      Array[InterpolateFunction](InterpolateLinear(v, Seq(day))), Seq(v, day), newProjection)
+      Array(InterpolateLinear(v, Seq(day))), Seq(v, day), newProjection)
     frame.prepare(rows)
     val iterator = rows.generateIterator()
     val fills = input.indices.map { i =>
@@ -293,8 +294,9 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
       .mapPartitions(_ => Iterator.single(spilledBFill()))
       .collect().head
     // The only NULL value of each partition, in its first row, gets the value of the second row.
-    // The frame leaves each partition before its last row.
-    assert(fills.forall(_ == (1 +: (1 until spilledRows - 1))))
+    // The frame leaves each partition before its last row. The diff shows which partition differs.
+    val expected = 1 +: (1 until spilledRows - 1)
+    assert(fills === Seq.fill(spilledPartitions)(expected))
     // Each partition spills into several files, and the BFILL scan holds the first one open. The
     // count sees it when the frame leaves the first partition.
     assert(openedWhileLeaving >= 1, s"only $openedWhileLeaving spill files open")
@@ -308,16 +310,23 @@ class WindowFunctionFrameSuite extends SparkFunSuite with LocalSparkContext {
     // Without read-ahead, each spill reader holds one open file and no extra thread.
     sc = new SparkContext("local", "WindowFunctionFrameSuite",
       new SparkConf(false).set(UNSAFE_SORTER_SPILL_READ_AHEAD_ENABLED, false))
-    // The first row of each partition keeps its own value for FFILL and as the last LINEAR value,
-    // and gets the value of the second row for BFILL.
-    Seq(GapFillMethod.ForwardFill -> 0, GapFillMethod.BackwardFill -> 1,
+    // Row i has the value i + 1 when i is even and NULL when it is odd. For FFILL and as the last
+    // LINEAR value, an even row keeps its own value and an odd row gets the value of the row
+    // before, i. For BFILL, a row gets the first value after it: i + 3 for an even row and i + 2
+    // for an odd row. `next_time` is the time of the next row, which is 10 + i minutes.
+    Seq(GapFillMethod.ForwardFill -> 0, GapFillMethod.BackwardFill -> 2,
         GapFillMethod.Linear -> 0).foreach {
-      case (method, firstValue) =>
+      case (method, offset) =>
         // One task, since a task closes the spill readers that are still open only when it ends.
         val (fills, openedFiles) = sc.parallelize(Seq(0), 1)
           .mapPartitions(_ => Iterator.single(spilledGapFill(method)))
           .collect().head
-        assert(fills.forall(_ == firstValue), method)
+        // A NULL field reads as None, so a frame that writes NULL in any row fails, and the diff
+        // shows which partition differs.
+        val expected = (0 until spilledRows / 2).map { i =>
+          (Some(if (i % 2 == 0) i + 1 + offset else i + offset), Some((10L + i) * minute))
+        }
+        assert(fills === Seq.fill(spilledPartitions)(expected), method)
         // Each partition spills into several files. The frame leaves each partition in its
         // middle, where its iterator one row ahead, and for BFILL or LINEAR the scan of the
         // column, still hold a spill file open, so only the next partition can close them.
@@ -389,11 +398,14 @@ object WindowFunctionFrameSuite {
    * only the next `prepare` can release the spill readers of the frame: its iterator one row ahead,
    * and the scan of a BFILL or LINEAR column. The rows are read with an
    * iterator that is closed before the next partition, so only the readers of the frame count.
-   * Returns the value field of the first row of each partition, and how many more spill files the
-   * JVM has open after the frame moved past the last partition than before the first one, while
-   * the task still runs.
+   * The value of row `i` of a partition is `i + 1` when `i` is even and NULL when it is odd, so
+   * FFILL and LINEAR carry a value over each odd row, and no value is 0, which `getInt` returns
+   * for a NULL field. Returns the value field and the `next_time` field of each row that the frame
+   * writes, which are the first `spilledRows / 2` rows of each partition, with None for a NULL
+   * field. It also returns how many more spill files the JVM has open after the frame moved past
+   * the last partition than before the first one, while the task still runs.
    */
-  def spilledGapFill(method: GapFillMethod): (Seq[Int], Int) = {
+  def spilledGapFill(method: GapFillMethod): (Seq[Seq[(Option[Int], Option[Long])]], Int) = {
     val t = AttributeReference("t", TimestampNTZType)()
     val v = AttributeReference("v", IntegerType)()
     val function = GapFillNeighbors(t, Seq(v), Seq(method),
@@ -413,7 +425,8 @@ object WindowFunctionFrameSuite {
         (0 until spilledRows).foreach { i =>
           // A gap of 10 minutes after the first row, then one row each minute.
           val time = if (i == 0) 0L else (9 + i) * minute
-          rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, i))))
+          val value = if (i % 2 == 1) null else i + 1
+          rows.add(toUnsafeRow(new GenericInternalRow(Array[Any](time, value))))
         }
         // The test needs spill readers, so every partition must write to disk.
         assert(rows.spillSize > spilledBefore, "a partition did not spill")
@@ -422,8 +435,11 @@ object WindowFunctionFrameSuite {
         try {
           (0 until spilledRows / 2).map { i =>
             frame.write(i, iterator.next())
-            result.getStruct(0, function.dataType.length).getInt(valueField)
-          }.head
+            val struct = result.getStruct(0, function.dataType.length)
+            val nextTimeField = GapFillNeighbors.NEXT_TIME_FIELD
+            (if (struct.isNullAt(valueField)) None else Some(struct.getInt(valueField)),
+              if (struct.isNullAt(nextTimeField)) None else Some(struct.getLong(nextTimeField)))
+          }
         } finally {
           iterator match {
             case closeable: Closeable => closeable.close()
@@ -546,7 +562,7 @@ object WindowFunctionFrameSuite {
     val t = AttributeReference("t", IntegerType)()
     val result = new SpecificInternalRow(Seq(IntegerType))
     val frame = new InterpolateWindowFunctionFrame(result, 0,
-      Array[InterpolateFunction](InterpolateBFill(v, Seq(t))), Seq(v, t),
+      Array(InterpolateBFill(v, Seq(t))), Seq(v, t),
       (expressions, schema) => MutableProjection.create(expressions, schema))
     val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
     val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, IntegerType))
@@ -600,7 +616,7 @@ object WindowFunctionFrameSuite {
     val t = AttributeReference("t", IntegerType)()
     val result = new SpecificInternalRow(Seq.fill(bfillFunctions)(IntegerType))
     val frame = new InterpolateWindowFunctionFrame(result, 0,
-      Array.fill[InterpolateFunction](bfillFunctions)(InterpolateBFill(v, Seq(t))), Seq(v, t),
+      Array.fill(bfillFunctions)(InterpolateBFill(v, Seq(t))), Seq(v, t),
       (expressions, schema) => MutableProjection.create(expressions, schema))
     val rows = new ExternalAppendOnlyUnsafeRowArray(1, Long.MaxValue, 10, Long.MaxValue)
     val toUnsafeRow = UnsafeProjection.create(Array[DataType](IntegerType, IntegerType))

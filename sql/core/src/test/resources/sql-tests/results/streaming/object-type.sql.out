@@ -223,6 +223,58 @@ struct<v:int>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_lt_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_lt_sink (v INT) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_lt_flow AS
+INSERT INTO streaming_sql_golden_object_lt_sink BY NAME
+SELECT v
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+WHERE object('a', v) < object('a', 2)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_lt_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT v FROM streaming_sql_golden_object_lt_sink ORDER BY v
+-- !query schema
+struct<v:int>
+-- !query output
+1
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_lt_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE IF EXISTS streaming_sql_golden_object_pick_sink
 -- !query schema
 struct<>
@@ -268,6 +320,229 @@ struct<v:int,b:boolean>
 
 -- !query
 DROP TABLE streaming_sql_golden_object_pick_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_delete_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_delete_sink (v INT, b BOOLEAN) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_delete_flow AS
+INSERT INTO streaming_sql_golden_object_delete_sink BY NAME
+SELECT v, object_delete(object('a', v, 'b', v * 10), 'a') = object('b', 10) AS b
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_delete_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT v, b FROM streaming_sql_golden_object_delete_sink ORDER BY v
+-- !query schema
+struct<v:int,b:boolean>
+-- !query output
+1	true
+2	false
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_delete_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_cast_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_cast_sink (
+  v INT, a INT, b BIGINT, c STRING, d STRING, e STRING, f STRING, g STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_cast_flow AS
+INSERT INTO streaming_sql_golden_object_cast_sink BY NAME
+SELECT v, CAST(object('a', coalesce(v, 0)) AS OBJECT<a INT>).a AS a,
+  CAST(object('a', v) AS OBJECT<a BIGINT>).a AS b,
+  to_json(CAST(object('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT>)) AS c,
+  to_json(CAST(CAST(named_struct('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT>)
+    AS STRUCT<x: BIGINT, y: STRING>)) AS d,
+  TRY_CAST(object('a', IF(v = 1, 'x', '3'), 'b', v) AS OBJECT<b STRING, a INT>)::STRING AS e,
+  CAST(object('a', v) AS OBJECT<b INT, a BIGINT> ADD FIELDS)::STRING AS f,
+  to_json(CAST(object('a', v, 'b', v + 1) AS OBJECT<b BIGINT, a INT> RENAME FIELDS)) AS g
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_cast_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT v, a, b, c, d, e, f, g FROM streaming_sql_golden_object_cast_sink ORDER BY v
+-- !query schema
+struct<v:int,a:int,b:bigint,c:string,d:string,e:string,f:string,g:string>
+-- !query output
+1	1	1	{"b":2,"a":1}	{"x":2,"y":"1"}	{1, null}	{null, 1}	{"b":1,"a":2}
+2	2	2	{"b":3,"a":2}	{"x":3,"y":"2"}	{2, 3}	{null, 2}	{"b":2,"a":3}
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_cast_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_union_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_union_sink (a BIGINT, shape STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_union_flow AS
+INSERT INTO streaming_sql_golden_object_union_sink BY NAME
+SELECT o.a AS a, typeof(o) AS shape FROM (
+  SELECT object('a', coalesce(v, 0)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source)
+  UNION ALL
+  SELECT object('a', nullif(v * 10L, 20L)) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_union_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a, shape FROM streaming_sql_golden_object_union_sink ORDER BY a
+-- !query schema
+struct<a:bigint,shape:string>
+-- !query output
+NULL	object<a:bigint>
+1	object<a:bigint>
+2	object<a:bigint>
+10	object<a:bigint>
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_union_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_common_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_common_sink (a BIGINT, shape STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_common_flow AS
+INSERT INTO streaming_sql_golden_object_common_sink BY NAME
+SELECT o.a AS a, typeof(o) AS shape FROM (
+  SELECT IF(v > 1, object('a', nullif(v * 10L, 20L)), coalesce(object('a', 1), object('a', v))) AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_common_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a, shape FROM streaming_sql_golden_object_common_sink ORDER BY a
+-- !query schema
+struct<a:bigint,shape:string>
+-- !query output
+NULL	object<a:bigint>
+1	object<a:bigint>
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_common_sink
 -- !query schema
 struct<>
 -- !query output
@@ -336,6 +611,233 @@ struct<a:int>
 
 -- !query
 DROP TABLE streaming_sql_golden_object_field_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_star_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_star_sink (a INT, b INT, shape STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_star_flow AS
+INSERT INTO streaming_sql_golden_object_star_sink BY NAME
+SELECT o.*, typeof(o) AS shape
+FROM (
+  SELECT * EXCEPT (o.c)
+  FROM (
+    SELECT object('a', v, 'c', 'x', 'b', v + 1) AS o
+    FROM STREAM(streaming_sql_golden_object_enabled_source)))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_star_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a, b, shape FROM streaming_sql_golden_object_star_sink ORDER BY a
+-- !query schema
+struct<a:int,b:int,shape:string>
+-- !query output
+1	2	object<a:int,b:int>
+2	3	object<a:int,b:int>
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_star_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_xml_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_xml_sink (a INT, shape STRING) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_xml_flow AS
+INSERT INTO streaming_sql_golden_object_xml_sink BY NAME
+SELECT o.n.a AS a, typeof(o) AS shape
+FROM (
+  SELECT from_xml(to_xml(object('n', object('a', v))), 'OBJECT<n OBJECT<a INT>>') AS o
+  FROM STREAM(streaming_sql_golden_object_enabled_source))
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_xml_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a, shape FROM streaming_sql_golden_object_xml_sink ORDER BY a
+-- !query schema
+struct<a:int,shape:string>
+-- !query output
+1	object<n:object<a:int>>
+2	object<n:object<a:int>>
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_xml_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_group_source
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_group_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_group_source (
+  event_time TIMESTAMP, a INT, d DOUBLE) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+INSERT INTO streaming_sql_golden_object_group_source VALUES
+  (TIMESTAMP '2024-01-01 00:00:01', 1, 0.0D),
+  (TIMESTAMP '2024-01-01 00:00:02', 1, -0.0D),
+  (TIMESTAMP '2024-01-01 00:00:03', NULL, 0.0D)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_group_sink (
+  a INT, d DOUBLE, event_count BIGINT) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_group_flow AS
+INSERT INTO streaming_sql_golden_object_group_sink BY NAME
+SELECT object('a', a, 'd', d).a AS a, object('a', a, 'd', d).d AS d, count(*) AS event_count
+FROM STREAM(streaming_sql_golden_object_group_source)
+  WATERMARK event_time DELAY OF INTERVAL 10 SECONDS
+GROUP BY window(event_time, '1 minute'), object('a', a, 'd', d)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_group_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT * FROM streaming_sql_golden_object_group_sink ORDER BY a
+-- !query schema
+struct<a:int,d:double,event_count:bigint>
+-- !query output
+
+
+
+-- !query
+INSERT INTO streaming_sql_golden_object_group_source VALUES
+  (TIMESTAMP '2024-01-01 00:00:04', 1, 0.0D),
+  (TIMESTAMP '2024-01-01 00:10:00', 0, 0.0D)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_group_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT * FROM streaming_sql_golden_object_group_sink ORDER BY a
+-- !query schema
+struct<a:int,d:double,event_count:bigint>
+-- !query output
+NULL	0.0	1
+1	0.0	3
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_group_source
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_group_sink
 -- !query schema
 struct<>
 -- !query output

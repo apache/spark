@@ -99,6 +99,7 @@ from pyspark.sql.types import (
     FileType,
     MapType,
     Row,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -131,8 +132,8 @@ def _replace_char_varchar_with_collation_preserving_string(
             _replace_char_varchar_with_collation_preserving_string(data_type.valueType),
             data_type.valueContainsNull,
         )
-    if isinstance(data_type, StructType):
-        return StructType(
+    if isinstance(data_type, (StructType, SqlObjectType)):
+        return type(data_type)(
             [
                 StructField(
                     field.name,

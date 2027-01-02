@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
 import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
 import org.apache.spark.sql.catalyst.expressions.{Expression, RowOrdering}
 import org.apache.spark.sql.catalyst.expressions.st.STExpressionUtils.isGeoSpatialType
-import org.apache.spark.sql.catalyst.types.{PhysicalDataType, PhysicalNumericType}
+import org.apache.spark.sql.catalyst.types.{DataTypeUtils, PhysicalDataType, PhysicalNumericType}
 import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
@@ -40,6 +40,36 @@ object TypeUtils extends QueryErrorsBase {
   def hasNegativeScale(dt: DataType): Boolean = dt.existsRecursively {
     case d: DecimalType => d.scale < 0
     case _ => false
+  }
+
+  /** Returns true if values of the type contain OBJECT values, also as the storage of a UDT. */
+  def hasObjectType(dt: DataType): Boolean = dt.existsRecursively {
+    case _: SqlObjectType => true
+    case udt: UserDefinedType[_] => hasObjectType(udt.sqlType)
+    case _ => false
+  }
+
+  /**
+   * Whether an equality between values of these types can be evaluated as the key of a join. Types
+   * that do not contain an OBJECT are not restricted here.
+   *
+   * An OBJECT can't be in a key together with a user-defined type, which can also be the one that
+   * is stored as an OBJECT: neither the normalization of floating point numbers nor the rewrite of
+   * collated strings looks into the storage of a user-defined type, so equal values could have
+   * different hashes. The operators that use the keys require the types of both sides to be the
+   * same once made nullable, as `DataTypeUtils.sameType` compares them: it also ignores field
+   * metadata and, when analysis is case-insensitive, the case of STRUCT field names outside an
+   * OBJECT. A comparison accepts more, e.g. OBJECT attributes that are STRUCTs with other field
+   * names.
+   */
+  def canBeJoinKeys(left: DataType, right: DataType): Boolean = {
+    def hasUdt(dt: DataType): Boolean = dt.existsRecursively(_.isInstanceOf[UserDefinedType[_]])
+    if (hasObjectType(left) || hasObjectType(right)) {
+      !hasUdt(left) && !hasUdt(right) &&
+        DataTypeUtils.sameType(left.asNullable, right.asNullable)
+    } else {
+      true
+    }
   }
 
   def checkForOrderingExpr(dt: DataType, caller: String): TypeCheckResult = {
@@ -174,6 +204,25 @@ object TypeUtils extends QueryErrorsBase {
     }
   }
 
+  /**
+   * Checks the OBJECT types in a type that `DataType.fromJson` or `ArrowUtils.fromArrowSchema`
+   * built from user input. Both also restore stored schemas, so unlike the DDL parser they accept
+   * OBJECT when it is disabled, and attribute names that differ only in case.
+   */
+  private[sql] def checkObjectTypes(dataType: DataType, conf: SQLConf): Unit = {
+    dataType.existsRecursively {
+      case o: SqlObjectType =>
+        if (!conf.objectTypeEnabled) throw DataTypeErrors.objectTypeNotEnabledError()
+        o.checkAttributeNames(conf.caseSensitiveAnalysis)
+        false
+      // `existsRecursively` does not look into a UDT.
+      case udt: UserDefinedType[_] =>
+        checkObjectTypes(udt.sqlType, conf)
+        false
+      case _ => false
+    }
+  }
+
   private[sql] def failIfVectorTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
     if (!conf.isVectorTypeEnabled && dataType.existsRecursively(_.isInstanceOf[VectorDataType])) {
       failIfFileTypeDisabled(dataType, conf)
@@ -183,6 +232,7 @@ object TypeUtils extends QueryErrorsBase {
 
   private[sql] def failIfPythonTypeDisabled(dataType: DataType, conf: SQLConf): Unit = {
     checkPreviewTypes(dataType, conf)
+    checkObjectTypes(dataType, conf)
   }
 
   def failUnsupportedDataType(dataType: DataType, conf: SQLConf): Unit = {
@@ -319,9 +369,10 @@ object TypeUtils extends QueryErrorsBase {
       schema.fields.find(f => resolver(f.name, path.head)).flatMap { field =>
         (path.tail, field.dataType) match {
           case (Seq(), _) => Some(Seq(field.name) -> field)
-          case (tail, s: StructType) => find(s, tail).map { case (p, f) => (field.name +: p, f) }
-          case (tail, ArrayType(s: StructType, _)) =>
-            find(s, tail).map { case (p, f) => (field.name +: p, f) }
+          case (tail, StructLike(fields)) =>
+            find(StructType(fields), tail).map { case (p, f) => (field.name +: p, f) }
+          case (tail, ArrayType(StructLike(fields), _)) =>
+            find(StructType(fields), tail).map { case (p, f) => (field.name +: p, f) }
           case _ => None
         }
       }

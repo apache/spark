@@ -142,12 +142,18 @@ case class ToTimeParser(fmt: Option[String]) {
     }
   }
 
-  def parse(s: UTF8String): Long = withErrorCondition(s, fmt)(formatter.parse(s.toString))
+  // The parser keeps up to nanoseconds, but `to_time` returns TIME(6).
+  private def truncate(nanos: Long): Long =
+    DateTimeUtils.truncateTimeToPrecision(nanos, TimeType.DEFAULT_PRECISION)
+
+  def parse(s: UTF8String): Long = withErrorCondition(s, fmt) {
+    truncate(formatter.parse(s.toString))
+  }
 
   def parse(s: UTF8String, fmt: UTF8String): Long = {
     val format = fmt.toString
     withErrorCondition(s, Some(format)) {
-      TimeFormatter(format, isParsing = true).parse(s.toString)
+      truncate(TimeFormatter(format, isParsing = true).parse(s.toString))
     }
   }
 
@@ -445,7 +451,8 @@ case class SecondsOfTime(child: Expression)
 
 @ExpressionDescription(
   usage = """
-    _FUNC_(expr) - Returns the second component of the given expression.
+    _FUNC_(expr) - Returns the second component of the given expression as an integer,
+    discarding fractional seconds.
 
     If `expr` is a TIMESTAMP or a string that can be cast to timestamp,
     it returns the second of that timestamp.
@@ -469,6 +476,10 @@ case class SecondsOfTime(child: Expression)
        59
       > SELECT _FUNC_(TIME'13:25:59.999999');
        59
+  """,
+  note = """
+    To include fractional seconds in a decimal result, use `extract(SECOND FROM expr)`
+    or `date_part('SECOND', expr)` instead.
   """,
   since = "1.5.0",
   group = "datetime_funcs")
@@ -879,7 +890,7 @@ abstract class TimeFromBase extends UnaryExpression with RuntimeReplaceable with
   arguments = """
     Arguments:
       * seconds - seconds since midnight (0 to 86399.999999).
-                  Supports decimals for fractional seconds.
+                  Supports decimals for fractional seconds, rounded half up to microseconds.
         An expression that evaluates to a numeric.
   """,
   examples = """

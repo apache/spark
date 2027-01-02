@@ -229,6 +229,21 @@ class OffsetSeqLogSuite extends SharedSparkSession {
       SQLConf.REMOVE_NOOP_UNION_CAN_REMOVE_STATEFUL_STREAMING_CHILDREN.key).contains("false"))
   }
 
+  test("SPARK-62903: old checkpoints keep their plan of a left semi join over a union") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION
+    assert(!metadata.conf.contains(entry.key))
+    assert(!OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+  }
+
+  test("SPARK-62903: new checkpoints split a left semi join over a union") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.CAN_PUSH_STATEFUL_LEFT_SEMI_JOIN_THROUGH_STREAMING_UNION.key).contains("true"))
+  }
+
   test("SPARK-61988: old checkpoints keep evicting stream-stream join state by the event time") {
     val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
     val metadata = offsetSeq.metadataOpt.get
@@ -295,6 +310,26 @@ class OffsetSeqLogSuite extends SharedSparkSession {
     val metadata = OffsetSeqMetadata(
       batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
     assert(metadata.conf.get(SQLConf.STREAMING_WATERMARK_READ_WINDOW_END.key).contains("true"))
+  }
+
+  test("SPARK-63443: old checkpoints keep reading allowMultiple where it is first used") {
+    val (_, offsetSeq) = readFromResource("offset-log-version-2.1.0")
+    val metadata = offsetSeq.metadataOpt.get
+    val entry = SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER
+    assert(!metadata.conf.contains(entry.key))
+    assert(!OffsetSeqMetadata.readValue(metadata, entry).toBoolean)
+    // The restored value replaces the session value.
+    val sessionConf = spark.sessionState.conf.clone()
+    sessionConf.setConf(entry, true)
+    OffsetSeqMetadata.setSessionConf(metadata, sessionConf)
+    assert(!sessionConf.getConf(entry))
+  }
+
+  test("SPARK-63443: new checkpoints record reading allowMultiple on the driver") {
+    val metadata = OffsetSeqMetadata(
+      batchWatermarkMs = 0, batchTimestampMs = 0, spark.conf)
+    assert(metadata.conf.get(
+      SQLConf.STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key).contains("true"))
   }
 
   test("SPARK-60632: regex pattern cost estimate is version 0 for old checkpoints") {

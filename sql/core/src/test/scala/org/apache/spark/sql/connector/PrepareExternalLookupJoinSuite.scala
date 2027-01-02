@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap,
   AttributeReference, AttributeSet, BindReferences, Cast, Coalesce, EqualTo, EvalMode, Expression,
   ExternalUserDefinedFunction, Literal, NamedExpression, Not, Predicate => CatalystPredicate, Upper}
-import org.apache.spark.sql.catalyst.optimizer.ColumnPruning
+import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, ConstantFolding}
 import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftAnti, LeftOuter, LeftSemi,
   PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical.{ExecuteExternalUDF, ExternalLookupFilter,
@@ -236,7 +236,6 @@ class PrepareExternalLookupJoinSuite extends PlanTest {
       // residual.
       assert(matches(residual, row("x", null)) === false)
       val error = intercept[Exception](matches(conjunction, row("x", null)))
-      // The catalyst DSL turns a String operand of `===` into an expression.
       assert(error.asInstanceOf[SparkThrowable].getCondition == "CAST_INVALID_INPUT")
       // Otherwise the residual matches the rows that the conjunction matches.
       Seq(row("2", "2"), row("-2", "-2"), row("2", "3")).foreach { input =>
@@ -590,6 +589,36 @@ class PrepareExternalLookupJoinSuite extends PlanTest {
     assert(prepared.output.drop(stream.output.length).forall(_.nullable))
     assert(prepared.copy(joinType = Inner).output.drop(stream.output.length)
       .forall(_.nullable === false))
+  }
+
+  test("a provably empty lookup join keeps its output, with the nullability of each join type") {
+    val lookup = lookupRelation(PlanningExternalLookupTable("id INT, value STRING NOT NULL"))
+    Seq(Inner, LeftOuter).foreach { joinType =>
+      val join = lookupJoin(lookup, Literal.FalseLiteral, joinType)
+      // A NOT NULL column of a type with a default value stays NOT NULL through constant folding.
+      val prepared = ConstantFolding(PrepareExternalLookupJoin(join))
+      assert(prepared.output.map(attr => (attr.exprId, attr.dataType, attr.nullable)) ===
+        join.output.map(attr => (attr.exprId, attr.dataType, attr.nullable)), joinType)
+    }
+  }
+
+  test("a provably empty lookup join keeps NOT NULL columns of a type without a default value") {
+    // GEOMETRY, GEOGRAPHY and VECTOR have no default value, also within a struct, and the join
+    // keeps the metadata of each lookup column, such as its comment. This checks the rule's output;
+    // ConstantFolding may make such a column nullable again.
+    withSQLConf(SQLConf.VECTOR_TYPE_ENABLED.key -> "true") {
+      val lookup = lookupRelation(PlanningExternalLookupTable(
+        "id INT, value STRING NOT NULL COMMENT 'kept', g GEOMETRY(4326) NOT NULL, " +
+          "s STRUCT<h: GEOGRAPHY(4326) NOT NULL> NOT NULL, v VECTOR(3, FLOAT) NOT NULL"))
+      Seq(Inner, LeftOuter).foreach { joinType =>
+        val join = lookupJoin(lookup, Literal.FalseLiteral, joinType)
+        val prepared = PrepareExternalLookupJoin(join)
+        val Seq(preparedShape, joinShape) = Seq(prepared.output, join.output).map(_.map { attr =>
+          (attr.exprId, attr.dataType, attr.nullable, attr.metadata)
+        })
+        assert(preparedShape === joinShape, joinType)
+      }
+    }
   }
 
   test("a prepared lookup join reads its parameters and the residual's stream columns") {

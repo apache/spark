@@ -32,18 +32,19 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
- * Converts an XML input string to a [[StructType]] with the specified schema.
+ * Converts an XML input string to a [[StructType]], [[SqlObjectType]] or [[VariantType]] with the
+ * specified schema.
  * It is assumed that the XML input string constitutes a single record; so the
  * [[rowTag]] option will be not applicable.
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(xmlStr, schema[, options]) - Returns a struct value with the given `xmlStr` and `schema`.",
+  usage = "_FUNC_(xmlStr, schema[, options]) - Returns a struct, object or variant value with the given `xmlStr` and `schema`.",
   arguments = """
     Arguments:
       * xmlStr - A string expression containing a single XML record to parse.
-      * schema - The schema of the output struct, as a DDL-formatted string or a schema
-          expression.
+      * schema - The schema of the output struct, object or variant, as a DDL-formatted string
+          or a schema expression.
       * options - Optional. A map of key-value pairs controlling how the XML is parsed.
   """,
   examples = """
@@ -104,7 +105,7 @@ case class XmlToStructs(
       timeZoneId = None)
 
   override def checkInputDataTypes(): TypeCheckResult = nullableSchema match {
-    case _: StructType | _: VariantType =>
+    case _: StructType | _: SqlObjectType | _: VariantType =>
       val checkResult = ExprUtils.checkXmlSchema(nullableSchema)
       if (checkResult.isFailure) checkResult else super.checkInputDataTypes()
     case _ =>
@@ -256,14 +257,14 @@ case class SchemaOfXml(
 }
 
 /**
- * Converts a [[StructType]] to a XML output string.
+ * Converts a [[StructType]], [[SqlObjectType]] or [[VariantType]] to a XML output string.
  */
 // scalastyle:off line.size.limit
 @ExpressionDescription(
-  usage = "_FUNC_(expr[, options]) - Returns a XML string with a given struct value",
+  usage = "_FUNC_(expr[, options]) - Returns a XML string with a given struct, object or variant value",
   arguments = """
     Arguments:
-      * expr - A struct-valued expression to convert to an XML string.
+      * expr - A struct, object or variant expression to convert to an XML string.
       * options - Optional. A map of key-value pairs controlling how the XML is generated.
   """,
   examples = """
@@ -312,7 +313,7 @@ case class StructsToXml(
         messageParameters = Map(
           "functionName" -> toSQLId(prettyName),
           "dataType" -> toSQLType(dt)))
-      case _: StructType => TypeCheckSuccess
+      case _: StructType | _: SqlObjectType => TypeCheckSuccess
       case _: VariantType => TypeCheckSuccess
       case _ => DataTypeMismatch(
         errorSubClass = "UNEXPECTED_INPUT_TYPE",

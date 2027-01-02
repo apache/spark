@@ -25,11 +25,13 @@ from decimal import Decimal
 
 from pyspark.sql.streaming.state import GroupState, GroupStateTimeout
 from pyspark.sql.types import (
+    ArrayType,
     DecimalType,
     FileRef,
     FileType,
     LongType,
     Row,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -124,6 +126,88 @@ class GroupedApplyInPandasWithStateTestsMixin:
             }
 
         self._test_apply_in_pandas_with_state_basic(func, check_results)
+
+    def test_apply_in_pandas_with_state_below_sort_merge_join(self):
+        # SPARK-63433: a compatibility test. A sort-merge join with a static left side does not
+        # read its right child in a shuffle partition in which the static side has no rows. The
+        # shuffle between the stateful operator and the join gives the operator its own stage here,
+        # so the test passes without the change of SPARK-63433. It keeps the result of this
+        # query shape checked: the stateful operator must still process its input and commit its
+        # state, so that the next micro-batch succeeds.
+        output_type = StructType(
+            [StructField("key", StringType()), StructField("countAsString", StringType())]
+        )
+        state_type = StructType([StructField("c", LongType())])
+
+        def func(key, pdf_iter, state):
+            total_len = state.get[0] if state.exists else 0
+            for pdf in pdf_iter:
+                total_len += len(pdf)
+            state.update((total_len,))
+            yield pd.DataFrame({"key": [key[0]], "countAsString": [str(total_len)]})
+
+        # The function runs in the server process in Spark Connect, so it asserts the result
+        # itself, and the query fails when an assertion fails.
+        def check_results(batch_df, batch_id):
+            rows = sorted(tuple(row) for row in batch_df.collect())
+            assert rows == [("hello", 100, "hello", str(batch_id + 1))], (batch_id, rows)
+
+        input_path = tempfile.mkdtemp()
+        for q in self.spark.streams.active:
+            q.stop()
+
+        def write_input(file_name):
+            with open(input_path + "/" + file_name, "w") as fw:
+                fw.write("hello\n")
+
+        # The static side has one key, so most of the 5 shuffle partitions of it are empty. The
+        # broadcast threshold is off so that the planner picks a sort-merge join.
+        static_df = self.spark.createDataFrame([("hello", 100)], "sk string, sv int")
+        with self.sql_conf({"spark.sql.autoBroadcastJoinThreshold": "-1"}):
+            df = self.spark.readStream.format("text").load(input_path)
+            stateful_df = df.groupBy(df["value"]).applyInPandasWithState(
+                func, output_type, state_type, "Update", GroupStateTimeout.NoTimeout
+            )
+            q = (
+                static_df.join(stateful_df, static_df["sk"] == stateful_df["key"])
+                .writeStream.foreachBatch(check_results)
+                .outputMode("update")
+                .start()
+            )
+            try:
+                write_input("first.txt")
+                q.processAllAvailable()
+                write_input("second.txt")
+                q.processAllAvailable()
+                self.assertTrue(q.exception() is None)
+                self.assertEqual(q.lastProgress["batchId"], 1)
+            finally:
+                q.stop()
+                shutil.rmtree(input_path, ignore_errors=True)
+
+    def test_apply_in_pandas_with_state_object_type(self):
+        obj = SqlObjectType([StructField("a", LongType()), StructField("b", StringType())])
+        output_type = StructType(
+            [
+                StructField("key", StringType()),
+                StructField("o", obj),
+                StructField("arr", ArrayType(obj)),
+            ]
+        )
+
+        def func(key, pdf_iter, state):
+            state.update((sum(len(pdf) for pdf in pdf_iter),))
+            value = {"a": state.get[0], "b": key[0]}
+            yield pd.DataFrame({"key": [key[0]], "o": [value], "arr": [[value]]})
+
+        def check_results(batch_df, _):
+            assert batch_df.schema == output_type
+            assert batch_df.sort("key").collect() == [
+                Row(key=key, o=Row(a=1, b=key), arr=[Row(a=1, b=key)]) for key in ("hello", "this")
+            ]
+
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            self._test_apply_in_pandas_with_state_basic(func, check_results, output_type)
 
     def test_apply_in_pandas_with_state_basic_no_state(self):
         def func(key, pdf_iter, state):

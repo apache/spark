@@ -1962,8 +1962,7 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "year(date1) = 2022 AND quarter(date1) = 2")
     checkFiltersRemoved(df2)
     val expectedPlanFragment2 =
-      "[DATE1 IS NOT NULL, EXTRACT(YEAR FROM DATE1) = 2022, " +
-        "EXTRACT(QUARTER FROM DATE1) = 2]"
+      "[DATE1 IS NOT NULL, DATE1 >= 18993, DATE1 < 19358, EXTRACT(QUARTER FROM DATE1) = 2]"
     checkPushedInfo(df2, expectedPlanFragment2)
     checkAnswer(df2, Seq(Row("amy"), Row("alex")))
 
@@ -2065,6 +2064,24 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
         SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true",
         SQLConf.LEGACY_JDBC_SESSION_ZONE_TIMESTAMP_LITERAL.key -> "true") {
       checkDatetimeFieldsInSessionTimeZone(fixed = false)
+    }
+  }
+
+  test("SPARK-62680: year() = 9999 returns rows with date 9999-12-31") {
+    withConnection { conn =>
+      conn.prepareStatement(
+        "CREATE TABLE \"test\".\"year_end\" (name TEXT(32), date1 DATE)").executeUpdate()
+      conn.prepareStatement("INSERT INTO \"test\".\"year_end\" VALUES " +
+        "('open', '9999-12-31'), ('closed', '2020-01-01')").executeUpdate()
+    }
+    try {
+      withSQLConf(SQLConf.DATETIME_JAVA8API_ENABLED.key -> "false") {
+        checkAnswer(
+          sql("SELECT name FROM h2.test.year_end WHERE year(date1) = 9999"),
+          Seq(Row("open")))
+      }
+    } finally {
+      withConnection(_.prepareStatement("DROP TABLE \"test\".\"year_end\"").executeUpdate())
     }
   }
 
@@ -2417,6 +2434,15 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "rpad(name, 5, '*') = 'jen**'")
     checkPushedInfo(df10, "[NAME IS NOT NULL, (RPAD(NAME, 5, '*')) = 'jen**']")
     checkAnswer(df10, Seq(Row(6, "jen", 12000, 1200, true)))
+  }
+
+  test("SPARK-63225: a filter with a CAST to a collated string is evaluated by Spark") {
+    // H2 would reject the pushed `CAST(NAME AS string collate UTF8_LCASE)`.
+    val df = sql("SELECT * FROM h2.test.employee WHERE " +
+      "CAST(name AS STRING COLLATE UTF8_LCASE) = 'JEN'")
+    checkFiltersRemoved(df, false)
+    checkPushedInfo(df, "PushedFilters: [NAME IS NOT NULL]")
+    checkAnswer(df, Seq(Row(6, "jen", 12000, 1200, true)))
   }
 
   test("CHAR padding preserves JDBC row selection before a throwable projection") {

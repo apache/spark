@@ -36,7 +36,7 @@ object RewriteCollationJoin extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = plan transform {
     case j @ Join(_, _, _, Some(condition), _) =>
       val newCondition = condition transform {
-        case e @ Equality(l: AttributeReference, r: AttributeReference) =>
+        case e @ Equality(l, r) if canRewrite(l, r) =>
           e.withNewChildren(Seq(processExpression(l, l.dataType), processExpression(r, r.dataType)))
       }
       if (!newCondition.fastEquals(condition)) {
@@ -47,9 +47,29 @@ object RewriteCollationJoin extends Rule[LogicalPlan] {
   }
 
   /**
+   * Whether the rule rewrites an equality of `left` and `right`. Without a cast that type coercion
+   * tagged for comparing values with OBJECTs, both must be columns. With such a cast on either
+   * side, each operand may be any deterministic expression that references exactly one column,
+   * such as a column whose CHAR attributes are padded.
+   */
+  private def canRewrite(left: Expression, right: Expression): Boolean = {
+    val operands = Seq(left, right)
+    val castsObject = operands.exists {
+      case c: Cast => c.containsTag(Cast.OBJECT_COMPARISON)
+      case _ => false
+    }
+    if (castsObject) {
+      operands.forall(e => e.deterministic && e.references.size == 1)
+    } else {
+      operands.forall(_.isInstanceOf[AttributeReference])
+    }
+  }
+
+  /**
    * Recursively process the expression in order to replace non-binary collated strings with their
    * associated collation keys. This is necessary to ensure that the join condition is evaluated
-   * correctly for all types containing non-binary collated strings, including structs and arrays.
+   * correctly for all types containing non-binary collated strings, including structs, OBJECTs and
+   * arrays.
    */
   private def processExpression(expr: Expression, dt: DataType): Expression = {
     dt match {
@@ -61,8 +81,8 @@ object RewriteCollationJoin extends Rule[LogicalPlan] {
       case _: StringType =>
           CollationKey(expr)
 
-      // Recursively process struct fields for non-binary structs.
-      case StructType(fields) =>
+      // Recursively process the fields of non-binary structs and OBJECTs.
+      case StructLike(fields) =>
         processStruct(expr, fields)
 
       // Recursively process array elements for non-binary arrays.
@@ -79,10 +99,15 @@ object RewriteCollationJoin extends Rule[LogicalPlan] {
     val struct = CreateNamedStruct(fields.zipWithIndex.flatMap { case (f, i) =>
       Seq(Literal(f.name), processExpression(GetStructField(str, i, Some(f.name)), f.dataType))
     }.toImmutableArraySeq)
+    val value = str.dataType match {
+      case _: SqlObjectType =>
+        CreateObjectValue(struct, SqlObjectType(struct.dataType.fields))
+      case _ => struct
+    }
     if (str.nullable) {
-      If(IsNull(str), Literal(null, struct.dataType), struct)
+      If(IsNull(str), Literal(null, value.dataType), value)
     } else {
-      struct
+      value
     }
   }
 

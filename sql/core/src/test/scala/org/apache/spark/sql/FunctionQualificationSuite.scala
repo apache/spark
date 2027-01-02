@@ -1896,6 +1896,17 @@ class FunctionQualificationSuite extends SharedSparkSession {
       }
     }
   }
+
+  test("SPARK-62179: disabled OBJECT_DELETE does not hide a user function") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "false") {
+      sql("CREATE TEMPORARY FUNCTION object_delete(a INT, b INT) RETURNS INT RETURN a + b")
+      try {
+        checkAnswer(sql("SELECT object_delete(1, 2)"), Row(3))
+      } finally {
+        sql("DROP TEMPORARY FUNCTION IF EXISTS object_delete")
+      }
+    }
+  }
 }
 
 /**

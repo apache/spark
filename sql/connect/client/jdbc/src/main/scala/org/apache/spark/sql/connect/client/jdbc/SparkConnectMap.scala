@@ -23,9 +23,9 @@ import org.apache.spark.sql.types.MapType
 /**
  * A [[java.util.Map]] backed by a MAP value materialized by the Spark Connect client. JDBC has
  * no dedicated type for maps, so getObject returns a [[java.util.Map]]; entries are converted to
- * standard JDBC objects (nested ARRAY/MAP/STRUCT become [[java.sql.Array]] / [[java.util.Map]] /
- * [[java.sql.Struct]]). toString renders JSON, consistent with [[SparkConnectArray]] and
- * [[SparkConnectStruct]].
+ * standard JDBC objects (nested ARRAY becomes [[java.sql.Array]], MAP becomes
+ * [[java.util.Map]], and STRUCT and OBJECT become [[java.sql.Struct]]). toString renders JSON,
+ * consistent with [[SparkConnectArray]] and [[SparkConnectStruct]].
  */
 private[jdbc] class SparkConnectMap(
     entries: scala.collection.Map[Any, Any],

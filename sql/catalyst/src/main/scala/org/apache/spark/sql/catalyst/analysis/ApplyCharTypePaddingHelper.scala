@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
+import scala.collection.mutable
 import scala.util.control.NonFatal
 
 import org.apache.spark.sql.catalyst.expressions.{
@@ -36,8 +37,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamedExpression,
   Or,
   OuterReference,
-  ScalarSubquery,
-  SubExprUtils
+  ScalarSubquery
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationDef,
@@ -54,14 +54,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   WithCTE
 }
-import org.apache.spark.sql.catalyst.trees.TreePattern.{
-  BINARY_COMPARISON,
-  IN,
-  IN_SUBQUERY,
-  INSET,
-  OUTER_REFERENCE
-}
-import org.apache.spark.sql.catalyst.trees.TreePatternBits
+import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY, INSET}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
 import org.apache.spark.sql.internal.SQLConf
@@ -81,6 +74,48 @@ object ApplyCharTypePaddingHelper {
       case _ => None
     }
   }
+
+  /**
+   * A cast that type coercion adds to give a value with OBJECTs the common type of a comparison,
+   * for example because the attribute names differ in case. The padding looks for a column below
+   * it. When CHAR and VARCHAR are first-class types, the cast compares the CHAR types itself.
+   */
+  private object CommonTypeCast {
+    def unapply(e: Expression): Option[Expression] = e match {
+      case c: Cast if c.containsTag(Cast.OBJECT_COMPARISON) &&
+          !SQLConf.get.charVarcharFirstClassTypes => Some(c.child)
+      case _ => None
+    }
+  }
+
+  /** A column or an outer reference to one, also below a [[CommonTypeCast]]. */
+  private object ColumnOperand {
+    def unapply(e: Expression): Option[Attribute] = e match {
+      case AttrOrOuterRef(attr) => Some(attr)
+      case CommonTypeCast(AttrOrOuterRef(attr)) => Some(attr)
+      case _ => None
+    }
+  }
+
+  /** An element of an IN list that is a column, also below a [[CommonTypeCast]]. */
+  private object ColumnElement {
+    def unapply(e: Expression): Option[Attribute] = e match {
+      case a: Attribute => Some(a)
+      case CommonTypeCast(a: Attribute) => Some(a)
+      case _ => None
+    }
+  }
+
+  /** Replaces the column `attr` that `operand` matched as a [[ColumnOperand]] with `padded`. */
+  private def replaceColumn(operand: Expression, attr: Attribute, padded: Expression): Expression =
+    operand match {
+      case _ if padded eq attr => operand
+      case CommonTypeCast(child) =>
+        operand.withNewChildren(Seq(replaceColumn(child, attr, padded)))
+      case _: OuterReference =>
+        padded.transform { case a: Attribute if a.semanticEquals(attr) => OuterReference(a) }
+      case _ => padded
+    }
 
   /**
    * The column or the constant that a field of a row value an aggregate groups by stands for,
@@ -125,48 +160,6 @@ object ApplyCharTypePaddingHelper {
     } else {
       Some(CharVarcharReadMode.fromConf(conf).isEmpty &&
         !conf.getConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
-    }
-  }
-
-  /**
-   * Pads the string comparisons with CHAR columns that contain an outer reference in the
-   * operators of a resolved subquery plan, as the configs decide, see
-   * [[stringComparisonPadCharCol]]. It does not descend into the plans of the subqueries nested
-   * in it, which are padded when they are resolved, and it leaves the comparisons without an
-   * outer reference to the [[ApplyCharTypePadding]] rule, which runs after resolution.
-   *
-   * It calls `onSameTypedColumnsPadded` before it pads two columns of the same type if the padding
-   * of a side that is an outer reference refers to its column more than once, see
-   * [[singleNodePaddingForStringComparison]].
-   */
-  private[sql] def paddingForCorrelatedStringComparison(
-      plan: LogicalPlan,
-      conf: SQLConf,
-      onSameTypedColumnsPadded: () => Unit): LogicalPlan = {
-    stringComparisonPadCharCol(conf) match {
-      case Some(padCharCol) =>
-        val constantString = new ConstantString(plan)
-        val cond = (bits: TreePatternBits) => bits.containsPattern(OUTER_REFERENCE) &&
-          bits.containsAnyPattern(BINARY_COMPARISON, IN, IN_SUBQUERY)
-        plan.resolveOperatorsUpWithPruning(cond) {
-          case operator =>
-            operator.transformExpressionsUpWithPruning(cond) {
-              case e if !e.childrenResolved => e
-              // The tree pattern bits of a subquery expression include those of its plan, so an
-              // IN subquery whose list query alone refers to this plan passes `cond`. Pad only the
-              // comparisons whose own operands hold an outer reference.
-              case e @ (_: BinaryComparison | _: In | _: InSubquery)
-                  if !SubExprUtils.containsOuter(e) => e
-              case withChildrenResolved =>
-                singleNodePaddingForStringComparison(
-                  withChildrenResolved,
-                  padCharCol,
-                  constantString,
-                  Some(onSameTypedColumnsPadded)
-                )
-            }
-        }
-      case None => plan
     }
   }
 
@@ -311,16 +304,12 @@ object ApplyCharTypePaddingHelper {
    * Two columns of the same type compared with each other, or a column value of an IN subquery
    * and the column of the same type that the subquery returns at its position, are padded only if
    * `padCharCol` is true and they have different expression IDs: a column compared with itself
-   * needs no padding. If `onSameTypedColumnsPadded` is given, it is called before such columns are
-   * padded if the padding of a side that is an outer reference refers to its column more than
-   * once, as the padding of a nullable struct column does. The value and the columns of
-   * `value IN (list)` are padded without calling it, whatever their types and expression IDs.
+   * needs no padding.
    */
   private[sql] def singleNodePaddingForStringComparison(
       expression: Expression,
       padCharCol: Boolean,
-      constantString: ConstantString,
-      onSameTypedColumnsPadded: Option[() => Unit] = None): Expression = {
+      constantString: ConstantString): Expression = {
     val inWithMixedPadding = new InWithMixedPadding(constantString)
     expression match {
       // String literal is treated as char type when it's compared to a char type column.
@@ -348,9 +337,14 @@ object ApplyCharTypePaddingHelper {
       // from the grouping expression (see `GroupedRowField`), is padded as a comparison of the
       // column or constant is.
       case b @ BinaryComparison(left, right)
-          if Seq(left, right).exists(GroupedRowFieldOperand.unapply(_).isDefined) =>
+          if Seq(left, right).exists {
+            case GroupedRowFieldOperand(_) | CommonTypeCast(GroupedRowFieldOperand(_)) => true
+            case _ => false
+          } =>
         val operands = Seq(left, right).map {
           case GroupedRowFieldOperand(operand) => operand
+          case cast @ CommonTypeCast(GroupedRowFieldOperand(operand)) =>
+            cast.withNewChildren(Seq(operand))
           case other => other
         }
         val unpadded = b.withNewChildren(operands)
@@ -358,6 +352,8 @@ object ApplyCharTypePaddingHelper {
           case padded: BinaryComparison if !padded.fastEquals(unpadded) =>
             padded.withNewChildren(padded.children.zip(Seq(left, right)).map {
               case (child, field @ GroupedRowFieldOperand(operand)) =>
+                child.transformUp { case e if e.semanticEquals(operand) => field }
+              case (child, CommonTypeCast(field @ GroupedRowFieldOperand(operand))) =>
                 child.transformUp { case e if e.semanticEquals(operand) => field }
               case (child, _) => child
             })
@@ -407,38 +403,22 @@ object ApplyCharTypePaddingHelper {
         padInSetWithLiterals(i, padCharCol)
 
       // For char type column or inner field comparison, pad the shorter one to the longer length.
-      case b @ BinaryComparison(e1 @ AttrOrOuterRef(left), e2 @ AttrOrOuterRef(right))
+      case b @ BinaryComparison(e1 @ ColumnOperand(left), e2 @ ColumnOperand(right))
           // For the same attribute, they must be the same length and no padding is needed.
           if !left.semanticEquals(right) =>
-        val outerRefs = (e1, e2) match {
-          case (_: OuterReference, _: OuterReference) => Seq(left, right)
-          case (_: OuterReference, _) => Seq(left)
-          case (_, _: OuterReference) => Seq(right)
-          case _ => Nil
-        }
-        val newChildren =
+        val Seq(newLeft, newRight) =
           CharVarcharUtils.addPaddingInStringComparison(Seq(left, right), padCharCol)
-        onSameTypedColumnsPadded.foreach { callback =>
-          checkSameTypedColumnsPadded(
-            Seq(e1 -> newChildren.head, e2 -> newChildren(1)), left, right, callback)
-        }
-        if (outerRefs.nonEmpty) {
-          b.withNewChildren(newChildren.map(_.transform {
-            case a: Attribute if outerRefs.exists(_.semanticEquals(a)) => OuterReference(a)
-          }))
-        } else {
-          b.withNewChildren(newChildren)
-        }
+        b.withNewChildren(
+          Seq(replaceColumn(e1, left, newLeft), replaceColumn(e2, right, newRight)))
 
-      case i @ In(AttrOrOuterRef(_), list) if list.forall(_.isInstanceOf[Attribute]) =>
+      case i @ In(ColumnOperand(_), list) if list.forall(ColumnElement.unapply(_).isDefined) =>
         padInWithColumns(i, padCharCol)
 
       // A subquery that returns a constant string is padded as an IN list of that literal, and
       // one that returns columns as an IN list of those columns.
       case i @ InSubquery(_, query: ListQuery) if i.resolved =>
         padInSubqueryWithConstant(i, query, padCharCol, constantString)
-          .getOrElse(
-            padInSubqueryWithColumns(i, query, padCharCol, onSameTypedColumnsPadded))
+          .getOrElse(padInSubqueryWithColumns(i, query, padCharCol))
 
       case other => other
     }
@@ -507,18 +487,15 @@ object ApplyCharTypePaddingHelper {
    * common CHAR length of the value and the elements.
    */
   private def padInWithColumns(i: In, padCharCol: Boolean): Expression = i.value match {
-    case e @ AttrOrOuterRef(attr) =>
-      val newChildren = CharVarcharUtils.addPaddingInStringComparison(
-        attr +: i.list.map(_.asInstanceOf[Attribute]),
-        padCharCol
-      )
-      if (e.isInstanceOf[OuterReference]) {
-        i.copy(value = newChildren.head.transform {
-          case a: Attribute if a.semanticEquals(attr) => OuterReference(a)
-        }, list = newChildren.tail)
-      } else {
-        i.copy(value = newChildren.head, list = newChildren.tail)
-      }
+    case e @ ColumnOperand(attr) =>
+      val columns = i.list.collect { case ColumnElement(column) => column }
+      val newChildren =
+        CharVarcharUtils.addPaddingInStringComparison(attr +: columns, padCharCol)
+      i.copy(
+        value = replaceColumn(e, attr, newChildren.head),
+        list = i.list.zip(columns).zip(newChildren.tail).map { case ((element, column), padded) =>
+          replaceColumn(element, column, padded)
+        })
     case _ => i
   }
 
@@ -561,7 +538,9 @@ object ApplyCharTypePaddingHelper {
    * pads them: wherever both hold a CHAR type, as top-level columns or as fields or elements of
    * struct and array columns, their CHAR values are padded to the common length. A column of the
    * subquery is padded in a projection over its plan, which keeps the name and the position of
-   * every column. The other values and columns are left as they are.
+   * every column. If type coercion casts it to the common type of values with OBJECTs, and CHAR
+   * and VARCHAR are not first-class types, it is padded below the cast. The other values and
+   * columns are left as they are, such as a STRUCT column without OBJECTs that coercion casts.
    *
    * TODO: A literal value compared with a CHAR column of the subquery is not padded, as a literal
    * value with an IN list of CHAR columns is not. A CHAR column compared with a scalar subquery
@@ -570,66 +549,58 @@ object ApplyCharTypePaddingHelper {
   private def padInSubqueryWithColumns(
       i: InSubquery,
       query: ListQuery,
-      padCharCol: Boolean,
-      onSameTypedColumnsPadded: Option[() => Unit]): Expression = {
+      padCharCol: Boolean): Expression = {
     val outputs = query.childOutputs
+    // The casts that type coercion adds to the columns of the subquery.
+    val castOutputs = query.plan match {
+      case Project(projectList, _) =>
+        projectList.collect { case a @ Alias(CommonTypeCast(_), _) => a.exprId -> a.child }.toMap
+      case _ => Map.empty[ExprId, Expression]
+    }
+    val paddedCasts = mutable.Map.empty[ExprId, Expression]
     val paddedPairs = i.values.zip(outputs).map {
-      case (e @ AttrOrOuterRef(attr), output) if !attr.semanticEquals(output) =>
-        val Seq(newValue, newOutput) =
-          CharVarcharUtils.addPaddingInStringComparison(Seq(attr, output), padCharCol)
-        onSameTypedColumnsPadded.foreach { callback =>
-          checkSameTypedColumnsPadded(Seq(e -> newValue), attr, output, callback)
+      case (e @ ColumnOperand(attr), output) if !attr.semanticEquals(output) =>
+        castOutputs.get(output.exprId) match {
+          case Some(cast @ ColumnOperand(column)) =>
+            val Seq(newValue, newColumn) =
+              CharVarcharUtils.addPaddingInStringComparison(Seq(attr, column), padCharCol)
+            if (newColumn ne column) {
+              paddedCasts(output.exprId) = replaceColumn(cast, column, newColumn)
+            }
+            replaceColumn(e, attr, newValue) -> output
+          case _ =>
+            val Seq(newValue, newOutput) =
+              CharVarcharUtils.addPaddingInStringComparison(Seq(attr, output), padCharCol)
+            replaceColumn(e, attr, newValue) -> newOutput
         }
-        val value = if (newValue eq attr) {
-          e
-        } else if (e.isInstanceOf[OuterReference]) {
-          newValue.transform { case a: Attribute if a.semanticEquals(attr) => OuterReference(a) }
-        } else {
-          newValue
-        }
-        value -> newOutput
       case (value, output) => value -> output
     }
     val (newValues, newOutputs) = paddedPairs.unzip
     val outputsPadded = newOutputs.zip(outputs).exists { case (n, o) => n ne o }
-    if (!outputsPadded && newValues.zip(i.values).forall { case (n, v) => n eq v }) {
+    if (!outputsPadded && paddedCasts.isEmpty &&
+        newValues.zip(i.values).forall { case (n, v) => n eq v }) {
       i
     } else {
-      val newQuery = if (outputsPadded) {
+      val planWithPaddedCasts = query.plan match {
+        case p: Project if paddedCasts.nonEmpty =>
+          p.copy(projectList = p.projectList.map {
+            case a: Alias if paddedCasts.contains(a.exprId) =>
+              a.withNewChildren(Seq(paddedCasts(a.exprId))).asInstanceOf[NamedExpression]
+            case other => other
+          })
+        case other => other
+      }
+      val newPlan = if (outputsPadded) {
         val projectList = newOutputs.zip(outputs).map {
           case (output: Attribute, _) => output
           case (padded, output) => Alias(padded, output.name)()
         } ++ query.plan.output.drop(outputs.length)
-        query.withNewPlan(Project(projectList, query.plan))
+        Project(projectList, planWithPaddedCasts)
       } else {
-        query
+        planWithPaddedCasts
       }
+      val newQuery = if (newPlan eq query.plan) query else query.withNewPlan(newPlan)
       i.copy(values = newValues, query = newQuery)
-    }
-  }
-
-  /**
-   * Calls `onSameTypedColumnsPadded` if `left` and `right` have the same type and the padding of a
-   * side that is an outer reference refers to its column more than once. `sides` holds the sides
-   * of the comparison of `left` and `right` that can be outer references, each with its padding.
-   * A padding that refers to the outer column once, such as that of a CHAR or an array column,
-   * leaves the outer references of the subquery as they are, see
-   * [[SubqueryExpressionResolver.padStringComparisons]].
-   */
-  private def checkSameTypedColumnsPadded(
-      sides: Seq[(Expression, Expression)],
-      left: Attribute,
-      right: Attribute,
-      onSameTypedColumnsPadded: () => Unit): Unit = {
-    val outerColumnReferredMoreThanOnce = sides.exists {
-      case (OuterReference(outer: Attribute), padded) =>
-        padded.collect { case a: Attribute if a.semanticEquals(outer) => a }.length > 1
-      case _ => false
-    }
-    if (outerColumnReferredMoreThanOnce &&
-        CharVarcharUtils.getRawType(left.dataType, left.metadata) ==
-          CharVarcharUtils.getRawType(right.dataType, right.metadata)) {
-      onSameTypedColumnsPadded()
     }
   }
 
@@ -651,8 +622,8 @@ object ApplyCharTypePaddingHelper {
       case e
           if valueIsChar && constantString.isCandidate(e) && constantString.unapply(e).isDefined =>
         PaddedLiteral
-      case a: Attribute =>
-        CharVarcharUtils.getRawType(a.metadata)
+      case ColumnElement(a) =>
+        CharVarcharUtils.getRawType(a.dataType, a.metadata)
           .filter(_.existsRecursively(_.isInstanceOf[CharType]))
           .map { rawType =>
             PaddedColumn(rawType.transformRecursively {
@@ -685,9 +656,9 @@ object ApplyCharTypePaddingHelper {
 
     def unapply(in: In): Option[(Option[CharType], Groups)] = in.value match {
       // A list of only constants is padded the same way, so do not parse any raw type for it.
-      case AttrOrOuterRef(attr) if in.resolved && !in.list.forall(_.foldable) =>
+      case ColumnOperand(attr) if in.resolved && !in.list.forall(_.foldable) =>
         // Parse the raw type of the value once, not once per element.
-        CharVarcharUtils.getRawType(attr.metadata).flatMap { valueRawType =>
+        CharVarcharUtils.getRawType(attr.dataType, attr.metadata).flatMap { valueRawType =>
           val valueCharType = Some(valueRawType).collect { case c: CharType => c }
           val valueIsChar = valueCharType.isDefined
           val paddings = in.list.map(inElementPadding(valueIsChar, _, constantString))

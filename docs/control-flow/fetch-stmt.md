@@ -45,6 +45,8 @@ FETCH [ [ NEXT ] FROM ] cursor_name INTO variable_name [, ...]
 
   Column data types must be compatible with the target variables (or struct fields) according to store assignment rules.
 
+  `FETCH` fails if a value is `NULL` in a nested field that is declared as `NOT NULL` in the type of the variable.
+
 ## Examples
 
 ```SQL

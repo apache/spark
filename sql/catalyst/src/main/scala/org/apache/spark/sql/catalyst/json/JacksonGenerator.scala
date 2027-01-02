@@ -41,7 +41,13 @@ import org.apache.spark.unsafe.types.VariantVal
 class JacksonGenerator(
     dataType: DataType,
     writer: Writer,
-    options: JSONOptions) {
+    options: JSONOptions,
+    allowUuid: Boolean) {
+  // JSON expressions and file writes validate their input on the driver. Dataset.toJSON
+  // passes its own decision because an RDD action need not propagate the session SQLConf.
+  def this(dataType: DataType, writer: Writer, options: JSONOptions) =
+    this(dataType, writer, options, allowUuid = true)
+
   // A `ValueWriter` is responsible for writing a field of an `InternalRow` to appropriate
   // JSON data. Here we are using `SpecializedGetters` rather than `InternalRow` so that
   // we can directly access data in `ArrayData` without the help of `SpecificMutableRow`.
@@ -216,6 +222,10 @@ class JacksonGenerator(
     case BinaryType =>
       (row: SpecializedGetters, ordinal: Int) =>
         gen.writeBinary(row.getBinary(ordinal))
+
+    case UuidType if allowUuid =>
+      (row: SpecializedGetters, ordinal: Int) =>
+        gen.writeString(UuidUtils.fromBytes(row.getBinary(ordinal)).toString)
 
     case UuidType =>
       (_: SpecializedGetters, _: Int) =>

@@ -51,7 +51,9 @@ Data Types
     VarcharType
     StructField
     StructType
+    SqlObjectType
     VariantType
+    VectorDataType
     TimestampType
     TimestampNTZType
     TimestampNTZNanosType

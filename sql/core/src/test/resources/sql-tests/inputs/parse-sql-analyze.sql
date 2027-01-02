@@ -78,3 +78,41 @@ SELECT parse_sql(
    END',
   'ANALYZE');
 --QUERY-DELIMITER-END
+
+-- As during execution, variables without a declared type have nullable nested values.
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+'BEGIN
+   DECLARE v = array(1);
+   FOR r AS SELECT named_struct(''x'', 1) AS s DO
+     SELECT v, s;
+   END FOR;
+ END',
+ 'ANALYZE');
+--QUERY-DELIMITER-END
+
+-- A NULL default cannot fail, so the handler can use the cursor that is declared after it.
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+'BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT NULL;
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END',
+ 'ANALYZE');
+--QUERY-DELIMITER-END
+
+-- This default can fail before the cursor is declared.
+--QUERY-DELIMITER-START
+SELECT parse_sql(
+'BEGIN
+   DECLARE v STRUCT<a: INT NOT NULL> DEFAULT named_struct(''a'', CAST(NULL AS INT));
+   DECLARE c CURSOR FOR SELECT 1 AS n;
+   DECLARE EXIT HANDLER FOR SQLEXCEPTION CLOSE c;
+   OPEN c;
+   CLOSE c;
+ END',
+ 'ANALYZE');
+--QUERY-DELIMITER-END

@@ -1069,7 +1069,7 @@ FROM orders o LEFT OUTER JOIN customers c ON o.customerId = c.id
 
 The hint must mark the lookup side. Put it on the lookup side's DataFrame, or name the lookup
 relation in a SQL hint, as in `EXTERNAL_LOOKUP(c)`. A hint on the stream side, or a hint without a
-relation name above the whole join, fails with `INVALID_EXTERNAL_LOOKUP_HINT.NOT_ON_LOOKUP_SIDE`.
+relation name above the whole join, fails with `EXTERNAL_LOOKUP_JOIN_UNSUPPORTED.NOT_ON_LOOKUP_SIDE`.
 Other join hints only log a warning when Spark cannot follow them. This hint is stricter: when
 Spark cannot run the hinted join as an external lookup join, the query fails and the error says
 why. A join strategy hint such as `BROADCAST` on an external lookup join also fails. With
@@ -1217,7 +1217,7 @@ FROM orders o JOIN customers c ON o.customerId = c.id
   <td><code>cache_ttl</code></td>
   <td><code>0</code></td>
   <td>How long a cached result is used, counted from when it was cached, such as <code>30s</code>.
-  <code>0</code> means no limit.</td>
+  <code>0</code> means no limit. It must be a whole number of milliseconds.</td>
 </tr>
 <tr>
   <td><code>spark.sql.join.externalLookup.maxBatchBytes</code></td>

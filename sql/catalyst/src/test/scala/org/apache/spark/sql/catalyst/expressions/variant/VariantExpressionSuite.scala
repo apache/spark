@@ -29,7 +29,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.ResolveTimeZone
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.util.ArrayData
+import org.apache.spark.sql.catalyst.util.{ArrayData, UuidUtils}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils
 import org.apache.spark.sql.internal.SQLConf
@@ -1392,14 +1392,18 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkToJson(Array(primitiveHeader(UUID),
       0, 17, 34, 51, 68, 85, 102, 119, -120, -103, -86, -69, -52, -35, -18, -1),
       "\"00112233-4455-6677-8899-aabbccddeeff\"")
-    // Test cast to string. Incidentally, also test construction of UUID via VariantBuilder
-    // interface, since we can't currently do it as a Spark cast.
+    // A native UUID can be read as a string even when the UUID preview is disabled.
     val uuid = java.util.UUID.fromString("01020304-0506-0708-090a-0b0c0d0e0f10")
     val builder = new VariantBuilder(false)
     builder.appendUuid(uuid)
     val bytes = builder.result().getValue
-    checkCast(bytes, StringType,
-      "01020304-0506-0708-090a-0b0c0d0e0f10")
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      checkCast(bytes, StringType, "01020304-0506-0708-090a-0b0c0d0e0f10")
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      checkCast(bytes, UuidType, UuidUtils.toBytes(uuid))
+      checkEvaluation(Cast(Literal(uuid), VariantType), new VariantVal(bytes, emptyMetadata))
+    }
   }
 
   test("SPARK-48150: ParseJson expression nullability") {
@@ -1629,8 +1633,14 @@ class VariantExpressionSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("schema_of_variant - native UUID metadata") {
     val emptyMetadata = Array[Byte](VERSION, 0, 0)
 
-    // Schema inspection recognizes UUID, but native Variant UUID casts remain unsupported.
-    assert(!VariantGet.checkDataType(UuidType))
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "false") {
+      assert(!VariantGet.checkDataType(UuidType))
+      assert(!Cast.canCast(VariantType, UuidType))
+      assert(!Cast.canAnsiCast(UuidType, VariantType))
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      assert(VariantGet.checkDataType(UuidType))
+    }
     val uuidVal = Array(primitiveHeader(UUID)) ++ createArray[Byte](16, 1.toByte)
     val uuid = Literal(new VariantVal(uuidVal, emptyMetadata))
     checkEvaluation(SchemaOfVariant(uuid), s"UUID")

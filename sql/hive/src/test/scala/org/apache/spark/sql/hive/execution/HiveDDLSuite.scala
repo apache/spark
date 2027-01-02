@@ -3580,6 +3580,73 @@ class HiveDDLSuite
     assert(HiveExternalCatalog.isHiveCompatibleDataType(compatible))
   }
 
+  private def checkUnsupportedHiveUuid(columnType: String)(operation: => Unit): Unit = {
+    checkError(
+      exception = intercept[AnalysisException](operation),
+      condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+      sqlState = "0A000",
+      parameters = Map(
+        "columnName" -> "`u`",
+        "columnType" -> s""""$columnType"""",
+        "format" -> "Hive"))
+  }
+
+  gridTest("SPARK-62609: Hive SerDe tables reject UUID data columns")(
+      Seq("UUID", "ARRAY<UUID>", "STRUCT<ids: MAP<STRING, UUID>>")) { columnType =>
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t_uuid") {
+        Seq(
+          s"CREATE TABLE t_uuid (u $columnType) STORED AS TEXTFILE",
+          s"CREATE TABLE t_uuid (u $columnType) PARTITIONED BY (p INT) STORED AS TEXTFILE",
+          s"CREATE TABLE t_uuid STORED AS TEXTFILE AS SELECT CAST(NULL AS $columnType) AS u"
+        ).foreach { statement =>
+          checkUnsupportedHiveUuid(columnType) { sql(statement) }
+          assert(!spark.catalog.tableExists("t_uuid"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-62609: adding or overwriting with UUID leaves a Hive SerDe table intact") {
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      withTable("t_uuid") {
+        sql("CREATE TABLE t_uuid (i INT) STORED AS TEXTFILE")
+        sql("INSERT INTO t_uuid VALUES (7)")
+        checkUnsupportedHiveUuid("ARRAY<UUID>") {
+          sql("ALTER TABLE t_uuid ADD COLUMNS (u ARRAY<UUID>)")
+        }
+        assert(spark.table("t_uuid").schema === new StructType().add("i", IntegerType))
+        checkUnsupportedHiveUuid("UUID") {
+          sql("SELECT CAST(NULL AS UUID) AS u")
+            .write.format("hive").mode(SaveMode.Overwrite).saveAsTable("t_uuid")
+        }
+        checkAnswer(spark.table("t_uuid"), Row(7))
+      }
+    }
+  }
+
+  test("SPARK-62609: Hive SerDe validation checks the storage type of a UDT for UUIDs") {
+    def verify(storage: DataType): Unit = {
+      val udt = new PythonUserDefinedType(storage, "example.Id", "x")
+      HiveExternalCatalog.verifyHiveSerdeDataColumnTypes(CatalogTable(
+        identifier = TableIdentifier("t_uuid"),
+        tableType = CatalogTableType.MANAGED,
+        storage = CatalogStorageFormat.empty,
+        schema = new StructType().add("u", udt)))
+    }
+    withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
+      verify(ArrayType(StringType))
+      checkError(
+        exception = intercept[AnalysisException](verify(ArrayType(UuidType))),
+        condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+        sqlState = "0A000",
+        parameters = Map(
+          "columnName" -> "`u`",
+          "columnType" -> "UDT(\"ARRAY<UUID>\")",
+          "format" -> "Hive"))
+    }
+  }
+
   test("SPARK-62609: Hive views preserve UUID metadata with the preview disabled") {
     val catalog = spark.sharedState.externalCatalog.unwrapped.asInstanceOf[HiveExternalCatalog]
     def rawSchema: StructType = catalog.getRawTable("default", "v_uuid").schema
@@ -3680,13 +3747,50 @@ class HiveDDLSuite
           withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true") {
             val columns = sql("DESCRIBE TABLE v_object_char").collect()
               .map(r => r.getString(0) -> r.getString(1)).toMap
-            assert(columns("o") == "object<a:char(3),A:int>")
+            // As for a STRUCT, a cast to CHAR is one to STRING if the type is not preserved.
+            val charType = if (preserve.toBoolean) "char(3)" else "string"
+            assert(columns("o") == s"object<a:$charType,A:int>")
           }
           sql("DROP VIEW v_object_char")
           assert(!spark.sessionState.catalog.tableExists(TableIdentifier("v_object_char")))
           // A new view is still checked.
           val e = intercept[AnalysisException](sql(s"CREATE VIEW v_object_char AS $query"))
           assert(e.getCondition == "OBJECT_DUPLICATE_ATTRIBUTE")
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: Hive views with CHAR and VARCHAR attributes in each schema mode") {
+    Seq("", "WITH SCHEMA BINDING", "WITH SCHEMA COMPENSATION", "WITH SCHEMA TYPE EVOLUTION",
+        "WITH SCHEMA EVOLUTION").foreach { mode =>
+      Seq("true", "false").foreach { preserve =>
+        withClue(s"mode: $mode, preserve: $preserve") {
+          withView("v_object_char") {
+            // The reads don't use CHAR and VARCHAR as first-class types.
+            withSQLConf(
+                SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+                SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "false",
+                SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "false") {
+              withSQLConf(SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> preserve) {
+                sql(s"CREATE VIEW v_object_char $mode AS SELECT " +
+                  "CAST(object('c', 'a', 'v', 'b') AS OBJECT<c: CHAR(3), v: VARCHAR(3)>) AS o, " +
+                  "CAST(named_struct('c', 'a', 'v', 'b') " +
+                  "AS STRUCT<c: CHAR(3), v: VARCHAR(3)>) AS s")
+              }
+              // An OBJECT has the same values as a STRUCT.
+              Seq("o", "s").foreach { col =>
+                val query = s"SELECT $col.c, $col.v FROM v_object_char"
+                if (preserve.toBoolean && mode.endsWith("EVOLUTION")) {
+                  // The types of the query are used, and they are not supported in a result.
+                  val e = intercept[AnalysisException](sql(query).collect())
+                  assert(e.getCondition === "UNSUPPORTED_DATA_TYPE_FOR_ENCODER")
+                } else {
+                  checkAnswer(sql(query), Row(if (preserve.toBoolean) "a  " else "a", "b"))
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -3717,16 +3821,26 @@ class HiveDDLSuite
     }
   }
 
-  test("SPARK-62609: Hive serde tables reject UUID partitions before creation") {
+  test("SPARK-62609: UUID partitions work in file tables but Hive serde tables reject them") {
     withSQLConf(SQLConf.UUID_TYPE_ENABLED.key -> "true") {
-      withTable("t_uuid") {
-        checkError(
-          exception = intercept[AnalysisException] {
-            sql("CREATE TABLE t_uuid (id INT) PARTITIONED BY (p UUID) STORED AS PARQUET")
-          },
-          condition = "INVALID_PARTITION_COLUMN_DATA_TYPE",
-          parameters = Map("type" -> "\"UUID\""))
-        assert(!spark.catalog.tableExists("t_uuid"))
+      withTable("t_uuid", "hive_uuid") {
+        val id = java.util.UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
+        sql("CREATE TABLE t_uuid (i INT, p UUID) USING parquet PARTITIONED BY (p)")
+        sql(s"INSERT INTO t_uuid VALUES (1, UUID '$id')")
+        checkAnswer(sql("SELECT * FROM t_uuid"), Row(1, id))
+
+        // Spark can restore the partition type from its own metadata. Hive cannot.
+        Seq(
+          "CREATE TABLE hive_uuid (i INT) PARTITIONED BY (p UUID) STORED AS PARQUET",
+          "CREATE TABLE hive_uuid (i INT, p UUID) USING HIVE PARTITIONED BY (p)",
+          "CREATE TABLE hive_uuid PARTITIONED BY (p) STORED AS PARQUET " +
+            "AS SELECT i, p FROM t_uuid").foreach { statement =>
+          checkError(
+            exception = intercept[AnalysisException](sql(statement)),
+            condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+            parameters = Map("columnName" -> "`p`", "columnType" -> "\"UUID\"", "format" -> "Hive"))
+          assert(!spark.catalog.tableExists("hive_uuid"))
+        }
       }
     }
   }

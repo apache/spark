@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.NormalizeableRelation
 import org.apache.spark.sql.catalyst.analysis.resolver.ResolverTag
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.expressions.fileref.LoadFileContent
+import org.apache.spark.sql.catalyst.expressions.fileref.{CopyFile, CreateFile, LoadFileContent, ToFile, TryCopyFile, TryToFile}
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.PLAN_EXPRESSION
@@ -64,6 +64,13 @@ object NormalizePlan extends PredicateHelper {
       // The Hadoop configuration is bound per analysis, so two analyses of a plan never share it.
       case loadFileContent: LoadFileContent =>
         loadFileContent.copy(hadoopConf = None)
+      case toFile: ToFile =>
+        toFile.copy(hadoopConf = None)
+      case tryToFile: TryToFile =>
+        tryToFile.copy(hadoopConf = None)
+      case create: CreateFile => create.copy(hadoopConf = None)
+      case copy: CopyFile => copy.copy(hadoopConf = None)
+      case copy: TryCopyFile => copy.copy(hadoopConf = None)
     }
   }
 

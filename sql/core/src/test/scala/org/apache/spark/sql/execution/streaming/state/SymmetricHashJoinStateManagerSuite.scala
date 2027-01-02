@@ -32,6 +32,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference,
 import org.apache.spark.sql.catalyst.expressions.codegen.GeneratePredicate
 import org.apache.spark.sql.catalyst.plans.logical.EventTimeWatermark
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.util.GenericArrayData
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.{JoinStateManagerStoreGenerator, SupportsEvictByCondition, SupportsEvictByTimestamp, SupportsIndexedKeys, SymmetricHashJoinStateManager}
@@ -1424,9 +1425,8 @@ class SymmetricHashJoinStateManagerEventTimeInValueSuite
       // --- overflow boundary: startTimestamp = Some(Long.MinValue) ---
       Seq(10, 20, 30).foreach(append(40, _))
       // startTimestamp=Long.MinValue (exclusive), endTimestamp=20 (inclusive):
-      // Long.MinValue is excluded per the contract (already evicted), so the scan
-      // starts from Long.MinValue + 1. Since no real entry has timestamp Long.MinValue,
-      // this effectively scans all entries up to endTimestamp.
+      // Long.MinValue is excluded per the contract (already evicted). Since no real entry has
+      // timestamp Long.MinValue, this effectively scans all entries up to endTimestamp.
       assert(evictByTs.evictByTimestamp(20, Some(Long.MinValue)) === 2)
       assert(get(40) === Seq(30))
 
@@ -1436,6 +1436,70 @@ class SymmetricHashJoinStateManagerEventTimeInValueSuite
       // evicted. Nothing can remain, so the scan returns an empty iterator immediately.
       assert(evictByTs.evictByTimestamp(50, Some(Long.MaxValue)) === 0)
       assert(get(40) === Seq(10, 20, 30))
+    }
+  }
+
+  test("SPARK-62163: V4 evicts an OBJECT key with a CHAR attribute below the space character") {
+    val char = CharType(3)
+    Seq[DataType](
+      new StructType().add("c", char),
+      SqlObjectType(Array(StructField("c", char)))
+    ).foreach { keyType =>
+      val attributes = toAttributes(new StructType().add("key", keyType)
+        .add(StructField("time", IntegerType, metadata = watermarkMetadata)))
+      withJoinStateManager(attributes, Seq(attributes.head), stateFormatVersion = 4) { manager =>
+        val key = new GenericInternalRow(Array[Any](UTF8String.fromString("\u0001ab")))
+        val keyRow = UnsafeProjection.create(Array[DataType](keyType))
+          .apply(new GenericInternalRow(Array[Any](key))).copy()
+        val valueRow = UnsafeProjection.create(attributes.map(_.dataType).toArray)
+          .apply(new GenericInternalRow(Array[Any](key, 20))).copy()
+        manager.append(keyRow, valueRow, matched = false)
+        val evicted = manager.asInstanceOf[SupportsEvictByTimestamp]
+          .evictAndReturnByTimestamp(20, Some(19)).map(p => toValueInt(p.value)).toSeq
+        assert(evicted === Seq(20), keyType)
+        assert(manager.get(keyRow).isEmpty)
+      }
+    }
+  }
+
+  test("SPARK-62163: V4 evicts keys that sort before the default one") {
+    // The size of a nested row or an array is stored in little-endian order: the one of the default
+    // key is 16 or 8, and the one of the long value 256, whose first byte is 0.
+    Seq[(DataType, Int => Any)](
+      SqlObjectType(Array(StructField("s", StringType))) ->
+        (n => new GenericInternalRow(Array[Any](UTF8String.fromString("a" * n)))),
+      new StructType().add("b", BinaryType) ->
+        (n => new GenericInternalRow(Array[Any](Array.fill[Byte](n)(1)))),
+      ArrayType(LongType) -> (n => new GenericArrayData(Array.fill[Any](n / 8)(1L)))
+    ).foreach { case (keyType, value) =>
+      val attributes = toAttributes(new StructType().add("key", keyType)
+        .add(StructField("time", IntegerType, metadata = watermarkMetadata)))
+      withJoinStateManager(attributes, Seq(attributes.head), stateFormatVersion = 4) { manager =>
+        val evictByTs = manager.asInstanceOf[SupportsEvictByTimestamp]
+        val toKeyRow = UnsafeProjection.create(Array[DataType](keyType))
+        val toValueRow = UnsafeProjection.create(attributes.map(_.dataType).toArray)
+        val keys = Seq(240, 1).map(value)
+        val keyRows = keys.map(k => toKeyRow(new GenericInternalRow(Array[Any](k))).copy())
+        def append(times: Int*): Unit = for ((key, keyRow) <- keys.zip(keyRows); t <- times) {
+          manager.append(
+            keyRow, toValueRow(new GenericInternalRow(Array[Any](key, t))).copy(), matched = false)
+        }
+        def times(keyRow: UnsafeRow): Seq[Int] = manager.get(keyRow).map(toValueInt).toSeq.sorted
+
+        append(19, 20, 21)
+        val evicted = evictByTs.evictAndReturnByTimestamp(20, Some(19))
+          .map(p => toValueInt(p.value)).toSeq
+        assert(evicted === Seq(20, 20), keyType)
+        keyRows.foreach(k => assert(times(k) === Seq(19, 21), keyType))
+
+        append(20)
+        // The range is empty.
+        assert(evictByTs.evictByTimestamp(20, Some(20)) === 0, keyType)
+        assert(evictByTs.evictAndReturnByTimestamp(20, Some(20)).isEmpty, keyType)
+        keyRows.foreach(k => assert(times(k) === Seq(19, 20, 21), keyType))
+        assert(evictByTs.evictByTimestamp(20, Some(19)) === 2, keyType)
+        keyRows.foreach(k => assert(times(k) === Seq(19, 21), keyType))
+      }
     }
   }
 

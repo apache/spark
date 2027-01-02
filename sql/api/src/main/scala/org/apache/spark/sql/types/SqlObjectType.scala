@@ -54,6 +54,9 @@ case class SqlObjectType(fields: Array[StructField]) extends DataType {
     }
   }
 
+  /** A STRUCT with the same fields, which is the schema of a `Row` with a value of this type. */
+  @transient private[sql] lazy val toStructType: StructType = StructType(fields)
+
   private lazy val nameToIndex: Map[String, Int] = fields.map(_.name).zipWithIndex.toMap
 
   /** Returns the index of the attribute with exactly the given name, if there is one. */
@@ -142,6 +145,31 @@ case class SqlObjectType(fields: Array[StructField]) extends DataType {
       StructField(name, dataType.asNullable, nullable = true, metadata)
     }
     SqlObjectType(newFields)
+  }
+
+  /**
+   * Returns this type, where each attribute and nested value is nullable if it is nullable here
+   * or in `other`. The types must be the same except for nullability and field metadata. Like for
+   * a STRUCT, the result has the metadata of the left side.
+   *
+   * This is not part of `StructType.merge`, because a lambda there changes the computed
+   * `serialVersionUID` of the `StructType` companion object, which Spark Connect checks (see
+   * `UdfSerialization`).
+   */
+  private[sql] def mergeNullability(other: SqlObjectType): SqlObjectType = {
+    def mergeFields(left: Array[StructField], right: Array[StructField]): Array[StructField] =
+      left.zip(right).map { case (l, r) =>
+        l.copy(dataType = merge(l.dataType, r.dataType), nullable = l.nullable || r.nullable)
+      }
+    def merge(left: DataType, right: DataType): DataType = (left, right) match {
+      case (ArrayType(l, lNull), ArrayType(r, rNull)) => ArrayType(merge(l, r), lNull || rNull)
+      case (MapType(lKey, lValue, lNull), MapType(rKey, rValue, rNull)) =>
+        MapType(merge(lKey, rKey), merge(lValue, rValue), lNull || rNull)
+      case (StructType(l), StructType(r)) => StructType(mergeFields(l, r))
+      case (SqlObjectType(l), SqlObjectType(r)) => SqlObjectType(mergeFields(l, r))
+      case _ => left
+    }
+    SqlObjectType(mergeFields(fields, other.fields))
   }
 
   override private[spark] def existsRecursively(f: DataType => Boolean): Boolean = {

@@ -515,8 +515,7 @@ case class InSubquery(values: Seq[Expression], query: ListQuery)
           "rightColumns" -> query.childOutputs.map(toSQLExpr(_)).mkString(", ")
         )
       )
-    } else if (!DataType.equalsStructurally(
-      query.dataType, value.dataType, ignoreNullability = true)) {
+    } else if (!Union.areTypesCompatible(query.dataType, value.dataType)) {
 
       val mismatchedColumns = values.zip(query.childOutputs).flatMap {
         case (l, r) if l.dataType != r.dataType =>
@@ -594,8 +593,7 @@ case class In(value: Expression, list: Seq[Expression]) extends Predicate with N
   }
 
   override def checkInputDataTypes(): TypeCheckResult = {
-    val mismatchOpt = list.find(l => !DataType.equalsStructurally(l.dataType, value.dataType,
-      ignoreNullability = true))
+    val mismatchOpt = list.find(l => !Union.areTypesCompatible(l.dataType, value.dataType))
     if (mismatchOpt.isDefined) {
       DataTypeMismatch(
         errorSubClass = "DATA_DIFF_TYPES",
@@ -1170,13 +1168,19 @@ abstract class BinaryComparison extends BinaryOperator with Predicate {
   override def inputType: AbstractDataType = AnyDataType
 
   // For value comparison, the struct field name and nullability does not matter.
-  // For OBJECT, attribute names must match in order, while attribute nullability does not matter.
+  // For OBJECT, attribute names must match in order, while attribute nullability does not matter,
+  // also when the OBJECT is nested in an ARRAY or STRUCT.
   protected override def sameType(left: DataType, right: DataType): Boolean = (left, right) match {
     case (SqlObjectType(lFields), SqlObjectType(rFields)) =>
       lFields.length == rFields.length &&
         lFields.zip(rFields).forall { case (l, r) =>
           l.name == r.name && sameType(l.dataType, r.dataType)
         }
+    case (ArrayType(lElement, _), ArrayType(rElement, _)) =>
+      sameType(lElement, rElement)
+    case (StructType(lFields), StructType(rFields)) =>
+      lFields.length == rFields.length &&
+        lFields.zip(rFields).forall { case (l, r) => sameType(l.dataType, r.dataType) }
     case _ =>
       DataType.equalsStructurally(left, right, ignoreNullability = true)
   }
@@ -1198,32 +1202,9 @@ abstract class BinaryComparison extends BinaryOperator with Predicate {
     }
   }
 
-  // OBJECT attributes compare like STRUCT fields, including recursively through nested OBJECTs.
-  private def objectEqualityComparable(dataType: DataType): Boolean = dataType match {
-    case o: SqlObjectType => o.fields.forall(f => objectEqualityComparable(f.dataType))
-    case other => RowOrdering.isOrderable(other)
-  }
-
   override def checkInputDataTypes(): TypeCheckResult = super.checkInputDataTypes() match {
     case TypeCheckResult.TypeCheckSuccess =>
-      (left.dataType, right.dataType) match {
-        // OBJECT supports the equality predicates only (SPARK-62160): matching values compare
-        // their attributes positionally like STRUCT fields. Ordering comparisons keep rejecting
-        // OBJECT (SPARK-62161), and the name/order compatibility itself is enforced by the
-        // analyzer's equality-only coercion plus the sameType check above.
-        case (o: SqlObjectType, _: SqlObjectType) if Equality.unapply(this).isDefined =>
-          if (objectEqualityComparable(o)) {
-            TypeCheckResult.TypeCheckSuccess
-          } else {
-            DataTypeMismatch(
-              errorSubClass = "INVALID_ORDERING_TYPE",
-              messageParameters = Map(
-                "functionName" -> toSQLId(symbol),
-                "dataType" -> toSQLType(o)))
-          }
-        case _ =>
-          TypeUtils.checkForOrderingExpr(left.dataType, symbol)
-      }
+      TypeUtils.checkForOrderingExpr(left.dataType, symbol)
     case failure => failure
   }
 

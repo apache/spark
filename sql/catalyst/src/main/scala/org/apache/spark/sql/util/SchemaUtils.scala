@@ -65,7 +65,7 @@ private[spark] object SchemaUtils {
         findColumnPaths(keyType)(f).map(p => p.prepended("key")) ++
           findColumnPaths(valueType)(f).map(p => p.prepended("value"))
 
-      case StructType(fields) =>
+      case StructLike(fields) =>
         fields.flatMap { case StructField(name, dataType, _, _) =>
           findColumnPaths(dataType)(f).map(p => p.prepended(name))
         }.toSeq
@@ -265,10 +265,10 @@ private[spark] object SchemaUtils {
         throw new IndexOutOfBoundsException(columnPath)
       }
       val children = schema(pos).dataType match {
-        case s: StructType =>
-          find(column.tail, s, stack :+ thisCol)
-        case ArrayType(s: StructType, _) =>
-          find(column.tail, s, stack :+ thisCol)
+        case StructLike(fields) =>
+          find(column.tail, StructType(fields), stack :+ thisCol)
+        case ArrayType(StructLike(fields), _) =>
+          find(column.tail, StructType(fields), stack :+ thisCol)
         case o =>
           if (column.length > 1) {
             throw new AnalysisException(
@@ -305,11 +305,11 @@ private[spark] object SchemaUtils {
     val field = position.tail.foldLeft(Seq(topLevel.name) -> topLevel) {
       case (nameAndField, pos) =>
         nameAndField._2.dataType match {
-          case s: StructType =>
-            val nowField = s(pos)
+          case StructLike(fields) =>
+            val nowField = fields(pos)
             (nameAndField._1 :+ nowField.name) -> nowField
-          case ArrayType(s: StructType, _) =>
-            val nowField = s(pos)
+          case ArrayType(StructLike(fields), _) =>
+            val nowField = fields(pos)
             (nameAndField._1 :+ nowField.name) -> nowField
           case _ =>
             throw new AnalysisException(
@@ -376,7 +376,7 @@ private[spark] object SchemaUtils {
         throw QueryCompilationErrors.collatedStringsInMapKeysNotSupportedError()
       }
       checkNoCollationsInMapKeys(m.valueType)
-    case s: StructType => s.fields.foreach(field => checkNoCollationsInMapKeys(field.dataType))
+    case StructLike(fields) => fields.foreach(field => checkNoCollationsInMapKeys(field.dataType))
     case a: ArrayType => checkNoCollationsInMapKeys(a.elementType)
     case _ =>
   }
@@ -392,6 +392,10 @@ private[spark] object SchemaUtils {
       MapType(replaceCollatedStringWithString(kt), replaceCollatedStringWithString(vt), nullable)
     case StructType(fields) =>
       StructType(fields.map { field =>
+        field.copy(dataType = replaceCollatedStringWithString(field.dataType))
+      })
+    case SqlObjectType(fields) =>
+      SqlObjectType(fields.map { field =>
         field.copy(dataType = replaceCollatedStringWithString(field.dataType))
       })
     case st: StringType => StringHelper.removeCollation(st)

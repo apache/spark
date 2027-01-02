@@ -35,6 +35,8 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
         createNamedStruct.valExprs(ordinal)
       case GetStructField(createObject: CreateSqlObject, ordinal, _) =>
         createObject.valExprs(ordinal)
+      case GetStructField(StructToObject(struct: CreateNamedStruct, _), ordinal, _) =>
+        struct.valExprs(ordinal)
       // A field of a column or nested field that is known not to be NULL is the field itself,
       // with the tag moved outward where it still says something, so that nested schema
       // pruning and data source pushdown see the plain field access. The same holds for a field
@@ -65,6 +67,8 @@ object SimplifyExtractValueOps extends Rule[LogicalPlan] {
               expr
             }
         }
+      case g @ GetStructField(child, ordinal, _) =>
+        UpdateFields.extractField(child, ordinal).getOrElse(g)
       // Remove redundant array indexing.
       case GetArrayStructFields(CreateArray(elems, useStringTypeWhenEmpty), field, ordinal, _, _) =>
         // Instead of selecting the field on the entire array, select it from each member

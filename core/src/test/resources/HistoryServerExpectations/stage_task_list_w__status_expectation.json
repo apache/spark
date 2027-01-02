@@ -20,6 +20,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,
@@ -86,6 +87,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,
@@ -152,6 +154,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,
@@ -218,6 +221,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,
@@ -284,6 +288,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,
@@ -350,6 +355,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,
@@ -416,6 +422,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,
@@ -482,6 +489,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,
@@ -548,6 +556,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,
@@ -614,6 +623,7 @@
   "taskLocality" : "PROCESS_LOCAL",
   "taskMetrics" : {
     "diskBytesSpilled" : 0,
+    "diskSpillWriteTime" : 0,
     "executorCpuTime" : 0,
     "executorDeserializeCpuTime" : 0,
     "executorDeserializeTime" : 0,

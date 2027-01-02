@@ -40,7 +40,9 @@ object TreePattern extends Enumeration  {
   val COALESCE: Value = Value
   val COMMON_EXPR_REF: Value = Value
   val CONCAT: Value = Value
+  val COPY_FILE: Value = Value
   val COUNT: Value = Value
+  val CREATE_FILE: Value = Value
   val CREATE_MAP: Value = Value
   val CREATE_NAMED_STRUCT: Value = Value
   val CURRENT_LIKE: Value = Value
@@ -111,6 +113,7 @@ object TreePattern extends Enumeration  {
   val TEMP_RESOLVED_COLUMN: Value = Value
   val TIME_WINDOW: Value = Value
   val TIME_ZONE_AWARE_EXPRESSION: Value = Value
+  val TO_FILE: Value = Value
   val TRANSPILED_PYTHON_UDF: Value = Value
   val TRANSPILED_UDF_PARAMETER: Value = Value
   val TRUE_OR_FALSE_LITERAL: Value = Value
@@ -155,6 +158,7 @@ object TreePattern extends Enumeration  {
   val APPEND_COLUMNS: Value = Value
   val AS_OF_JOIN: Value = Value
   val BIN_BY: Value = Value
+  val CALL: Value = Value
   val COLLECT_METRICS: Value = Value
   val COMMAND: Value = Value
   val CTE: Value = Value

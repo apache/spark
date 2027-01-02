@@ -112,9 +112,11 @@ __all__ = [
     "Row",
     "ShortType",
     "ArrayType",
+    "VectorDataType",
     "MapType",
     "StructField",
     "StructType",
+    "SqlObjectType",
     "VariantType",
     "VariantVal",
     "GeographyType",
@@ -223,7 +225,7 @@ class DataType:
         stringConcat: StringConcat,
         maxDepth: int,
     ) -> None:
-        if isinstance(dataType, (ArrayType, StructType, MapType)):
+        if isinstance(dataType, (ArrayType, StructType, SqlObjectType, MapType)):
             dataType._build_formatted_string(prefix, stringConcat, maxDepth - 1)
 
     # The method typeName() is not always the same as the Scala side.
@@ -1174,6 +1176,102 @@ class CalendarIntervalType(DataType, metaclass=DataTypeSingleton):
             errorClass="NOT_IMPLEMENTED",
             messageParameters={"feature": "CalendarIntervalType.fromInternal"},
         )
+
+
+class VectorDataType(DataType):
+    """A fixed-dimension vector of non-null floating-point coordinates.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    elementType : :class:`FloatType` or :class:`DoubleType`
+        The type of each coordinate.
+    dimension : int
+        The number of coordinates, from 1 through 16384.
+
+    Notes
+    -----
+    This type describes schemas only. Non-null vector values are not yet supported.
+    Parsing ``VECTOR(dimension, elementType)`` in DDL requires ``spark.sql.vectorType.enabled``.
+
+    The name matches the Scala class. In Scala, ``VectorType`` already refers to MLlib's vector
+    type in ``org.apache.spark.ml.linalg.SQLDataTypes``.
+
+    Examples
+    --------
+    >>> from pyspark.sql.types import FloatType, VectorDataType
+    >>> VectorDataType(FloatType(), 768).simpleString()
+    'vector(768,float)'
+    """
+
+    MAX_DIMENSION = 16384
+
+    def __init__(self, elementType: DataType, dimension: int):
+        if not isinstance(elementType, (FloatType, DoubleType)):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "elementType",
+                    "expected_type": "FloatType or DoubleType",
+                    "arg_type": type(elementType).__name__,
+                },
+            )
+        if not isinstance(dimension, int) or isinstance(dimension, bool):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "dimension",
+                    "expected_type": "int",
+                    "arg_type": type(dimension).__name__,
+                },
+            )
+        if not 1 <= dimension <= self.MAX_DIMENSION:
+            raise PySparkValueError(
+                errorClass="VALUE_NOT_BETWEEN",
+                messageParameters={
+                    "arg_name": "dimension",
+                    "min": "1",
+                    "max": str(self.MAX_DIMENSION),
+                },
+            )
+        self.elementType = elementType
+        self.dimension = dimension
+
+    def simpleString(self) -> str:
+        return f"vector({self.dimension},{self.elementType.simpleString()})"
+
+    class _TypeName:
+        """Keep the class name generic and include both parameters on instances, as on the JVM."""
+
+        def __get__(
+            self, instance: Optional["VectorDataType"], owner: Type["VectorDataType"]
+        ) -> Callable[[], str]:
+            return instance.simpleString if instance is not None else lambda: "vector"
+
+    typeName = _TypeName()
+
+    def __repr__(self) -> str:
+        return f"VectorDataType({self.elementType!r}, {self.dimension})"
+
+    def jsonValue(self) -> Dict[str, Any]:
+        return {
+            "type": "vector",
+            "elementType": self.elementType.jsonValue(),
+            "dimension": self.dimension,
+        }
+
+    def needConversion(self) -> bool:
+        return True
+
+    def toInternal(self, obj: Any) -> None:
+        if obj is not None:
+            raise PySparkNotImplementedError(
+                errorClass="NOT_IMPLEMENTED",
+                messageParameters={"feature": "Conversion of non-null VECTOR values"},
+            )
+
+    fromInternal = toInternal
 
 
 class ArrayType(DataType):
@@ -2192,6 +2290,124 @@ class StructType(DataType):
             return get_active_spark_context()._to_ddl(self)
 
 
+class SqlObjectType(DataType):
+    """Object type, an ordered collection of named attributes.
+
+    Like for a :class:`StructType`, a value is a :class:`Row`. The attributes of an OBJECT are
+    identified by their names, so each name must be non-empty and unique. A type is never inferred
+    as OBJECT: it has to be part of an explicit schema or of the return type of a function.
+
+    OBJECT is behind the ``spark.sql.objectType.enabled`` flag (disabled by default); while it
+    is off, DDL, local data, the results of Python functions and Python data sources holding
+    OBJECT raise an error.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    fields : list of :class:`StructField`, optional
+        The attributes.
+
+    Examples
+    --------
+    >>> from pyspark.sql.types import IntegerType, SqlObjectType, StringType, StructField
+    >>> obj = SqlObjectType([StructField("a", IntegerType()), StructField("b", StringType())])
+    >>> obj.simpleString()
+    'object<a:int,b:string>'
+    >>> obj["a"]
+    StructField('a', IntegerType(), True)
+    >>> obj.fieldNames()
+    ['a', 'b']
+    """
+
+    def __init__(self, fields: Optional[List[StructField]] = None):
+        # The values are converted like the ones of a STRUCT with the same fields.
+        self._struct = StructType(list(fields) if fields else None)
+        names: Set[str] = set()
+        for i, name in enumerate(self._struct.names):
+            if not name:
+                raise PySparkValueError(
+                    errorClass="OBJECT_EMPTY_ATTRIBUTE_NAME",
+                    messageParameters={
+                        "attributePosition": str(i + 1),
+                        "objectType": self.simpleString(),
+                    },
+                )
+            if name in names:
+                raise PySparkValueError(
+                    errorClass="OBJECT_DUPLICATE_ATTRIBUTE",
+                    messageParameters={
+                        "attributeName": name,
+                        "objectType": self.simpleString(),
+                    },
+                )
+            names.add(name)
+
+    @property
+    def fields(self) -> List[StructField]:
+        return self._struct.fields
+
+    @property
+    def names(self) -> List[str]:
+        return self._struct.names
+
+    @classmethod
+    def typeName(cls) -> str:
+        return "object"
+
+    def __iter__(self) -> Iterator[StructField]:
+        """Iterate the attributes"""
+        return iter(self._struct)
+
+    def __len__(self) -> int:
+        """Return the number of attributes."""
+        return len(self._struct)
+
+    def __getitem__(self, key: Union[str, int]) -> StructField:
+        """Access attributes by name, position or slice."""
+        result = self._struct[key]
+        # A slice of a StructType is a StructType.
+        return SqlObjectType(result.fields) if isinstance(result, StructType) else result
+
+    def fieldNames(self) -> List[str]:
+        """Returns all attribute names in a list."""
+        return self._struct.fieldNames()
+
+    def simpleString(self) -> str:
+        return "object<%s>" % (",".join(f.simpleString() for f in self))
+
+    def __repr__(self) -> str:
+        return "SqlObjectType([%s])" % ", ".join(str(field) for field in self)
+
+    def _as_nullable(self) -> "SqlObjectType":
+        return SqlObjectType(self._struct._as_nullable().fields)
+
+    def jsonValue(self) -> Dict[str, Any]:
+        return {"type": self.typeName(), "fields": [f.jsonValue() for f in self]}
+
+    @classmethod
+    def fromJson(cls, json: Dict[str, Any]) -> "SqlObjectType":
+        """Constructs :class:`SqlObjectType` from its JSON representation."""
+        return SqlObjectType([StructField.fromJson(f) for f in json["fields"]])
+
+    def needConversion(self) -> bool:
+        return self._struct.needConversion()
+
+    def toInternal(self, obj: Tuple) -> Tuple:
+        return self._struct.toInternal(obj)
+
+    def fromInternal(self, obj: Tuple) -> "Row":
+        return self._struct.fromInternal(obj)
+
+    def _build_formatted_string(
+        self,
+        prefix: str,
+        stringConcat: StringConcat,
+        maxDepth: int = JVM_INT_MAX,
+    ) -> None:
+        self._struct._build_formatted_string(prefix, stringConcat, maxDepth)
+
+
 class VariantType(AtomicType):
     """
     Variant data type, representing semi-structured values.
@@ -2858,15 +3074,17 @@ _atomic_types: List[Type[DataType]] = [
     DayTimeIntervalType,
 ]
 
-_complex_types: List[Type[Union[ArrayType, MapType, StructType]]] = [
+_complex_types: List[Type[Union[ArrayType, MapType, StructType, SqlObjectType]]] = [
     ArrayType,
     MapType,
     StructType,
+    SqlObjectType,
 ]
-_all_complex_types: Dict[str, Type[Union[ArrayType, MapType, StructType]]] = {
+_all_complex_types: Dict[str, Type[Union[ArrayType, MapType, StructType, SqlObjectType]]] = {
     "array": ArrayType,
     "map": MapType,
     "struct": StructType,
+    "object": SqlObjectType,
 }
 
 # Datatypes that can be directly parsed by mapping a json string without regex.
@@ -2924,6 +3142,8 @@ def _drop_metadata(d: Union[DataType, StructField]) -> Union[DataType, StructFie
         return StructField(d.name, _drop_metadata(d.dataType), d.nullable, None)
     elif isinstance(d, StructType):
         return StructType([cast(StructField, _drop_metadata(f)) for f in d.fields])
+    elif isinstance(d, SqlObjectType):
+        return SqlObjectType([cast(StructField, _drop_metadata(f)) for f in d.fields])
     elif isinstance(d, ArrayType):
         return ArrayType(_drop_metadata(d.elementType), d.containsNull)
     elif isinstance(d, MapType):
@@ -3184,7 +3404,24 @@ def _parse_datatype_json_value(  # type: ignore[return]
                     remainingCharVarcharPaths,
                     inStructField,
                 )
-            return StructType.fromJson(json_value)
+            return complex_type.fromJson(json_value)
+        elif tpe == "vector":
+            if json_value.keys() != {"type", "elementType", "dimension"} or not isinstance(
+                json_value["elementType"], str
+            ):
+                raise PySparkValueError(
+                    errorClass="CANNOT_PARSE_DATATYPE",
+                    messageParameters={"msg": str(json_value)},
+                )
+            elementType = _parse_datatype_json_value(
+                json_value["elementType"],
+                _append_field_to_path(fieldPath, "element"),
+                collationsMap,
+                charVarcharCollationsMap,
+                remainingCharVarcharPaths,
+                inStructField,
+            )
+            return VectorDataType(elementType, json_value["dimension"])
         elif tpe == "udt":
             return UserDefinedType.fromJson(json_value)
         else:
@@ -3606,7 +3843,7 @@ def _infer_schema(
 
 def _has_nulltype(dt: DataType) -> bool:
     """Return whether there is a NullType in `dt` or not"""
-    if isinstance(dt, StructType):
+    if isinstance(dt, (StructType, SqlObjectType)):
         return any(_has_nulltype(f.dataType) for f in dt.fields)
     elif isinstance(dt, ArrayType):
         return _has_nulltype((dt.elementType))
@@ -3620,7 +3857,7 @@ def _has_type(dt: DataType, dts: Union[type, Tuple[type, ...]]) -> bool:
     """Return whether there are specified types"""
     if isinstance(dt, dts):
         return True
-    elif isinstance(dt, StructType):
+    elif isinstance(dt, (StructType, SqlObjectType)):
         return any(_has_type(f.dataType, dts) for f in dt.fields)
     elif isinstance(dt, ArrayType):
         return _has_type(dt.elementType, dts)
@@ -3666,7 +3903,7 @@ def _first_timestamp_nanos_map_key_type(dt: DataType) -> Optional["DataType"]:
         return _first_timestamp_nanos_map_key_type(dt.valueType)
     elif isinstance(dt, ArrayType):
         return _first_timestamp_nanos_map_key_type(dt.elementType)
-    elif isinstance(dt, StructType):
+    elif isinstance(dt, (StructType, SqlObjectType)):
         for field in dt.fields:
             found = _first_timestamp_nanos_map_key_type(field.dataType)
             if found is not None:
@@ -3772,7 +4009,7 @@ def _merge_type(
 
 
 def _need_converter(dataType: DataType) -> bool:
-    if isinstance(dataType, StructType):
+    if isinstance(dataType, (StructType, SqlObjectType)):
         return True
     elif isinstance(dataType, ArrayType):
         return _need_converter(dataType.elementType)
@@ -3841,7 +4078,9 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
         conv = _create_converter(dataType.elementType, check_uuid=check_uuid)
         # A typed array holds only numbers or characters. Only a UUID or nested
         # element type can reject those values when no conversion is needed.
-        scan_typed = isinstance(dataType.elementType, (UuidType, ArrayType, MapType, StructType))
+        scan_typed = isinstance(
+            dataType.elementType, (UuidType, ArrayType, MapType, StructType, SqlObjectType)
+        )
 
         def convert_array(row: Any) -> Any:
             if row is None:
@@ -3895,7 +4134,7 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
 
         return convert_string
 
-    elif not isinstance(dataType, StructType):
+    elif not isinstance(dataType, (StructType, SqlObjectType)):
         # A UUID in a list, tuple, dict, set, frozenset, deque or dict view must not
         # become null or text in a scalar or STRING position, including array elements,
         # map keys and values, and struct fields that inference skipped or misplaced.
@@ -3919,7 +4158,7 @@ def _create_converter(dataType: DataType, *, check_uuid: bool = False) -> Callab
 
         return convert_value
 
-    # dataType must be StructType
+    # dataType must be StructType or SqlObjectType
     names = [f.name for f in dataType.fields]
     converters = [_create_converter(f.dataType, check_uuid=check_uuid) for f in dataType.fields]
     convert_fields = check_uuid or any(_need_converter(f.dataType) for f in dataType.fields)
@@ -3986,6 +4225,7 @@ _acceptable_types = {
     ArrayType: (list, tuple, array),
     MapType: (dict,),
     StructType: (tuple, list, dict),
+    SqlObjectType: (tuple, list, dict),
     GeometryType: (Geometry,),
     GeographyType: (Geography,),
     FileType: (FileRef,),
@@ -4106,6 +4346,16 @@ def _make_type_verifier(
                 )
         else:
             return False
+
+    if isinstance(dataType, VectorDataType):
+
+        def verify_vector(obj: Any) -> None:
+            if obj is None:
+                verify_nullability(obj)
+            else:
+                dataType.toInternal(obj)
+
+        return verify_vector
 
     _type = type(dataType)
 
@@ -4277,7 +4527,7 @@ def _make_type_verifier(
 
         verify_value = verify_map
 
-    elif isinstance(dataType, StructType):
+    elif isinstance(dataType, (StructType, SqlObjectType)):
         verifiers = []
         for f in dataType.fields:
             verifier = _make_type_verifier(f.dataType, f.nullable, name=new_name(f.name))

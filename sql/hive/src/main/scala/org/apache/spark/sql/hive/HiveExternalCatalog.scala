@@ -38,12 +38,12 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{DATABASE_NAME, INCOMPATIBLE_TYPES, PROVIDER, SCHEMA, SCHEMA2, TABLE_NAME}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
+import org.apache.spark.sql.catalyst.analysis.{NoSuchFunctionException, TableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, QuotingUtils}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, ObjectTypeEncoding, QuotingUtils, TypeUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.DDLUtils
 import org.apache.spark.sql.execution.datasources.{PartitioningUtils, SourceOptions}
@@ -505,7 +505,9 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
     // clear the `varchar(n)` and `char(n)` and replace them with `string` as Spark 2 does not have
     // a type mapping for them in `DataType.nameToType`.
     // See `restoreHiveSerdeTable` for example.
-    val newSchema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema)
+    // OBJECT is stored as a STRUCT, which Spark versions without the OBJECT type can read.
+    val newSchema = ObjectTypeEncoding.encode(
+      CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema))
     CatalogTable.splitLargeTableProp(
       DATASOURCE_SCHEMA,
       newSchema.json,
@@ -891,7 +893,7 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
       case None if table.isViewLike =>
         // If this is a view created by Spark 2.2 or higher versions, we should restore its schema
         // from table properties.
-        getSchemaFromTableProperties(table.properties).foreach { schemaFromTableProps =>
+        getSchemaFromTableProperties(table).foreach { schemaFromTableProps =>
           table = table.copy(schema = schemaFromTableProps)
         }
 
@@ -943,7 +945,10 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
 
     // If this is a Hive serde table created by Spark 2.1 or higher versions, we should restore its
     // schema from table properties.
-    val maybeSchemaFromTableProps = getSchemaFromTableProperties(table.properties)
+    // A Hive serde table cannot have an OBJECT, so a marker in the schema is only a copy that a
+    // Spark version without the type made from the metadata of another table's column.
+    val maybeSchemaFromTableProps =
+      readSchemaFromTableProperties(table)(ObjectTypeEncoding.removeMarkers)
     if (maybeSchemaFromTableProps.isDefined) {
       val schemaFromTableProps = maybeSchemaFromTableProps.get
       val partColumnNames = getPartitionColumnsFromTableProperties(table)
@@ -972,11 +977,14 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
     }
   }
 
-  private def getSchemaFromTableProperties(
-      tableProperties: Map[String, String]): Option[StructType] = {
-    CatalogTable.readLargeTableProp(tableProperties, DATASOURCE_SCHEMA).map { schemaJson =>
+  private def getSchemaFromTableProperties(table: CatalogTable): Option[StructType] =
+    readSchemaFromTableProperties(table)(ObjectTypeEncoding.decode(_, table.identifier.nameParts))
+
+  private def readSchemaFromTableProperties(table: CatalogTable)(
+      convertStored: StructType => StructType): Option[StructType] = {
+    CatalogTable.readLargeTableProp(table.properties, DATASOURCE_SCHEMA).map { schemaJson =>
       val parsed = DataType.fromJson(schemaJson).asInstanceOf[StructType]
-      CharVarcharUtils.getRawSchema(parsed)
+      CharVarcharUtils.getRawSchema(convertStored(parsed))
     }
   }
 
@@ -996,7 +1004,7 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
     val partitionProvider = table.properties.get(TABLE_PARTITION_PROVIDER)
 
     val schemaFromTableProps =
-      getSchemaFromTableProperties(table.properties).getOrElse(new StructType())
+      getSchemaFromTableProperties(table).getOrElse(new StructType())
     val partColumnNames = getPartitionColumnsFromTableProperties(table)
     val reorderedSchema = reorderSchema(schema = schemaFromTableProps, partColumnNames)
 
@@ -1457,13 +1465,16 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
   }
 
   override def dropFunction(db: String, name: String): Unit = withClient {
-    requireFunctionExists(db, name)
+    // One read answers the existence check; the database is checked only when it is missing.
+    if (client.getFunctionOption(db, name).isEmpty) {
+      requireDbExists(db)
+      throw new NoSuchFunctionException(db = db, func = name)
+    }
     client.dropFunction(db, name)
   }
 
   override def alterFunction(
       db: String, funcDefinition: CatalogFunction): Unit = withClient {
-    requireDbExists(db)
     val functionName = funcDefinition.identifier.funcName.toLowerCase(Locale.ROOT)
     requireFunctionExists(db, functionName)
     val functionIdentifier = funcDefinition.identifier.copy(funcName = functionName)
@@ -1480,8 +1491,10 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
   }
 
   override def getFunction(db: String, funcName: String): CatalogFunction = withClient {
-    requireFunctionExists(db, funcName)
-    client.getFunction(db, funcName)
+    client.getFunctionOption(db, funcName).getOrElse {
+      requireDbExists(db)
+      throw new NoSuchFunctionException(db, funcName)
+    }
   }
 
   override def functionExists(db: String, funcName: String): Boolean = withClient {
@@ -1492,6 +1505,30 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
   override def listFunctions(db: String, pattern: String): Seq[String] = withClient {
     requireDbExists(db)
     client.listFunctions(db, pattern)
+  }
+
+  /**
+   * Lists matching names in the given database, then fetches each matching function to read its
+   * class marker. The Hive client lists names only, so this costs one metastore call per match on
+   * top of the listing. The marker is read in every session: procedures created by other
+   * sessions, which are stored as functions, have to stay hidden from function listings. This
+   * only reads, so the catalog lock is not held across the calls: the database check and the
+   * name listing are one client call, and each function is read in its own. A function dropped
+   * in between is skipped, as it can be by another application sharing the metastore anyway.
+   * Clients and metastores that return full function records for a database and pattern
+   * (`getFunctionsRequest` with `returnNames = false`, Hive 4.1 and later) could avoid the
+   * per-function calls; that is left as a follow-up.
+   */
+  override def listFunctionsWithClass(db: String, pattern: String): Seq[(String, String)] = {
+    val names = withClient {
+      requireDbExists(db)
+      client.listFunctions(db, pattern)
+    }
+    names.flatMap { name =>
+      withClient {
+        client.getFunctionOption(db, name).map(f => name -> f.className)
+      }
+    }
   }
 
 }
@@ -1620,14 +1657,16 @@ object HiveExternalCatalog {
   }
 
   /**
-   * Hive has no TIMESTAMP_NTZ or FILE type. So, this throws an error if the given Hive serde table
-   * has a TIMESTAMP_NTZ or FILE data column, including the nested types.
+   * Reject TIMESTAMP_NTZ, FILE, UUID and OBJECT in Hive SerDe data columns before calling the
+   * metastore. For UUID and OBJECT, also check the storage type that Hive sees for a UDT.
    */
   private[hive] def verifyHiveSerdeDataColumnTypes(table: CatalogTable): Unit = {
     table.schema
       .filterNot(f => table.partitionColumnNames.contains(f.name))
       .find(_.dataType.existsRecursively {
-        case _: TimestampNTZType | _: FileType => true
+        case _: TimestampNTZType | _: FileType | _: UuidType | _: SqlObjectType => true
+        case udt: UserDefinedType[_] =>
+          TypeUtils.containsUuid(udt.sqlType) || TypeUtils.hasObjectType(udt.sqlType)
         case _ => false
       })
       .foreach { f =>

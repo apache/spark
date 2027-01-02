@@ -16,6 +16,7 @@
 #
 
 import array
+import contextlib
 import ctypes
 import datetime
 import json
@@ -23,10 +24,12 @@ import os
 import pickle
 import re
 import sys
+import time
 import unittest
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass
+from typing import Iterator
 
 from pyspark.errors import (
     AnalysisException,
@@ -39,7 +42,7 @@ from pyspark.errors import (
     PythonException,
     SparkRuntimeException,
 )
-from pyspark.sql import Row
+from pyspark.sql import Observation, Row
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
     ArrayType,
@@ -66,6 +69,7 @@ from pyspark.sql.types import (
     MapType,
     NullType,
     ShortType,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -79,6 +83,7 @@ from pyspark.sql.types import (
     VarcharType,
     VariantType,
     VariantVal,
+    VectorDataType,
     YearMonthIntervalType,
     _array_signed_int_typecode_ctype_mappings,
     _array_type_mappings,
@@ -3274,6 +3279,568 @@ class TypesTestsMixin:
         self.assertEqual(expected_values[0][2], test_record["str"])
         self.assertEqual(expected_values[1][2], test_record["short_str"])
 
+    _object_type = SqlObjectType(
+        [
+            StructField("a", IntegerType()),
+            StructField("d", DateType()),
+            StructField("s", StructType([StructField("x", StringType())])),
+        ]
+    )
+    _object_value = Row(a=1, d=datetime.date(2026, 1, 2), s=Row(x="y"))
+
+    def test_object_type_create_dataframe(self):
+        obj = self._object_type
+        value = self._object_value
+        schema = (
+            StructType()
+            .add("o", obj)
+            .add("arr", ArrayType(obj))
+            .add("m", MapType(StringType(), obj))
+            .add("n", SqlObjectType([StructField("inner", obj, False)]))
+        )
+        expected = [
+            Row(o=value, arr=[value, None], m={"k": value}, n=Row(inner=value)),
+            Row(o=None, arr=None, m=None, n=None),
+        ]
+        as_dict = {"a": 1, "s": {"x": "y"}, "d": datetime.date(2026, 1, 2)}
+        as_tuple = (1, datetime.date(2026, 1, 2), ("y",))
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            for data in (
+                expected,
+                [(as_dict, [as_dict, None], {"k": as_dict}, {"inner": as_dict}), (None,) * 4],
+                [(as_tuple, [as_tuple, None], {"k": as_tuple}, (as_tuple,)), (None,) * 4],
+            ):
+                df = self.spark.createDataFrame(data, schema)
+                self.assertEqual(df.schema, schema)
+                # The schema that the JVM has.
+                self.assertEqual(df.select("*").schema, schema)
+                self.assertEqual(df.collect(), expected)
+            self.assertEqual(self.spark.createDataFrame([], schema).schema, schema)
+            self.assertEqual(self.spark.createDataFrame([], schema).collect(), [])
+
+            # OBJECT is never inferred.
+            inferred = self.spark.createDataFrame([(value,)], ["o"]).schema["o"].dataType
+            self.assertIsInstance(inferred, StructType)
+
+            df = self.spark.createDataFrame(expected, schema)
+            self.assertEqual(df.select("o.a", df.o["d"]).first(), Row(1, value.d))
+            self.assertEqual(df.to(schema).schema, schema)
+
+    def test_object_type_create_dataframe_converts_attributes(self):
+        ts = datetime.datetime(2026, 7, 1, 12, 30)
+        obj = SqlObjectType(
+            [StructField("t", TimestampType()), StructField("a", IntegerType(), False)]
+        )
+        schema = StructType([StructField("o", obj)])
+        with (
+            self.sql_conf({"spark.sql.objectType.enabled": True}),
+            self._local_time_zone("America/Los_Angeles"),
+        ):
+            for value in (Row(t=ts, a=1), (ts, 1), {"t": ts, "a": 1}):
+                with self.subTest(value=value):
+                    df = self.spark.createDataFrame([(value,)], schema)
+                    self.assertEqual(df.collect(), [Row(o=Row(t=ts, a=1))])
+            for value in (Row(t=ts, a=None), (ts, None), {"t": ts, "a": None}):
+                with self.subTest(value=value), self.assertRaises(PySparkValueError):
+                    self.spark.createDataFrame([(value,)], schema).collect()
+
+    @contextlib.contextmanager
+    def _local_time_zone(self, tz):
+        """Set the local time zone of the Python process."""
+        previous = os.environ.get("TZ")
+        os.environ["TZ"] = tz
+        time.tzset()
+        try:
+            yield
+        finally:
+            if previous is None:
+                del os.environ["TZ"]
+            else:
+                os.environ["TZ"] = previous
+            time.tzset()
+
+    def test_object_type_nanos_map_keys(self):
+        # As in test_timestamp_nanos_type_map_key_collision, for a map in an OBJECT and for a map
+        # with OBJECT keys.
+        first, second = [
+            f"CAST('2020-01-01 00:00:00.123456{nanos}' AS TIMESTAMP_NTZ(9))"
+            for nanos in ("700", "800")
+        ]
+        confs = {
+            "spark.sql.objectType.enabled": True,
+            "spark.sql.timestampNanosTypes.enabled": True,
+        }
+        with self.sql_conf(confs):
+            object_keys = f"map(object('t', {first}), 1, object('t', {second}), 2)"
+            for column, key_type in (
+                (f"object('m', map({first}, 1, {second}, 2))", "timestamp_ntz(9)"),
+                (object_keys, "object<t:timestamp_ntz(9)>"),
+            ):
+                with self.subTest(key_type=key_type):
+                    with self.assertRaises(PySparkTypeError) as pe:
+                        self.spark.sql(f"SELECT {column} AS c").collect()
+                    self.check_error(
+                        exception=pe.exception,
+                        errorClass="TIMESTAMP_NANOS_PYTHON_MAP_KEY",
+                        messageParameters={"type": key_type},
+                    )
+            size = F.udf(lambda m: len(m), IntegerType(), useArrow=False)
+            with self.assertRaisesRegex(Exception, "TIMESTAMP_NANOS_PYTHON_MAP_KEY"):
+                self.spark.sql(f"SELECT {object_keys} AS m").select(size("m")).collect()
+
+    def test_object_type_ddl(self):
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            ddl = "o OBJECT<a: INT, d: DATE, s: STRUCT<x: STRING>>"
+            schema = StructType([StructField("o", self._object_type)])
+            self.assertEqual(DataType.fromDDL(ddl), schema)
+            self.assertEqual(DataType.fromDDL(schema.simpleString()), schema)
+            self.assertEqual(DataType.fromDDL(schema.toDDL()), schema)
+            self.assertEqual(
+                self.spark.createDataFrame([(self._object_value,)], ddl).collect(),
+                [Row(o=self._object_value)],
+            )
+            df = self.spark.sql("SELECT object('a', 1, 'b', object('c', 'x')) AS o")
+            self.assertEqual(df.first(), Row(o=Row(a=1, b=Row(c="x"))))
+            self.assertEqual(
+                df.schema["o"].dataType.simpleString(), "object<a:int,b:object<c:string>>"
+            )
+            casted = df.select(df.o.b.cast("object<c: varchar(5)>").alias("c"))
+            self.assertIsInstance(casted.schema["c"].dataType, SqlObjectType)
+
+        confs = {
+            "spark.sql.objectType.enabled": True,
+            "spark.sql.charVarchar.standardSemantics.enabled": True,
+            "spark.sql.legacy.charVarcharAsString": False,
+        }
+        with self.sql_conf(confs):
+            df = self.spark.createDataFrame([(("xyz",),)], "o OBJECT<c: CHAR(3)>")
+            self.assertEqual(df.schema["o"].dataType.simpleString(), "object<c:char(3)>")
+            self.assertEqual(df.collect(), [Row(o=Row(c="xyz"))])
+
+    def test_object_type_errors(self):
+        schema = StructType([StructField("o", self._object_type)])
+        for data in ([(self._object_value,)], []):
+            with (
+                self.subTest(data=data),
+                self.sql_conf({"spark.sql.objectType.enabled": False}),
+                self.assertRaisesRegex(Exception, "FEATURE_NOT_ENABLED"),
+            ):
+                self.spark.createDataFrame(data, schema).collect()
+
+        fields = [StructField("a", IntegerType()), StructField("A", IntegerType())]
+        schema = StructType([StructField("o", SqlObjectType(fields))])
+        with self.sql_conf(
+            {"spark.sql.objectType.enabled": True, "spark.sql.caseSensitive": False}
+        ):
+            with self.assertRaisesRegex(Exception, "OBJECT_DUPLICATE_ATTRIBUTE"):
+                self.spark.createDataFrame([((1, 2),)], schema).collect()
+        with self.sql_conf({"spark.sql.objectType.enabled": True, "spark.sql.caseSensitive": True}):
+            self.assertEqual(
+                self.spark.createDataFrame([((1, 2),)], schema).collect(), [Row(o=Row(a=1, A=2))]
+            )
+
+    def test_object_type_udf(self):
+        obj = self._object_type
+        value = self._object_value
+        schema = StructType([StructField("o", obj), StructField("arr", ArrayType(obj))])
+        plus_one = Row(a=2, d=value.d, s=value.s)
+
+        def add_one(o):
+            assert o is None or isinstance(o, Row)
+            return None if o is None else Row(a=o.a + 1, d=o.d, s=o.s)
+
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            df = self.spark.createDataFrame([(value, [value, None]), (None, None)], schema)
+            for use_arrow in [False] + ([True] if have_pandas and have_pyarrow else []):
+                with self.subTest(use_arrow=use_arrow):
+                    one = F.udf(add_one, obj, useArrow=use_arrow)
+                    many = F.udf(
+                        lambda arr: None if arr is None else [add_one(o) for o in arr],
+                        ArrayType(obj),
+                        useArrow=use_arrow,
+                    )
+                    result = df.select(one("o").alias("o"), many("arr").alias("arr"))
+                    self.assertEqual(result.schema, schema)
+                    self.assertEqual(
+                        result.collect(),
+                        [Row(o=plus_one, arr=[plus_one, None]), Row(o=None, arr=None)],
+                    )
+
+    def test_object_type_checks_of_function_results(self):
+        # The checks do not depend on the flags of the other types that are checked there.
+        other_flags = [f"spark.sql.{t}Type.enabled" for t in ("file", "vector", "uuid")]
+        fields = [StructField("a", IntegerType()), StructField("A", IntegerType())]
+
+        class Udtf:
+            def eval(self):
+                yield ((1, 2),)
+
+        def row_schema(obj):
+            return StructType([StructField("o", obj)])
+
+        df = self.spark.range(1)
+        functions = {
+            "udf": lambda obj: df.select(F.udf(lambda _: (1, 2), obj)("id")),
+            "udf array": lambda obj: df.select(F.udf(lambda _: [(1, 2)], ArrayType(obj))("id")),
+            "udtf": lambda obj: F.udtf(Udtf, returnType=row_schema(obj))(),
+        }
+        if have_pandas and have_pyarrow:
+            functions.update(
+                {
+                    "arrow udf": lambda obj: df.select(
+                        F.udf(lambda _: (1, 2), obj, useArrow=True)("id")
+                    ),
+                    "mapInPandas": lambda obj: df.mapInPandas(lambda it: it, row_schema(obj)),
+                    "applyInPandas": lambda obj: df.groupBy("id").applyInPandas(
+                        lambda pdf: pdf, row_schema(obj)
+                    ),
+                }
+            )
+
+        for others in (True, False):
+            conf = {flag: others for flag in other_flags}
+            for enabled, dt, condition in (
+                (False, SqlObjectType(fields[:1]), "FEATURE_NOT_ENABLED"),
+                (True, SqlObjectType(fields), "OBJECT_DUPLICATE_ATTRIBUTE"),
+            ):
+                conf["spark.sql.objectType.enabled"] = enabled
+                conf["spark.sql.caseSensitive"] = False
+                with self.sql_conf(conf):
+                    for name, function in functions.items():
+                        with (
+                            self.subTest(others=others, condition=condition, name=name),
+                            self.assertRaisesRegex(Exception, condition),
+                        ):
+                            function(dt).collect()
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow, "Pandas and PyArrow are required to run the test"
+    )
+    def test_object_type_map_and_grouped_functions(self):
+        import pyarrow as pa
+
+        obj = SqlObjectType([StructField("a", IntegerType()), StructField("b", StringType())])
+        schema = StructType(
+            [
+                StructField("k", IntegerType()),
+                StructField("o", obj),
+                StructField("arr", ArrayType(obj)),
+            ]
+        )
+        rows = [Row(k=1, o=Row(a=1, b="x"), arr=[Row(a=2, b="y")]), Row(k=2, o=None, arr=None)]
+
+        def without_marker(t):
+            # The type of a string depends on `useLargeVarTypes`.
+            string = t.schema.field("o").type.field("b").type
+            struct = pa.struct([("a", pa.int32()), ("b", string)])
+            target = pa.schema([("k", pa.int32()), ("o", struct), ("arr", pa.list_(struct))])
+            columns = [pa.array(t.column(f.name).to_pylist(), f.type) for f in target]
+            return type(t).from_arrays(columns, schema=target)
+
+        def same(value):
+            return value
+
+        def map_without_marker(batches):
+            for batch in batches:
+                yield without_marker(batch)
+
+        for large in (False, True):
+            confs = {
+                "spark.sql.objectType.enabled": True,
+                "spark.sql.execution.arrow.useLargeVarTypes": large,
+            }
+            with self.sql_conf(confs):
+                df = self.spark.createDataFrame(rows, schema)
+                grouped = df.groupBy("k")
+                for name, result in {
+                    "mapInPandas": df.mapInPandas(same, schema),
+                    "mapInArrow": df.mapInArrow(same, schema),
+                    "mapInArrow without the marker": df.mapInArrow(map_without_marker, schema),
+                    "applyInPandas": grouped.applyInPandas(same, schema),
+                    "applyInArrow": grouped.applyInArrow(same, schema),
+                    "applyInArrow without the marker": grouped.applyInArrow(without_marker, schema),
+                    "cogroup": grouped.cogroup(grouped).applyInArrow(lambda a, _: a, schema),
+                }.items():
+                    with self.subTest(name=name, large=large):
+                        self.assertEqual(result.schema, schema)
+                        self.assertEqual(sorted(result.collect(), key=lambda r: r.k), rows)
+
+    def test_object_type_in_udt(self):
+        value = self._object_value
+        schema = StructType([StructField("u", _ObjectStorage())])
+        data = [Row(u=_ObjectWrapper(value.a)), Row(u=None)]
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            df = self.spark.createDataFrame(data, schema)
+            self.assertEqual(df.schema, schema)
+            self.assertEqual(df.collect(), data)
+            self.assertEqual(df.select(F.udf(lambda u: u and u.a, "int")("u")).first()[0], value.a)
+        with (
+            self.sql_conf({"spark.sql.objectType.enabled": False}),
+            self.assertRaisesRegex(Exception, "FEATURE_NOT_ENABLED"),
+        ):
+            self.spark.createDataFrame(data, schema).collect()
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow, "Pandas and PyArrow are required to run the test"
+    )
+    def test_object_type_pandas_and_arrow(self):
+        import pandas as pd
+
+        obj = SqlObjectType([StructField("a", IntegerType()), StructField("b", StringType())])
+        schema = StructType(
+            [
+                StructField("o", obj),
+                StructField("arr", ArrayType(obj)),
+                StructField("m", MapType(StringType(), obj)),
+            ]
+        )
+        rows = [
+            Row(o=Row(a=1, b="x"), arr=[Row(a=2, b="y"), None], m={"k": Row(a=3, b="z")}),
+            Row(o=None, arr=None, m=None),
+        ]
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            df = self.spark.createDataFrame(rows, schema)
+
+            table = df.toArrow()
+            self.assertEqual(self.spark.createDataFrame(table).schema, schema)
+            self.assertEqual(self.spark.createDataFrame(table).collect(), rows)
+            self.assertEqual(self.spark.createDataFrame(table, schema).collect(), rows)
+            self.assertEqual(self.spark.createDataFrame(table, schema.names).schema, schema)
+
+            nested = StructType(
+                [
+                    StructField("s", StructType([StructField("o", obj)])),
+                    StructField("oo", SqlObjectType([StructField("o", obj)])),
+                    StructField("mk", MapType(obj, IntegerType())),
+                ]
+            )
+            value = Row(a=1, b="x")
+            nested_rows = [Row(s=Row(o=value), oo=Row(o=value), mk={value: 1})]
+            table = self.spark.createDataFrame(nested_rows, nested).toArrow()
+            for df_schema in (None, nested.names):
+                from_table = self.spark.createDataFrame(table, df_schema)
+                self.assertEqual(from_table.schema, nested)
+                self.assertEqual(from_table.collect(), nested_rows)
+
+            for arrow_enabled in (True, False):
+                with (
+                    self.subTest(arrow_enabled=arrow_enabled),
+                    self.sql_conf(
+                        {
+                            "spark.sql.execution.arrow.pyspark.enabled": arrow_enabled,
+                            "spark.sql.execution.arrow.pyspark.fallback.enabled": False,
+                            "spark.sql.execution.pandas.structHandlingMode": "row",
+                        }
+                    ),
+                ):
+                    # The same values as for a STRUCT. The conversion of an array of structs with
+                    # a NULL fails for both.
+                    without_null = "filter(arr, x -> x IS NOT NULL)"
+                    objects = df.selectExpr("o", "m", f"{without_null} AS arr").toPandas()
+                    structs = df.selectExpr(
+                        "CAST(o AS STRUCT<a: INT, b: STRING>)",
+                        "CAST(m AS MAP<STRING, STRUCT<a: INT, b: STRING>>)",
+                        f"CAST({without_null} AS ARRAY<STRUCT<a: INT, b: STRING>>) AS arr",
+                    ).toPandas()
+                    self.assertEqual(objects["o"][0], rows[0].o)
+                    self.assertEqual(repr(objects.to_dict()), repr(structs.to_dict()))
+                    pdf = pd.DataFrame({"o": [{"a": 1, "b": "x"}, None]})
+                    from_pandas = self.spark.createDataFrame(pdf, StructType([schema["o"]]))
+                    self.assertEqual(from_pandas.schema["o"].dataType, obj)
+                    self.assertEqual(from_pandas.collect(), [Row(o=rows[0].o), Row(o=None)])
+
+                    # The time zone of the session is not the local one of the Python process.
+                    pdf = pd.DataFrame({"c": [{"t": datetime.datetime(2026, 7, 1, 12, 30)}]})
+                    fields = [StructField("t", TimestampType())]
+                    with (
+                        self.sql_conf({"spark.sql.session.timeZone": "Asia/Tokyo"}),
+                        self._local_time_zone("America/Los_Angeles"),
+                    ):
+                        values = [
+                            self.spark.createDataFrame(pdf, StructType([StructField("c", dt)]))
+                            .selectExpr("CAST(c.t AS STRING)")
+                            .first()[0]
+                            for dt in (SqlObjectType(fields), StructType(fields))
+                        ]
+                    self.assertEqual(values, ["2026-07-01 12:30:00"] * 2)
+
+            # The value of an OBJECT is a pandas.DataFrame, as for a STRUCT.
+            @F.pandas_udf(obj)
+            def pandas_add(o: pd.DataFrame) -> pd.DataFrame:
+                return o.assign(a=o["a"] + 1)
+
+            result = df.where("o IS NOT NULL").select(pandas_add("o").alias("o"))
+            self.assertEqual(result.schema["o"].dataType, obj)
+            self.assertEqual(result.collect(), [Row(o=Row(a=2, b="x"))])
+
+            identity = F.arrow_udf(lambda o: o, obj)
+            result = df.select(identity("o").alias("o"))
+            self.assertEqual(result.schema["o"].dataType, obj)
+            self.assertEqual(result.collect(), [Row(o=rows[0].o), Row(o=None)])
+
+            def identity_iter(it):
+                yield from it
+
+            for name in ("mapInPandas", "mapInArrow"):
+                with self.subTest(name=name):
+                    mapped = getattr(df.select("o"), name)(
+                        identity_iter, "o object<a:int,b:string>"
+                    )
+                    self.assertEqual(mapped.schema["o"].dataType, obj)
+                    self.assertEqual(mapped.collect(), [Row(o=rows[0].o), Row(o=None)])
+            # A declared STRUCT accepts the OBJECT that the function passes on.
+            mapped = df.select("o").mapInArrow(identity_iter, "o struct<a:int,b:string>")
+            self.assertEqual(mapped.collect(), [Row(o=rows[0].o), Row(o=None)])
+
+            for name in ("applyInPandas", "applyInArrow"):
+                with self.subTest(name=name):
+                    grouped = df.where("o IS NOT NULL").select("o").groupBy("o.b")
+                    applied = getattr(grouped, name)(lambda t: t, StructType([schema["o"]]))
+                    self.assertEqual(applied.schema["o"].dataType, obj)
+                    self.assertEqual(applied.collect(), [Row(o=rows[0].o)])
+
+    @unittest.skipIf(
+        not have_pandas or not have_pyarrow, "Pandas and PyArrow are required to run the test"
+    )
+    def test_object_type_pandas_udf(self):
+        import pandas as pd
+
+        obj = SqlObjectType([StructField("a", IntegerType()), StructField("b", StringType())])
+        schema = StructType([StructField("o", obj), StructField("arr", ArrayType(obj))])
+        rows = [
+            Row(o=Row(a=1, b="x"), arr=[Row(a=2, b="y"), Row(a=3, b="z")]),
+            Row(o=Row(a=4, b="w"), arr=[]),
+        ]
+
+        def add_one(pdf: pd.DataFrame) -> pd.DataFrame:
+            return pdf.assign(a=pdf["a"] + 1)
+
+        def add_one_iter(it: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
+            for pdf in it:
+                yield add_one(pdf)
+
+        def series(pdf: pd.DataFrame) -> pd.Series:
+            return pdf["a"]
+
+        def series_iter(it: Iterator[pd.DataFrame]) -> Iterator[pd.Series]:
+            for pdf in it:
+                yield pdf["a"]
+
+        def scalar(pdf: pd.DataFrame) -> pd.Series:
+            return 1
+
+        confs = {
+            "spark.sql.objectType.enabled": True,
+            "spark.sql.execution.pythonUDF.inHigherOrderFunction.enabled": True,
+        }
+        with self.sql_conf(confs):
+            df = self.spark.createDataFrame(rows, schema)
+            for func in (add_one, add_one_iter):
+                with self.subTest(func=func.__name__):
+                    udf = F.pandas_udf(func, obj)
+                    result = df.select(udf("o").alias("o"), F.transform("arr", udf).alias("arr"))
+                    self.assertEqual(result.schema["o"].dataType, obj)
+                    self.assertEqual(result.schema["arr"].dataType.elementType, obj)
+                    self.assertEqual(
+                        result.collect(),
+                        [
+                            Row(o=Row(a=2, b="x"), arr=[Row(a=3, b="y"), Row(a=4, b="z")]),
+                            Row(o=Row(a=5, b="w"), arr=[]),
+                        ],
+                    )
+            # The result has to be a DataFrame, as for a STRUCT.
+            for func in (series, series_iter, scalar):
+                udf = F.pandas_udf(func, obj)
+                for column in (udf("o"), F.transform("arr", udf)):
+                    with (
+                        self.subTest(func=func.__name__, column=str(column)),
+                        self.assertRaisesRegex(
+                            Exception,
+                            "StructType or SqlObjectType" if func is series else "pandas.DataFrame",
+                        ),
+                    ):
+                        df.select(column).collect()
+
+            for use_arrow in (False, True):
+                with self.subTest(use_arrow=use_arrow):
+                    udf = F.udf(lambda o: {"a": o.a + 1, "b": o.b}, obj, useArrow=use_arrow)
+                    self.assertEqual(
+                        df.select(F.transform("arr", udf).alias("arr")).first(),
+                        Row(arr=[Row(a=3, b="y"), Row(a=4, b="z")]),
+                    )
+
+            def first(pdf: pd.DataFrame) -> dict:
+                return {"a": 1, "b": "x"}
+
+            with self.assertRaises(PySparkNotImplementedError):
+                F.pandas_udf(first, obj, F.PandasUDFType.GROUPED_AGG)
+
+            # The columns have the same pandas types as for a STRUCT.
+            @F.pandas_udf(StringType())
+            def dtypes(pdf: pd.DataFrame) -> pd.Series:
+                return pd.Series([str(pdf.dtypes.to_dict())] * len(pdf))
+
+            numbers = [StructField("a", IntegerType()), StructField("d", DoubleType())]
+            with self.sql_conf(
+                {"spark.sql.execution.pythonUDF.pandas.preferIntExtensionDtype": False}
+            ):
+                results = [
+                    self.spark.createDataFrame(
+                        [((1, 1.5),), ((None, 2.5),)], StructType([StructField("c", dt)])
+                    )
+                    .coalesce(1)
+                    .select(dtypes("c"))
+                    .collect()
+                    for dt in (SqlObjectType(numbers), StructType(numbers))
+                ]
+            self.assertEqual(results[0], results[1])
+            self.assertIn("'a': dtype('float64')", results[0][0][0])
+
+    def test_object_type_udtf(self):
+        obj = self._object_type
+        value = self._object_value
+
+        class Repeat:
+            def eval(self, o: Row):
+                yield (o,)
+                yield (o,)
+
+        returnType = StructType([StructField("r", obj)])
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            df = self.spark.createDataFrame([(value,)], StructType([StructField("o", obj)]))
+            for use_arrow in [False] + ([True] if have_pandas and have_pyarrow else []):
+                with self.subTest(use_arrow=use_arrow):
+                    func = F.udtf(Repeat, returnType=returnType, useArrow=use_arrow)
+                    result = df.lateralJoin(func(F.col("o").outer())).select("r")
+                    self.assertEqual(result.schema["r"].dataType, obj)
+                    self.assertEqual(result.collect(), [Row(r=value)] * 2)
+
+        class NullAttribute:
+            def eval(self):
+                yield ((None,),)
+
+        # The nested NOT NULL is checked, as for a STRUCT.
+        for dt in (SqlObjectType, StructType):
+            returnType = StructType(
+                [StructField("r", dt([StructField("a", IntegerType(), False)]))]
+            )
+            with (
+                self.subTest(dt=dt.__name__),
+                self.sql_conf({"spark.sql.objectType.enabled": True}),
+                self.assertRaisesRegex(Exception, "UDTF_EXEC_ERROR|UDTF_INVALID_OUTPUT_ROW"),
+            ):
+                F.udtf(NullAttribute, returnType=returnType, useArrow=False)().collect()
+
+    def test_object_type_observed_metrics(self):
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            observation = Observation("object")
+            self.spark.range(3).observe(
+                observation,
+                F.expr("object('n', count(*), 'o', object('m', max(id)))").alias("o"),
+                F.expr("array(object('n', count(*)))").alias("arr"),
+            ).collect()
+            self.assertEqual(observation.get, {"o": Row(n=3, o=Row(m=2)), "arr": [Row(n=3)]})
+
     def test_geospatial_encoding(self):
         df = self.spark.createDataFrame(
             [
@@ -3921,6 +4488,129 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
         schema = StructType([field])
         self.assertEqual(schema, _parse_datatype_json_string(schema.json()))
 
+    def test_vector_data_type(self):
+        vector = VectorDataType(FloatType(), 768)
+        self.assertEqual(vector.elementType, FloatType())
+        self.assertEqual(vector.dimension, 768)
+        self.assertEqual(VectorDataType.typeName(), "vector")
+        self.assertEqual(vector.typeName(), "vector(768,float)")
+        self.assertEqual(vector.simpleString(), "vector(768,float)")
+        self.assertEqual(repr(vector), "VectorDataType(FloatType(), 768)")
+        self.assertEqual(vector, VectorDataType(elementType=FloatType(), dimension=768))
+        self.assertNotEqual(vector, VectorDataType(FloatType(), 1536))
+        self.assertNotEqual(vector, VectorDataType(DoubleType(), 768))
+        self.assertNotIsInstance(vector, ArrayType)
+        self.assertNotEqual(vector, ArrayType(FloatType(), containsNull=False))
+
+    def test_vector_data_type_invalid_arguments(self):
+        for element in [None, "float", FloatType, IntegerType(), ArrayType(FloatType())]:
+            with self.subTest(element=element):
+                with self.assertRaises(PySparkTypeError) as pe:
+                    VectorDataType(element, 3)
+                self.check_error(
+                    pe.exception,
+                    "NOT_EXPECTED_TYPE",
+                    {
+                        "arg_name": "elementType",
+                        "expected_type": "FloatType or DoubleType",
+                        "arg_type": type(element).__name__,
+                    },
+                )
+        for dimension in [None, True, False, "3", 3.0, 2.5]:
+            with self.subTest(dimension=dimension):
+                with self.assertRaises(PySparkTypeError) as pe:
+                    VectorDataType(FloatType(), dimension)
+                self.check_error(
+                    pe.exception,
+                    "NOT_EXPECTED_TYPE",
+                    {
+                        "arg_name": "dimension",
+                        "expected_type": "int",
+                        "arg_type": type(dimension).__name__,
+                    },
+                )
+        for dimension in [-1, 0, 16385, 2**31]:
+            with self.subTest(dimension=dimension):
+                with self.assertRaises(PySparkValueError) as pe:
+                    VectorDataType(DoubleType(), dimension)
+                self.check_error(
+                    pe.exception,
+                    "VALUE_NOT_BETWEEN",
+                    {"arg_name": "dimension", "min": "1", "max": "16384"},
+                )
+
+    def test_vector_data_type_json(self):
+        from pyspark.sql.types import _parse_datatype_json_string
+
+        for element, dimension in [(FloatType(), 1), (DoubleType(), 16384)]:
+            vector = VectorDataType(element, dimension)
+            expected = {"type": "vector", "elementType": element.typeName(), "dimension": dimension}
+            self.assertEqual(json.loads(vector.json()), expected)
+            self.assertEqual(_parse_datatype_json_string(json.dumps(expected)), vector)
+
+        vector = VectorDataType(DoubleType(), 3)
+        schema = StructType(
+            [
+                StructField("embedding", VectorDataType(FloatType(), 768), False, {"id": 1}),
+                StructField("history", MapType(StringType(), ArrayType(vector, False), False)),
+                StructField("weights", ArrayType(DoubleType(), False)),
+            ]
+        )
+        self.assertEqual(StructType.fromJson(schema.jsonValue()), schema)
+        self.assertIn("element: vector(3,double) (containsNull = false)", schema.treeString())
+        self.assertEqual(
+            schema.toNullable()["history"].dataType, MapType(StringType(), ArrayType(vector))
+        )
+
+    def test_vector_data_type_invalid_json(self):
+        from pyspark.sql.types import _parse_datatype_json_string
+
+        valid = {"type": "vector", "elementType": "float", "dimension": 3}
+        for invalid in [
+            "vector",
+            "vector(3,float)",
+            {"type": "vector", "elementType": "float"},
+            {"type": "vector", "dimension": 3},
+            dict(valid, containsNull=False),
+            dict(valid, elementType=None),
+            dict(valid, elementType=valid),
+            dict(valid, dimension=0),
+            dict(valid, dimension=16385),
+        ]:
+            with self.subTest(invalid=invalid), self.assertRaises(PySparkValueError):
+                _parse_datatype_json_string(json.dumps(invalid))
+        for invalid in [
+            dict(valid, elementType="integer"),
+            dict(valid, dimension=True),
+            dict(valid, dimension=3.0),
+        ]:
+            with self.subTest(invalid=invalid), self.assertRaises(PySparkTypeError):
+                _parse_datatype_json_string(json.dumps(invalid))
+
+    def test_vector_data_type_unsupported_values(self):
+        from decimal import Decimal
+
+        vector = VectorDataType(FloatType(), 2)
+        schema = StructType().add("history", ArrayType(vector))
+        verify = _make_type_verifier(schema)
+        verify(([None],))
+        self.assertEqual(schema.toInternal(([None],)), ([None],))
+        self.assertEqual(schema.fromInternal(([None],)), Row(history=[None]))
+        for convert in [verify, schema.toInternal, schema.fromInternal]:
+            with self.subTest(convert=convert):
+                with self.assertRaises(PySparkNotImplementedError) as pe:
+                    convert(([[1.0, 2.0]],))
+                self.check_error(
+                    pe.exception,
+                    "NOT_IMPLEMENTED",
+                    {"feature": "Conversion of non-null VECTOR values"},
+                )
+        with self.assertRaises(PySparkNotImplementedError):
+            _make_type_verifier(vector)(Decimal("NaN"))
+        with self.assertRaises(PySparkValueError) as pe:
+            _make_type_verifier(vector, nullable=False)(None)
+        self.check_error(pe.exception, "FIELD_NOT_NULLABLE", {})
+
     def test_timestamp_nanos_type_precision(self):
         for cls in [TimestampNTZNanosType, TimestampLTZNanosType]:
             with self.subTest(cls=cls.__name__):
@@ -3976,6 +4666,74 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
         self.assertIn(
             "|-- ts: timestamp_ntz(8) (nullable = true)",
             StructType([StructField("ts", TimestampNTZNanosType(8))]).treeString(),
+        )
+
+    def test_object_type(self):
+        from pyspark.sql.types import _parse_datatype_json_string
+
+        fields = [
+            StructField("a", IntegerType(), False, {"comment": "c"}),
+            StructField("b", ArrayType(StringType())),
+        ]
+        obj = SqlObjectType(fields)
+        struct = StructType(fields)
+        self.assertEqual(obj.typeName(), "object")
+        self.assertEqual(obj.simpleString(), "object<a:int,b:array<string>>")
+        self.assertEqual(eval(repr(obj)).fieldNames(), ["a", "b"])
+        self.assertEqual(obj.json(), struct.json().replace('"type":"struct"', '"type":"object"'))
+        self.assertEqual(
+            (list(obj), len(obj), obj["b"], obj[0], obj.names),
+            (fields, 2, fields[1], fields[0], ["a", "b"]),
+        )
+        self.assertEqual(obj[1:], SqlObjectType(fields[1:]))
+        self.assertIn("|    |-- a: integer", StructType([StructField("o", obj)]).treeString())
+        for dt in (
+            obj,
+            SqlObjectType(),
+            SqlObjectType([StructField("o", obj)]),
+            ArrayType(obj),
+            MapType(StringType(), obj),
+            StructType([StructField("o", obj)]),
+            SqlObjectType(
+                [
+                    StructField("s", StringType("UNICODE_CI")),
+                    StructField("v", ArrayType(VarcharType(3, "UTF8_LCASE"))),
+                ]
+            ),
+        ):
+            with self.subTest(dt=dt):
+                self.assertEqual(_parse_datatype_json_string(dt.json()), dt)
+                self.assertEqual(pickle.loads(pickle.dumps(dt)), dt)
+
+        # OBJECT and STRUCT are different types, and so are other names and another order.
+        self.assertEqual(obj, SqlObjectType(list(fields)))
+        self.assertEqual(hash(obj), hash(SqlObjectType(list(fields))))
+        self.assertNotEqual(obj, struct)
+        self.assertNotEqual(struct, obj)
+        self.assertNotEqual(obj, SqlObjectType(fields[::-1]))
+        self.assertTrue(all(f.nullable for f in obj._as_nullable()))
+        self.assertFalse(obj["a"].nullable)
+
+        # Changing the list afterwards does not change the type.
+        fields.append(fields[0])
+        self.assertEqual(len(obj), 2)
+
+        with self.assertRaises(PySparkValueError) as pe:
+            SqlObjectType(fields)
+        self.check_error(
+            exception=pe.exception,
+            errorClass="OBJECT_DUPLICATE_ATTRIBUTE",
+            messageParameters={
+                "attributeName": "a",
+                "objectType": "object<a:int,b:array<string>,a:int>",
+            },
+        )
+        with self.assertRaises(PySparkValueError) as pe:
+            SqlObjectType([StructField("a", IntegerType()), StructField("", IntegerType())])
+        self.check_error(
+            exception=pe.exception,
+            errorClass="OBJECT_EMPTY_ATTRIBUTE_NAME",
+            messageParameters={"attributePosition": "2", "objectType": "object<a:int,:int>"},
         )
 
     def test_timestamp_nanos_type_equality(self):
@@ -4145,6 +4903,18 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
         self.assertEqual(r[2], 3)
         self.assertEqual(list(r), [1, 2, 3])
         self.assertEqual([v for v in r], [1, 2, 3])
+
+    def test_variant_uuid(self):
+        metadata = bytes([1, 0, 0])
+        values = [uuid.UUID(int=0), uuid.UUID(int=2**128 - 1), uuid.UUID(bytes=bytes(range(16)))]
+        for value in values:
+            raw = bytes([20 << 2]) + value.bytes
+            variant = VariantVal(raw, metadata)
+            self.assertEqual(variant.toPython(), value)
+            self.assertEqual(variant.toJson(), f'"{value}"')
+            with self.assertRaises(PySparkValueError) as error:
+                VariantVal(raw[:-1], metadata).toPython()
+            self.assertEqual(error.exception.getCondition(), "MALFORMED_VARIANT")
 
     def test_variant_builder_size_limit(self):
         from pyspark.sql.variant_utils import VariantBuilder
@@ -4387,6 +5157,32 @@ class _Id:
         self.value = value
 
 
+@dataclass
+class _ObjectWrapper:
+    a: int
+
+
+class _ObjectStorage(UserDefinedType):
+    """A UDT stored as an OBJECT."""
+
+    @classmethod
+    def sqlType(cls):
+        return SqlObjectType([StructField("a", IntegerType())])
+
+    @classmethod
+    def module(cls):
+        return __name__
+
+    def serialize(self, obj):
+        return None if obj is None else (obj.a,)
+
+    def deserialize(self, datum):
+        return _ObjectWrapper(datum[0])
+
+
+_ObjectWrapper.__UDT__ = _ObjectStorage()
+
+
 class _IdStorage(UserDefinedType):
     @classmethod
     def module(cls):
@@ -4412,6 +5208,32 @@ class _IdsType(_IdStorage):
 
 
 class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
+    def test_object_type_classic(self):
+        obj = self._object_type
+        with self.sql_conf({"spark.sql.objectType.enabled": True}):
+            # An OBJECT is one column and not the schema of the rows, as for an ARRAY or a MAP.
+            df = self.spark.createDataFrame([self._object_value], obj)
+            self.assertEqual(df.schema, StructType([StructField("value", obj)]))
+            self.assertEqual(df.collect(), [Row(value=self._object_value)])
+
+            schema = StructType([StructField("o", obj)])
+            with self.assertRaises(PySparkTypeError) as pe:
+                self.spark.createDataFrame([(("x", None, None),)], schema)
+            self.assertEqual(pe.exception.getCondition(), "FIELD_DATA_TYPE_UNACCEPTABLE_WITH_NAME")
+            rdd = self.sc.parallelize([(self._object_value,)])
+            self.assertEqual(
+                self.spark.createDataFrame(rdd, schema).collect(), [Row(o=self._object_value)]
+            )
+
+    def test_variant_uuid_from_sql(self):
+        value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
+        with self.sql_conf({"spark.sql.uuidType.enabled": True}):
+            (row,) = self.spark.sql(
+                f"SELECT to_variant_object(named_struct('a', array(UUID '{value}', NULL)))"
+            ).collect()
+            self.assertEqual(row[0].toPython(), {"a": [value, None]})
+            self.assertEqual(row[0].toJson(), f'{{"a":["{value}",null]}}')
+
     def test_uuid_inference_with_column_names(self):
         value = uuid.UUID("00112233-4455-6677-8899-aabbccddeeff")
         rows = [(value,), (None,)]
@@ -4894,6 +5716,49 @@ class TypesTests(TypesTestsMixin, ReusedSQLTestCase):
                     [([value],)], StructType().add("ids", ArrayType(UuidType()))
                 )
             self.assertEqual(err.exception.getCondition(), "UNSUPPORTED_UUID_TYPE")
+
+    def test_vector_data_type_ddl(self):
+        with self.sql_conf({"spark.sql.vectorType.enabled": True}):
+            embedding = VectorDataType(FloatType(), 768)
+            point = VectorDataType(DoubleType(), 3)
+            self.assertEqual(DataType.fromDDL("vector(768, real)"), embedding)
+            schema = StructType(
+                [
+                    StructField("vector", embedding, False),
+                    StructField("history", ArrayType(StructType().add("v", point))),
+                    StructField("by_id", MapType(StringType(), point)),
+                    StructField("weights", ArrayType(FloatType())),
+                ]
+            )
+            ddl = (
+                "vector VECTOR(768, FLOAT) NOT NULL, history ARRAY<STRUCT<v: VECTOR(3, DOUBLE)>>, "
+                "by_id MAP<STRING, VECTOR(3, DOUBLE)>, weights ARRAY<FLOAT>"
+            )
+            self.assertEqual(DataType.fromDDL(ddl), schema)
+            rendered = schema.toDDL()
+            self.assertIn("VECTOR(768, FLOAT) NOT NULL", rendered)
+            self.assertEqual(DataType.fromDDL(rendered), schema)
+
+    def test_vector_data_type_disabled(self):
+        from pyspark.sql.types import _parse_datatype_json_string
+
+        with self.sql_conf({"spark.sql.vectorType.enabled": False}):
+            self.assertEqual(
+                DataType.fromDDL("vector INT"), StructType().add("vector", IntegerType())
+            )
+            for ddl in ["VECTOR(3, FLOAT)", "v ARRAY<VECTOR(3, DOUBLE)>"]:
+                with self.subTest(ddl=ddl):
+                    with self.assertRaises(ParseException) as pe:
+                        DataType.fromDDL(ddl)
+                    self.assertEqual(pe.exception.getCondition(), "PARSE_SYNTAX_ERROR")
+
+            jvm_data_type = self.spark._jvm.org.apache.spark.sql.types.DataType
+            for vector in [VectorDataType(FloatType(), 768), VectorDataType(DoubleType(), 3)]:
+                jvm_type = jvm_data_type.fromJson(vector.json())
+                self.assertEqual(vector.typeName(), jvm_type.typeName())
+                self.assertEqual(vector.simpleString(), jvm_type.simpleString())
+                self.assertEqual(vector.jsonValue(), json.loads(jvm_type.json()))
+                self.assertEqual(vector, _parse_datatype_json_string(jvm_type.json()))
 
     def test_file_type_json_matches_jvm(self):
         from pyspark.sql.types import _parse_datatype_json_string

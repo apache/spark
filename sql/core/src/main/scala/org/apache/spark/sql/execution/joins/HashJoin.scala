@@ -111,9 +111,11 @@ trait HashJoin extends JoinCodegenSupport {
   }
 
   protected lazy val (buildKeys, streamedKeys) = {
+    // An OBJECT type also compares the nullability of its attributes, and the optimizer can make
+    // an attribute of one side NOT NULL.
     require(leftKeys.length == rightKeys.length &&
-      leftKeys.map(_.dataType)
-        .zip(rightKeys.map(_.dataType))
+      leftKeys.map(_.dataType.asNullable)
+        .zip(rightKeys.map(_.dataType.asNullable))
         .forall(types => DataType.equalsStructurally(types._1, types._2, ignoreNullability = true)),
       "Join keys from two sides should have same length and types")
     buildSide match {
@@ -183,12 +185,13 @@ trait HashJoin extends JoinCodegenSupport {
 
   private def innerJoin(
       streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
+      hashedRelation: HashedRelation,
+      readRemaining: Boolean): Iterator[InternalRow] = {
     val joinRow = new JoinedRow
     val joinKeys = streamSideKeyGenerator()
 
     if (hashedRelation == EmptyHashedRelation) {
-      Iterator.empty
+      ReadRemainingInput.emptyAfterReading(streamIter, readRemaining)
     } else if (hashedRelation.keyIsUnique) {
       streamIter.flatMap { srow =>
         joinRow.withLeft(srow)
@@ -274,12 +277,13 @@ trait HashJoin extends JoinCodegenSupport {
 
   private def semiJoin(
       streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
+      hashedRelation: HashedRelation,
+      readRemaining: Boolean): Iterator[InternalRow] = {
     val joinKeys = streamSideKeyGenerator()
     val joinedRow = new JoinedRow
 
     if (hashedRelation == EmptyHashedRelation) {
-      Iterator.empty
+      ReadRemainingInput.emptyAfterReading(streamIter, readRemaining)
     } else if (hashedRelation.keyIsUnique) {
       streamIter.filter { current =>
         val key = joinKeys(current)
@@ -365,20 +369,26 @@ trait HashJoin extends JoinCodegenSupport {
     }
   }
 
+  /**
+   * @param readRemaining whether to read the whole streamed side when the result is empty without
+   *                      reading it, for a stateful operator below the join, in the same stage,
+   *                      to commit its state.
+   */
   protected def join(
       streamedIter: Iterator[InternalRow],
       hashed: HashedRelation,
-      numOutputRows: SQLMetric): Iterator[InternalRow] = {
+      numOutputRows: SQLMetric,
+      readRemaining: Boolean): Iterator[InternalRow] = {
 
     val joinedIter = joinType match {
       case _: InnerLike =>
-        innerJoin(streamedIter, hashed)
+        innerJoin(streamedIter, hashed, readRemaining)
       case LeftOuter | RightOuter =>
         outerJoin(streamedIter, hashed)
       case LeftSingle =>
         outerJoin(streamedIter, hashed, singleJoin = true)
       case LeftSemi =>
-        semiJoin(streamedIter, hashed)
+        semiJoin(streamedIter, hashed, readRemaining)
       case LeftAnti =>
         antiJoin(streamedIter, hashed)
       case _: ExistenceJoin =>

@@ -189,7 +189,7 @@
 | org.apache.spark.sql.catalyst.expressions.InputFileName | input_file_name | SELECT input_file_name() | struct<input_file_name():string> |
 | org.apache.spark.sql.catalyst.expressions.IntegralDivide | div | SELECT 3 div 2 | struct<(3 div 2):bigint> |
 | org.apache.spark.sql.catalyst.expressions.InterpolateBFillExpressionBuilder | interpolate_bfill | SELECT ts, interpolate_bfill(v) OVER (ORDER BY ts) FROM VALUES (DATE'2026-01-01', 10), (DATE'2026-01-02', NULL), (DATE'2026-01-03', 30) tab(ts, v) | struct<ts:date,interpolate_bfill(v) OVER (ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING):int> |
-| org.apache.spark.sql.catalyst.expressions.InterpolateFFillExpressionBuilder | interpolate_ffill | SELECT ts, interpolate_ffill(v) OVER (ORDER BY ts) FROM VALUES (DATE'2026-01-01', 10), (DATE'2026-01-02', NULL), (DATE'2026-01-03', 30) tab(ts, v) | struct<ts:date,interpolate_ffill(v) OVER (ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING):int> |
+| org.apache.spark.sql.catalyst.expressions.InterpolateFFillExpressionBuilder | interpolate_ffill | SELECT ts, interpolate_ffill(v) OVER (ORDER BY ts) FROM VALUES (DATE'2026-01-01', 10), (DATE'2026-01-02', NULL), (DATE'2026-01-03', 30) tab(ts, v) | struct<ts:date,interpolate_ffill(v) OVER (ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW):int> |
 | org.apache.spark.sql.catalyst.expressions.InterpolateLinearExpressionBuilder | interpolate_linear | SELECT ts, interpolate_linear(v) OVER (ORDER BY ts) FROM VALUES (DATE'2026-01-01', 10), (DATE'2026-01-02', NULL), (DATE'2026-01-04', 40) tab(ts, v) | struct<ts:date,interpolate_linear(v) OVER (ORDER BY ts ASC NULLS FIRST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING):int> |
 | org.apache.spark.sql.catalyst.expressions.IsNaN | isnan | SELECT isnan(cast('NaN' as double)) | struct<isnan(CAST(NaN AS DOUBLE)):boolean> |
 | org.apache.spark.sql.catalyst.expressions.IsNotNull | isnotnull | SELECT isnotnull(1) | struct<(1 IS NOT NULL):boolean> |
@@ -289,6 +289,7 @@
 | org.apache.spark.sql.catalyst.expressions.Nvl | nvl | SELECT nvl(NULL, array('2')) | struct<nvl(NULL, array(2)):array<string>> |
 | org.apache.spark.sql.catalyst.expressions.Nvl2 | nvl2 | SELECT nvl2(NULL, 2, 1) | struct<nvl2(NULL, 2, 1):int> |
 | org.apache.spark.sql.catalyst.expressions.ObjectAppendExpressionBuilder | object_append | SELECT object_append(object('a', 1), 'b', 2) | struct<object_append(object(a, 1), b, 2):object<a:int,b:int>> |
+| org.apache.spark.sql.catalyst.expressions.ObjectDeleteExpressionBuilder | object_delete | SELECT object_delete(object('a', 1, 'b', 2, 'c', 3), 'b') | struct<object_delete(object(a, 1, b, 2, c, 3), b):object<a:int,c:int>> |
 | org.apache.spark.sql.catalyst.expressions.ObjectPickExpressionBuilder | object_pick | SELECT object_pick(object('a', 1, 'b', 2), 'b', 'a') | struct<object_pick(object(a, 1, b, 2), b, a):object<b:int,a:int>> |
 | org.apache.spark.sql.catalyst.expressions.OctetLength | octet_length | SELECT octet_length('Spark SQL') | struct<octet_length(Spark SQL):int> |
 | org.apache.spark.sql.catalyst.expressions.Or | or | SELECT true or false | struct<(true OR false):boolean> |
@@ -578,6 +579,8 @@
 | org.apache.spark.sql.catalyst.expressions.aggregate.VariancePop | var_pop | SELECT var_pop(col) FROM VALUES (1), (2), (3) AS tab(col) | struct<var_pop(col):double> |
 | org.apache.spark.sql.catalyst.expressions.aggregate.VarianceSamp | var_samp | SELECT var_samp(col) FROM VALUES (1), (2), (3) AS tab(col) | struct<var_samp(col):double> |
 | org.apache.spark.sql.catalyst.expressions.aggregate.VarianceSamp | variance | SELECT variance(col) FROM VALUES (1), (2), (3) AS tab(col) | struct<variance(col):double> |
+| org.apache.spark.sql.catalyst.expressions.fileref.ToFile | to_file | SELECT typeof(to_file('/path/to/report.pdf')) | struct<typeof(to_file(/path/to/report.pdf)):string> |
+| org.apache.spark.sql.catalyst.expressions.fileref.TryToFile | try_to_file | SELECT try_to_file('/no/such/file.pdf') | struct<try_to_file(/no/such/file.pdf):file> |
 | org.apache.spark.sql.catalyst.expressions.st.ST_AsBinary | st_asbinary | SELECT hex(st_asbinary(st_geogfromwkb(X'0101000000000000000000F03F0000000000000040'))) | struct<hex(st_asbinary(st_geogfromwkb(X'0101000000000000000000F03F0000000000000040'), NDR)):string> |
 | org.apache.spark.sql.catalyst.expressions.st.ST_GeogFromWKB | st_geogfromwkb | SELECT hex(st_asbinary(st_geogfromwkb(X'0101000000000000000000F03F0000000000000040'))) | struct<hex(st_asbinary(st_geogfromwkb(X'0101000000000000000000F03F0000000000000040'), NDR)):string> |
 | org.apache.spark.sql.catalyst.expressions.st.ST_GeomFromWKB | st_geomfromwkb | SELECT hex(st_asbinary(st_geomfromwkb(X'0101000000000000000000F03F0000000000000040'))) | struct<hex(st_asbinary(st_geomfromwkb(X'0101000000000000000000F03F0000000000000040', 0), NDR)):string> |
