@@ -1585,6 +1585,32 @@ class ArrowTestsMixin:
             )
         )
 
+    def test_arrow_c_stream_large_var_types(self):
+        # SPARK-63318: the stream schema must use the same large types as the batches.
+        df = self.spark.sql(
+            """
+            SELECT
+              concat('v', id) AS s,
+              CAST(concat('v', id) AS BINARY) AS b,
+              array(concat('v', id)) AS arr
+            FROM range(5)
+            """
+        )
+        expected = [{"s": f"v{i}", "b": f"v{i}".encode(), "arr": [f"v{i}"]} for i in range(5)]
+        for use_large_var_types, string_type, binary_type in [
+            (False, pa.string(), pa.binary()),
+            (True, pa.large_string(), pa.large_binary()),
+        ]:
+            with (
+                self.subTest(use_large_var_types=use_large_var_types),
+                self.sql_conf({"spark.sql.execution.arrow.useLargeVarTypes": use_large_var_types}),
+            ):
+                t = pa.table(df)
+                self.assertEqual(t.schema.field("s").type, string_type)
+                self.assertEqual(t.schema.field("b").type, binary_type)
+                self.assertEqual(t.schema.field("arr").type.value_type, string_type)
+                self.assertEqual(t.to_pylist(), expected)
+
     def test_createDataFrame_pandas_nested_timestamp(self):
         for arrow_enabled in [True, False]:
             with self.subTest(arrow_enabled=arrow_enabled):
