@@ -286,11 +286,11 @@ class ResolveSessionCatalog(val catalogManager: CatalogManager)
     case createView: CreateView =>
       ViewCommandHelper.rewriteCreateView(createView)
 
-    // CREATE VIEW ... WITH METRICS on the session catalog -> V1 runnable command. Non-session
-    // v2 catalogs leave [[CreateMetricView]] in place for `DataSourceV2Strategy` to dispatch
-    // to `CreateV2MetricViewExec`.
+    // Session catalogs without ViewCatalog use the V1 runnable command. ViewCatalog
+    // implementations, including custom session catalogs, leave [[CreateMetricView]] in place
+    // for `DataSourceV2Strategy` to dispatch to `CreateV2MetricViewExec`.
     case cm @ CreateMetricView(ResolvedIdentifier(catalog, _), _, _, _, _, _, _)
-        if isSessionCatalog(catalog) =>
+        if ViewCommandHelper.useV1ViewCommands(catalog) =>
       CreateMetricViewCommand(
         cm.child,
         cm.userSpecifiedColumns,
