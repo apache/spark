@@ -372,6 +372,11 @@ class Filter(ABC):
     See `Data Types <https://spark.apache.org/docs/latest/sql-ref-datatypes.html>`_
     for more information about how values are represented in Python.
 
+    The value of a BINARY column is a `bytes` by default, and a `bytearray` when
+    `spark.sql.execution.pyspark.binaryAsBytes` is false, as in the rows of a data source. A
+    `bytearray` is not hashable, so neither is a filter that holds one: convert the value with
+    `bytes(value)` before hashing a filter or adding it to a set.
+
     Examples
     --------
     Supported filters

@@ -22,6 +22,7 @@ Upgrading PySpark
 Upgrading from PySpark 4.4 to 4.5
 ---------------------------------
 * In Spark 4.5, pandas API on Spark raises ``PySparkTypeError`` with the error condition ``CANNOT_INFER_TYPE_FOR_MIXED_VALUES``, instead of PyArrow's ``ArrowInvalid`` or ``ArrowTypeError``, when PyArrow fails with one of those errors to infer the type of an object column or index whose non-null values have more than one Python type, such as ``bool`` and ``int``. Code that catches ``ValueError`` or the PyArrow exceptions for such data should catch ``TypeError`` or ``PySparkTypeError`` instead.
+* In Spark 4.5, the BINARY values of the filters that ``DataSourceReader.pushFilters`` and ``DataSourceLookupReader.pushFilters`` receive follow ``spark.sql.execution.pyspark.binaryAsBytes``, like the rows of a Python data source. When it is ``false``, they are ``bytearray`` instead of ``bytes``, including the values of ``In``. A ``bytearray`` is not hashable, so a filter that holds one cannot be hashed or added to a set: convert the value with ``bytes(value)`` first. The default, ``true``, is unchanged.
 
 Upgrading from PySpark 4.2 to 4.3
 ---------------------------------
