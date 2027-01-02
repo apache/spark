@@ -150,7 +150,7 @@ object EstimationUtils {
    * the type's default size as the lengths). The distinct count is left as is. It is too high only
    * when stored values differ just in trailing spaces, which the padding makes equal.
    */
-  private def padToCharLength(stat: ColumnStat, n: Int): ColumnStat = {
+  def padToCharLength(stat: ColumnStat, n: Int): ColumnStat = {
     if (stat.distinctCount.contains(BigInt(0))) {
       stat
     } else {
