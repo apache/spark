@@ -616,6 +616,39 @@ public class UTF8StringSuite {
   }
 
   @Test
+  public void indexOfWithOccurrenceTruncatedUtf8() {
+    // Truncated 2-, 3-, and 4-byte UTF-8 sequences at the end of the string must not
+    // cause forward indexOf(pattern, start, occurrence) to step past numBytes and report
+    // a false-positive match.
+    UTF8String trunc2 = fromBytes(new byte[] {'a', (byte) 0xC2});
+    UTF8String trunc3 = fromBytes(new byte[] {'a', (byte) 0xE0, (byte) 0xA0});
+    UTF8String trunc4 = fromBytes(new byte[] {'a', (byte) 0xF0, (byte) 0x9F, (byte) 0x98});
+
+    for (UTF8String s : new UTF8String[] {trunc2, trunc3, trunc4}) {
+      assertEquals(-1, s.indexOf(fromString("z"), 1, 1));
+      assertEquals(-1, s.indexOf(fromString("z"), 1, 5));
+      assertEquals(-1, s.indexOf(fromString("a"), 2, 1));
+      // Skipping past the trailing truncated character lands byteIdx > numBytes.
+      assertEquals(-1, s.indexOf(fromString("a"), 3, 1));
+      // Valid match before the truncated tail still succeeds for occurrence 1 and fails for 2.
+      assertEquals(0, s.indexOf(fromString("a"), 1, 1));
+      assertEquals(-1, s.indexOf(fromString("a"), 1, 2));
+      // Negative start searches backward without false positives.
+      assertEquals(-1, s.indexOf(fromString("z"), -1, 1));
+      assertEquals(0, s.indexOf(fromString("a"), -1, 1));
+    }
+
+    // Matching the truncated sequence itself succeeds for occurrence 1 and returns -1 for 2
+    // (advancing past the match steps byteIdx beyond numBytes).
+    UTF8String lead3 = fromBytes(new byte[] {(byte) 0xE0});
+    UTF8String prefix3 = fromBytes(new byte[] {(byte) 0xE0, (byte) 0xA0});
+    assertEquals(1, trunc3.indexOf(lead3, 1, 1));
+    assertEquals(-1, trunc3.indexOf(lead3, 1, 2));
+    assertEquals(1, trunc3.indexOf(prefix3, 1, 1));
+    assertEquals(-1, trunc3.indexOf(prefix3, 1, 2));
+  }
+
+  @Test
   public void numBytesForFirstByteAcrossAllByteValues() {
     // Pins the width table that the character count in indexOf mirrors.
     for (int value = 0; value < 256; value++) {

@@ -1392,23 +1392,20 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     // For forward search, byteIdx is the starting byte offset of the current character,
     // and charCount tracks the 0-based character index of that character.
     // For backward search, byteIdx points to the starting byte of the current candidate match.
+    int lastStart = numBytes - pattern.numBytes;
     if (start > 0) {
       // Search for the occurrence-th match, starting from the current byteIdx.
       while (occurrence > 0) {
-        // If byteIdx equals numBytes, it indicates that we have
-        // reached the end of the string, yet we still enter the loop
-        // and return -1 when the 'not found' condition is met.
-        while (byteIdx <= numBytes) {
-          if (pattern.numBytes + byteIdx > numBytes) {
-            return -1;
-          }
-
+        while (byteIdx <= lastStart) {
           if (ByteArrayMethods.arrayEquals(base, offset + byteIdx,
                   pattern.base, pattern.offset, pattern.numBytes)) {
             break;
           }
           byteIdx += numBytesForFirstByte(getByte(byteIdx));
           charCount += 1;
+        }
+        if (byteIdx > lastStart) {
+          return -1;
         }
 
         occurrence--;
@@ -1422,7 +1419,7 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
       while (occurrence > 0) {
         while (byteIdx >= 0) {
           // Only attempt to match if there is enough room for the pattern.
-          if (byteIdx + pattern.numBytes <= numBytes &&
+          if (byteIdx <= lastStart &&
             ByteArrayMethods.arrayEquals(base, offset + byteIdx, pattern.base, pattern.offset,
               pattern.numBytes)) {
             break;
