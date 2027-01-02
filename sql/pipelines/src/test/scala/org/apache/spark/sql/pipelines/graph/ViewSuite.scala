@@ -18,7 +18,7 @@ package org.apache.spark.sql.pipelines.graph
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.pipelines.common.FlowStatus
+import org.apache.spark.sql.pipelines.common.{FlowStatus, RunState}
 import org.apache.spark.sql.pipelines.logging.EventLevel
 import org.apache.spark.sql.pipelines.utils.ExecutionTest
 import org.apache.spark.sql.test.SharedSparkSession
@@ -244,6 +244,47 @@ class ViewSuite extends ExecutionTest with SharedSparkSession {
       fullyQualifiedIdentifier("pv2"),
       expectedFlowStatus = FlowStatus.SKIPPED,
       expectedEventLevel = EventLevel.INFO
+    )
+  }
+
+  test("run fails when a persisted view fails to be created") {
+    val session = spark
+    import session.implicits._
+
+    val unresolvedDataflowGraph = unresolvedDataflowGraphFromSql(
+      sqlText = s"""
+        |CREATE MATERIALIZED VIEW mv_ok AS SELECT * FROM RANGE(3);
+        |CREATE VIEW pv1 AS SELECT 1 + 1;
+        |CREATE VIEW pv2 AS SELECT * FROM pv1;""".stripMargin
+    )
+    val updateContext =
+      TestPipelineUpdateContext(spark, unresolvedDataflowGraph, storageRoot)
+    updateContext.pipelineExecution.startPipeline()
+    updateContext.pipelineExecution.awaitCompletion()
+
+    // pv2 is skipped because the view it reads failed.
+    assertFlowProgressEvent(
+      updateContext.eventBuffer,
+      fullyQualifiedIdentifier("pv2"),
+      expectedFlowStatus = FlowStatus.SKIPPED,
+      expectedEventLevel = EventLevel.INFO
+    )
+
+    // The materialized view still runs.
+    checkAnswer(
+      spark.sql(s"SELECT * FROM ${fullyQualifiedIdentifier("mv_ok")}"),
+      Seq(0L, 1L, 2L).toDF()
+    )
+
+    // The run ends as FAILED because pv1 failed.
+    assertRunProgressEvent(
+      eventBuffer = updateContext.eventBuffer,
+      state = RunState.FAILED,
+      expectedEventLevel = EventLevel.ERROR,
+      errorChecker = _.exists(_.getMessage.contains("CREATE_PERMANENT_VIEW_WITHOUT_ALIAS")),
+      msgChecker = _.contains(
+        s"Run is FAILED since flow '${fullyQualifiedIdentifier("pv1").unquotedString}' has failed"
+      )
     )
   }
 

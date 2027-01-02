@@ -34,6 +34,6 @@ trait BaseCoreExecutionTest extends ExecutionTest {
     val contextToUse = contextOpt.getOrElse(
       TestPipelineUpdateContext(spark = spark, unresolvedGraph = graph, storageRoot = storageRoot)
     )
-    DatasetManager.materializeDatasets(graph, contextToUse)
+    DatasetManager.materializeDatasets(graph, contextToUse)._1
   }
 }

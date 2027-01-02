@@ -79,12 +79,13 @@ object DatasetManager extends Logging {
    * @param resolvedDataflowGraph The resolved [[DataflowGraph]] with resolved [[Flow]] sorted
    *                              in topological order.
    * @param context The context for the pipeline update.
-   * @return The graph with materialized tables.
+   * @return The graph with materialized tables, and the failure of the first persisted view that
+   *         could not be published, if any.
    */
   def materializeDatasets(
       resolvedDataflowGraph: DataflowGraph,
       context: PipelineUpdateContext
-  ): DataflowGraph = {
+  ): (DataflowGraph, Option[RunFailure]) = {
     val (_, refreshTableIdentsSet, fullRefreshTableIdentsSet) = {
       constructFullRefreshSet(resolvedDataflowGraph.tables, context)
     }
@@ -182,8 +183,8 @@ object DatasetManager extends Logging {
     } catch {
       case e: SparkException if e.getCause != null => throw e.getCause
     }
-    materializeViews(materializedGraph, context)
-    materializedGraph
+    val viewFailure = materializeViews(materializedGraph, context)
+    (materializedGraph, viewFailure)
   }
 
   /**
@@ -191,14 +192,17 @@ object DatasetManager extends Logging {
    *
    * @param virtualizedConnectedGraphWithTables virtualizedConnectedGraph that has table information
    *                                            from the graph.
+   * @return The failure of the first view that could not be published, if any. Views that read a
+   *         failed view are skipped and do not produce a failure of their own.
    */
   private def materializeViews(
       virtualizedConnectedGraphWithTables: DataflowGraph,
-      context: PipelineUpdateContext): Unit = {
+      context: PipelineUpdateContext): Option[RunFailure] = {
     var viewsToPublish: Set[PersistedView] =
       virtualizedConnectedGraphWithTables.persistedViews.toSet
     var publishedViews: Set[TableIdentifier] = Set.empty
     var failedViews: Set[TableIdentifier] = Set.empty
+    var firstFailure: Option[RunFailure] = None
 
     // To publish a view, it is required that all the input sources must exist in the metastore.
     //  Thereby, if a Persisted View target reads another Persisted View source, the source must be
@@ -254,9 +258,14 @@ object DatasetManager extends Logging {
               )
               failedViews += v.identifier
               viewsToPublish -= v
+              if (firstFailure.isEmpty) {
+                firstFailure = Some(
+                  QueryExecutionFailure(flowToView.displayName, maxRetries = 0, Option(ex)))
+              }
           }
         }
     }
+    firstFailure
   }
 
   private def materializeView(view: View, flow: ResolvedFlow, spark: SparkSession): Unit = {
