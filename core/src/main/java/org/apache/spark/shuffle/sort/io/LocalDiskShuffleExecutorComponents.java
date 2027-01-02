@@ -21,17 +21,25 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
+import scala.Option;
+
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.spark.SparkConf;
 import org.apache.spark.SparkEnv;
+import org.apache.spark.internal.SparkLogger;
+import org.apache.spark.internal.SparkLoggerFactory;
+import org.apache.spark.shuffle.IndexShuffleBlockResolver;
+import org.apache.spark.shuffle.ShuffleBlockResolver;
 import org.apache.spark.shuffle.api.ShuffleExecutorComponents;
 import org.apache.spark.shuffle.api.ShuffleMapOutputWriter;
-import org.apache.spark.shuffle.IndexShuffleBlockResolver;
 import org.apache.spark.shuffle.api.SingleSpillShuffleMapOutputWriter;
 import org.apache.spark.storage.BlockManager;
 
 public class LocalDiskShuffleExecutorComponents implements ShuffleExecutorComponents {
+
+  private static final SparkLogger log =
+    SparkLoggerFactory.getLogger(LocalDiskShuffleExecutorComponents.class);
 
   private final SparkConf sparkConf;
   private BlockManager blockManager;
@@ -53,14 +61,32 @@ public class LocalDiskShuffleExecutorComponents implements ShuffleExecutorCompon
 
   @Override
   public void initializeExecutor(String appId, String execId, Map<String, String> extraConfigs) {
-    blockManager = SparkEnv.get().blockManager();
+    SparkEnv env = SparkEnv.get();
+    blockManager = env.blockManager();
     if (blockManager == null) {
       throw new IllegalStateException("No blockManager available from the SparkEnv.");
     }
-    blockResolver =
-      new IndexShuffleBlockResolver(
-        sparkConf, blockManager, new ConcurrentHashMap<>() /* Shouldn't be accessed */
-      );
+    blockResolver = resolveBlockResolver(env, blockManager);
+  }
+
+  private IndexShuffleBlockResolver resolveBlockResolver(SparkEnv env, BlockManager bm) {
+    Option<ShuffleBlockResolver> envResolver;
+    try {
+      envResolver = env.shuffleBlockResolver();
+    } catch (UnsupportedOperationException e) {
+      envResolver = null;
+    }
+    if (envResolver != null && envResolver.isDefined() &&
+        envResolver.get() instanceof IndexShuffleBlockResolver resolver &&
+        (resolver._blockManager() == null || resolver._blockManager() == bm)) {
+      return resolver;
+    }
+    log.warn("Creating a separate IndexShuffleBlockResolver because SparkEnv does not expose " +
+      "a compatible IndexShuffleBlockResolver; shuffle commit and removal/migration locks will " +
+      "not be shared.");
+    return new IndexShuffleBlockResolver(
+      sparkConf, bm, new ConcurrentHashMap<>() /* Shouldn't be accessed */
+    );
   }
 
   @Override
