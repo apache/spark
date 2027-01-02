@@ -536,7 +536,11 @@ object PartitioningUtils extends SQLConfHelper {
       // "spark.sql.timestampType".
       val timestampType = conf.timestampType
       timestampType match {
-        case TimestampType => timestampFormatter.parse(unescapedRaw)
+        case TimestampType =>
+          // The formatter rejects an offset. The cast below reads and validates such a value.
+          if (!TimestampWithOffset.matches(unescapedRaw)) {
+            timestampFormatter.parse(unescapedRaw)
+          }
         case TimestampNTZType => timestampFormatter.parseWithoutTimeZone(unescapedRaw)
       }
 
@@ -580,6 +584,13 @@ object PartitioningUtils extends SQLConfHelper {
       if (raw == DEFAULT_PARTITION_NAME) NullType else StringType
     }
   }
+
+  /**
+   * The form written for a TIMESTAMP in a repeated local hour. It is matched by syntax alone, as
+   * the reader's time zone may not repeat the hour that the writer's did.
+   */
+  private val TimestampWithOffset =
+    "\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2}(:\\d{2})?)".r
 
   def castPartValueToDesiredType(
       desiredType: DataType,

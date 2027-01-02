@@ -1618,7 +1618,14 @@ class AstBuilder extends DataTypeAstBuilder
         } else {
           // TODO For v2 commands, we will cast the string back to its actual value,
           //  which is a waste and can be improved in the future.
-          Cast(l, StringType, Some(conf.sessionLocalTimeZone)).eval().toString
+          val value = Cast(l, StringType, Some(conf.sessionLocalTimeZone)).eval().toString
+          l match {
+            // A TIMESTAMP in a repeated local hour needs its offset to keep the same instant.
+            case Literal(micros: Long, TimestampType) =>
+              DateTimeUtils.addRepeatedHourOffset(
+                value, micros, getZoneId(conf.sessionLocalTimeZone))
+            case _ => value
+          }
         }
       case other =>
         throw new SparkIllegalArgumentException(

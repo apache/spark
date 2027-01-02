@@ -1773,4 +1773,20 @@ object DateTimeUtils extends SparkDateTimeUtils {
       }
     TimestampNanosVal.fromParts(adjustedStartMicros, origin.nanosWithinMicro)
   }
+
+  /**
+   * `local` is the string of `micros` in `zoneId`. In the second pass through the hour that repeats
+   * when clocks are set back, that string alone reads back as the earlier instant, so this appends
+   * the zone offset. All other strings are returned unchanged.
+   */
+  def addRepeatedHourOffset(local: String, micros: Long, zoneId: ZoneId): String = {
+    val instant = microsToInstant(micros)
+    val rules = zoneId.getRules
+    val offsets = rules.getValidOffsets(LocalDateTime.ofInstant(instant, zoneId))
+    if (offsets.size == 2 && rules.getOffset(instant) == offsets.get(1)) {
+      local + offsets.get(1).getId
+    } else {
+      local
+    }
+  }
 }

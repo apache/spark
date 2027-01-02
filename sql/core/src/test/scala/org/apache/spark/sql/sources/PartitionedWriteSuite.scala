@@ -52,6 +52,59 @@ private class OnlyDetectCustomPathFileCommitProtocol(jobId: String, path: String
 class PartitionedWriteSuite extends SharedSparkSession {
   import testImplicits._
 
+  test("SPARK-63249: TIMESTAMP partitions in the hour repeated by a DST change") {
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/New_York") {
+      withTable("t") {
+        // Both instants are 01:00 local time in New York.
+        val earlier = "TIMESTAMP'2024-11-03 05:00:00Z'"
+        val later = "TIMESTAMP'2024-11-03 06:00:00Z'"
+        val query = "SELECT id, unix_seconds(ts) FROM t"
+
+        sql("CREATE TABLE t (id INT, ts TIMESTAMP) USING parquet PARTITIONED BY (ts)")
+        sql(s"INSERT INTO t VALUES (1, $earlier), (2, $later)")
+        checkAnswer(sql(query), Seq(Row(1, 1730610000L), Row(2, 1730613600L)))
+        checkAnswer(sql(s"SELECT id FROM t WHERE ts = $later"), Row(2))
+        assert(sql("SHOW PARTITIONS t").count() == 2)
+
+        withSQLConf(SQLConf.PARTITION_OVERWRITE_MODE.key -> "dynamic") {
+          sql(s"INSERT OVERWRITE t SELECT 3, $earlier")
+        }
+        checkAnswer(sql(query), Seq(Row(3, 1730610000L), Row(2, 1730613600L)))
+
+        // Partition type inference must still see a timestamp.
+        val inferred = spark.read.parquet(
+          spark.sessionState.catalog.getTableMetadata(
+            spark.sessionState.sqlParser.parseTableIdentifier("t")).location.toString)
+        assert(inferred.schema("ts").dataType == TimestampType)
+
+        sql("ALTER TABLE t DROP PARTITION (ts = '2024-11-03 06:00:00Z')")
+        checkAnswer(sql(query), Row(3, 1730610000L))
+
+        // A typed literal must pick the same partition as the quoted string.
+        sql(s"INSERT INTO t VALUES (4, $later)")
+        sql(s"ALTER TABLE t DROP PARTITION (ts = $later)")
+        checkAnswer(sql(query), Row(3, 1730610000L))
+
+        sql(s"INSERT OVERWRITE t PARTITION (ts = $later) SELECT 5")
+        checkAnswer(sql(query), Seq(Row(3, 1730610000L), Row(5, 1730613600L)))
+      }
+    }
+  }
+
+  test("SPARK-63249: infer a TIMESTAMP with an offset in a zone without that repeated hour") {
+    withTempPath { path =>
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/New_York") {
+        sql("SELECT 1 AS id, TIMESTAMP'2024-11-03 06:00:00Z' AS ts")
+          .write.partitionBy("ts").parquet(path.getCanonicalPath)
+      }
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        val inferred = spark.read.parquet(path.getCanonicalPath)
+        assert(inferred.schema("ts").dataType == TimestampType)
+        checkAnswer(inferred.selectExpr("id", "unix_seconds(ts)"), Row(1, 1730613600L))
+      }
+    }
+  }
+
   test("write many partitions") {
     val path = Utils.createTempDir()
     path.delete()

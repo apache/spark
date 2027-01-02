@@ -23,11 +23,12 @@ import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTIT
 import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, Literal}
 import org.apache.spark.sql.catalyst.util.CharVarcharCodegenUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.catalyst.util.UuidUtils
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
-import org.apache.spark.sql.types.{CharType, DataType, StringType, StructField, StructType, UuidType, VarcharType}
+import org.apache.spark.sql.types.{CharType, DataType, StringType, StructField, StructType, TimestampType, UuidType, VarcharType}
 import org.apache.spark.unsafe.types.UTF8String
 
 private[sql] object PartitioningUtils {
@@ -62,15 +63,15 @@ private[sql] object PartitioningUtils {
   }
 
   private def normalizePartitionStringValue(value: String, field: StructField): String = {
-    val casted = Cast(
-      castPartitionSpec(value, field.dataType, SQLConf.get),
-      StringType,
-      Option(SQLConf.get.sessionLocalTimeZone)
-    ).eval()
-    if (casted != null) {
-      casted.asInstanceOf[UTF8String].toString
-    } else {
+    val typed = castPartitionSpec(value, field.dataType, SQLConf.get)
+    val casted = Cast(typed, StringType, Option(SQLConf.get.sessionLocalTimeZone)).eval()
+    if (casted == null) {
       null
+    } else if (field.dataType == TimestampType) {
+      DateTimeUtils.addRepeatedHourOffset(casted.toString, typed.eval().asInstanceOf[Long],
+        DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone))
+    } else {
+      casted.toString
     }
   }
 
