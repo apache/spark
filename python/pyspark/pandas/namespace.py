@@ -2544,10 +2544,8 @@ def concat(
     for obj in objs:
         if not isinstance(obj, (Series, DataFrame)):
             raise TypeError(
-                "cannot concatenate object of type "
-                "'{name}"
-                "; only ps.Series "
-                "and ps.DataFrame are valid".format(name=type(objs).__name__)
+                f"cannot concatenate object of type '{type(obj).__name__}'. "
+                "Only pandas-on-Spark Series and DataFrame objects are valid."
             )
 
     if join not in ["inner", "outer"]:

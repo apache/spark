@@ -317,6 +317,15 @@ class NamespaceTestsMixin:
             AssertionError, lambda: ps.timedelta_range(start="1 day", periods=3, freq="ns")
         )
 
+    def test_concat_reports_invalid_element_type(self):
+        psdf = ps.DataFrame({"a": [1]})
+        for invalid in (1, pd.DataFrame({"a": [2]})):
+            with self.subTest(invalid_type=type(invalid).__name__):
+                with self.assertRaisesRegex(
+                    TypeError, f"cannot concatenate object of type '{type(invalid).__name__}'"
+                ):
+                    ps.concat([psdf, invalid])
+
     def test_concat_multiindex_sort(self):
         # SPARK-39314: Respect ps.concat sort parameter to follow pandas behavior
         idx = pd.MultiIndex.from_tuples([("Y", "A"), ("Y", "B"), ("X", "C"), ("X", "D")])
