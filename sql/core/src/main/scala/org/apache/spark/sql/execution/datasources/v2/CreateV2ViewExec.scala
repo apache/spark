@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.analysis.{ResolvedIdentifier, SchemaEvoluti
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
-import org.apache.spark.sql.connector.catalog.{DependencyList, Identifier, TableCatalog, View, ViewCatalog}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, DependencyList, Identifier, TableCatalog, View, ViewCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.{CommandUtils, ViewHelper}
@@ -124,8 +124,11 @@ private[v2] trait V2ViewPreparation extends LeafV2CommandExec {
     } else {
       userProperties
     }
+    // A catalog of views has the OBJECT type only if it supports the type for tables.
+    val columns = CatalogV2Util.columnsForCatalog(
+      catalog, CatalogV2Util.structTypeToV2Columns(aliasedSchema, keepIds = true))
     val builder = new View.Builder()
-      .withSchema(aliasedSchema)
+      .withColumns(columns)
       .withProperties(viewProperties.asJava)
       .withQueryText(originalText)
       .withCurrentCatalog(manager.currentCatalog.name)

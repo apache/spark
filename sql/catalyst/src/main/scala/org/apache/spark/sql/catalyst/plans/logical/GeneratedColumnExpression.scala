@@ -156,7 +156,8 @@ case class GeneratedColumnExpression(
   // (`checkTimeZone = false`) and its rounded decimal arithmetic (`checkResultScale = false`).
   def toV2: GenerationExpression = {
     val v2Expr = analyzedChild.flatMap(
-      new V2ExpressionBuilder(_, checkTimeZone = false, checkResultScale = false).build()).orNull
+      new V2ExpressionBuilder(
+        _, checkTimeZone = false, checkResultScale = false, objectsAsStructs = true).build()).orNull
     new GenerationExpression(originalSQL, v2Expr)
   }
 }

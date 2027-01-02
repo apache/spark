@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.catalog.{CatalogTableType, ClusterBySpec}
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.util.{quoteIfNeeded, ResolveDefaultColumns, WriteDistributionAndOrdering}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, SupportsMetadataColumns, SupportsRead, Table, TableCatalog}
-import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.NamespaceHelper
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{ColumnsHelper, NamespaceHelper}
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, IdentityTransform}
 import org.apache.spark.sql.connector.read.SupportsReportStatistics
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -96,7 +96,7 @@ private[v2] trait DescribeTableBaseRows extends LeafV2CommandExec {
   }
 
   private def addSchema(rows: ArrayBuffer[InternalRow]): Unit = {
-    rows ++= table.columns().map{ column =>
+    rows ++= CatalogV2Util.restoreObjectTypes(table.columns()).map{ column =>
       toCatalystRow(
         column.name, column.dataType.simpleString, column.comment)
     }
@@ -108,7 +108,7 @@ private[v2] trait DescribeTableBaseRows extends LeafV2CommandExec {
     rows += toCatalystRow("# Clustering Information", "", "")
     rows += toCatalystRow(s"# ${output.head.name}", output(1).name, output(2).name)
     rows ++= clusterBySpec.columnNames.map { fieldNames =>
-      val schema = CatalogV2Util.v2ColumnsToStructType(table.columns())
+      val schema = table.columns().asSchema
       val nestedField = schema.findNestedField(fieldNames.fieldNames.toIndexedSeq)
       assert(nestedField.isDefined,
         "The clustering column " +
@@ -138,7 +138,7 @@ private[v2] trait DescribeTableBaseRows extends LeafV2CommandExec {
       if (partitionColumnsOnly) {
         rows += toCatalystRow("# Partition Information", "", "")
         rows += toCatalystRow(s"# ${output(0).name}", output(1).name, output(2).name)
-        val schema = CatalogV2Util.v2ColumnsToStructType(table.columns())
+        val schema = table.columns().asSchema
         rows ++= table.partitioning
           .map(_.asInstanceOf[IdentityTransform].ref.fieldNames())
           .map { fieldNames =>
@@ -214,7 +214,8 @@ case class DescribeTableExec(
     rows += toCatalystRow("Table Properties", properties, "")
 
     // If any columns have default values, append them to the result.
-    ResolveDefaultColumns.getDescribeMetadata(table.columns()).foreach { row =>
+    val columns = CatalogV2Util.restoreObjectTypes(table.columns())
+    ResolveDefaultColumns.getDescribeMetadata(columns).foreach { row =>
       rows += toCatalystRow(row._1, row._2, row._3)
     }
   }

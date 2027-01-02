@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.Resolver
 import org.apache.spark.sql.catalyst.expressions.MetadataAttributeWithLogicalName
 import org.apache.spark.sql.catalyst.util.{quoteIdentifier, quoteIfNeeded}
-import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.IdentifierHelper
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{ColumnsHelper, IdentifierHelper}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.util.SchemaUtils
@@ -71,8 +71,8 @@ private[sql] object V2TableUtil extends SQLConfHelper {
       originCols: Seq[Column],
       mode: SchemaValidationMode,
       checkIds: Boolean): Seq[String] = {
-    val originSchema = CatalogV2Util.v2ColumnsToStructType(originCols)
-    val schema = CatalogV2Util.v2ColumnsToStructType(table.columns)
+    val originSchema = originCols.toArray.asSchema
+    val schema = table.columns.asSchema
     SchemaUtils.validateSchemaCompatibility(originSchema, schema, resolver, mode, checkIds)
   }
 

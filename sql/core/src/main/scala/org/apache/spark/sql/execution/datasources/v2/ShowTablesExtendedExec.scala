@@ -115,7 +115,7 @@ case class ShowTablesExtendedExec(
     }
 
     if (table.columns().nonEmpty) {
-      results.put("Schema", CatalogV2Util.v2ColumnsToStructType(table.columns()).treeString)
+      results.put("Schema", table.columns().asSchema.treeString)
     }
 
     results.map { case (key, value) =>

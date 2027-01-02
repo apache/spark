@@ -36,7 +36,6 @@ import org.apache.spark.sql.catalyst.expressions.UnsafeRow
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.execution.python.{PythonArrowInput, PythonArrowOutput, PythonUDFRunner, PythonWorkerEnvironment}
-import org.apache.spark.sql.execution.python.PythonArrowOutput.objectsAsStructs
 import org.apache.spark.sql.execution.python.streaming.ApplyInPandasWithStatePythonRunner.{COUNT_COLUMN_SCHEMA_FROM_PYTHON_WORKER, InType, OutType, OutTypeForState, STATE_METADATA_SCHEMA_FROM_PYTHON_WORKER}
 import org.apache.spark.sql.execution.python.streaming.ApplyInPandasWithStateWriter.STATE_METADATA_SCHEMA
 import org.apache.spark.sql.execution.streaming.operators.stateful.flatmapgroupswithstate.GroupStateImpl
@@ -224,7 +223,8 @@ class ApplyInPandasWithStatePythonRunner(
       // As in `PythonArrowOutput.checkOutputTypes`, an OBJECT matches a STRUCT.
       assert(
         DataTypeUtils.sameType(dataType, expectedType) ||
-          DataTypeUtils.sameType(objectsAsStructs(dataType), objectsAsStructs(expectedType)),
+          DataTypeUtils.sameType(
+            DataTypeUtils.objectsAsStructs(dataType), DataTypeUtils.objectsAsStructs(expectedType)),
         s"Schema equality check failure! type from Arrow: $dataType, expected type: $expectedType")
 
       val outputVectors = dataType.indices.map(structVector.getChild)

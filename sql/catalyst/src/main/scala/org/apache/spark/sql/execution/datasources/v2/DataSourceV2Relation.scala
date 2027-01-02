@@ -30,7 +30,7 @@ import org.apache.spark.sql.catalyst.streaming.{StreamingSourceIdentifyingName, 
 import org.apache.spark.sql.catalyst.trees.TreePattern.{DATA_SOURCE_V2_NORMALIZED_READ, DATA_SOURCE_V2_RELATION, DATA_SOURCE_V2_SCAN_RELATION, LOOKUP_ONLY_RELATION, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.{fromAttributes, toAttributes}
 import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, truncatedString, CharVarcharReadMode, CharVarcharReadNormalization, CharVarcharReadPolicy, CharVarcharUtils}
-import org.apache.spark.sql.connector.catalog.{CatalogPlugin, FunctionCatalog, Identifier, SupportsMetadataColumns, Table, TableCapability, TableCatalog, V2TableUtil}
+import org.apache.spark.sql.connector.catalog.{CatalogPlugin, CatalogV2Util, FunctionCatalog, Identifier, SupportsMetadataColumns, Table, TableCapability, TableCatalog, V2TableUtil}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
 import org.apache.spark.sql.connector.expressions.{FieldReference, NamedReference}
 import org.apache.spark.sql.connector.read.{Scan, Statistics => V2Statistics, SupportsReportStatistics, SupportsRuntimeV2Filtering, SupportsStorageFilters}
@@ -71,6 +71,9 @@ abstract class DataSourceV2RelationBase(
   lazy val funCatalog: Option[FunctionCatalog] = catalog.collect {
     case c: FunctionCatalog => c
   }
+
+  /** Whether the connector accepts the OBJECT type, in schemas and in pushed expressions. */
+  def acceptsObjectType: Boolean = CatalogV2Util.acceptsObjectType(table, catalog)
 
   override def name: String = {
     (catalog, identifier) match {

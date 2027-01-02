@@ -45,7 +45,7 @@ case class CreateTableExec(
     if (!catalog.tableExists(identifier)) {
       try {
         val tableInfo = new TableInfo.Builder()
-          .withColumns(columns)
+          .withColumns(CatalogV2Util.columnsForCatalog(catalog, columns))
           .withPartitions(partitioning.toArray)
           .withProperties(tableProperties.asJava)
           .withConstraints(tableSpec.constraints.toArray)

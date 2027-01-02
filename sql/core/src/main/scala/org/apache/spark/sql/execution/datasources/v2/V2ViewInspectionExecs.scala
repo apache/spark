@@ -26,6 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.util.{escapeSingleQuotedString, quoteIfNeeded, ResolveDefaultColumns}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumnsUtils.CURRENT_DEFAULT_COLUMN_METADATA_KEY
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, TableCatalog, TableSummary, View}
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.ColumnsHelper
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
 /**
@@ -82,7 +83,7 @@ case class ShowCreateV2ViewExec(
   }
 
   private def showViewDataColumns(builder: StringBuilder): Unit = {
-    val schema = viewInfo.schema
+    val schema = viewInfo.columns.asSchema
     if (schema.nonEmpty) {
       val cols = schema.map { f =>
         val comment = f.getComment().map(c => s" COMMENT '${escapeSingleQuotedString(c)}'")
@@ -151,7 +152,7 @@ case class ShowV2ViewColumnsExec(
     viewInfo: View) extends LeafV2CommandExec {
 
   override protected def run(): Seq[InternalRow] = {
-    viewInfo.schema.map(c => toCatalystRow(c.name)).toSeq
+    viewInfo.columns.asSchema.map(c => toCatalystRow(c.name)).toSeq
   }
 }
 
@@ -173,7 +174,7 @@ case class DescribeV2ViewExec(
 
   override protected def run(): Seq[InternalRow] = {
     val result = new ArrayBuffer[InternalRow]
-    viewInfo.schema.foreach { col =>
+    viewInfo.columns.asSchema.foreach { col =>
       result += toCatalystRow(col.name, col.dataType.simpleString, col.getComment().orNull)
     }
     if (isExtended) {
@@ -230,7 +231,7 @@ case class DescribeV2ViewExec(
         result += toCatalystRow("Properties", props, "")
       }
     }
-    ResolveDefaultColumns.getDescribeMetadata(viewInfo.schema).foreach { row =>
+    ResolveDefaultColumns.getDescribeMetadata(viewInfo.columns.asSchema).foreach { row =>
       result += toCatalystRow(row._1, row._2, row._3)
     }
     result.toSeq
@@ -256,7 +257,7 @@ case class DescribeV2ViewColumnExec(
     if (colNameParts.length > 1) {
       throw QueryCompilationErrors.describeNestedColumnNotSupportedError(colNameParts)
     }
-    val field = viewInfo.schema.fields
+    val field = viewInfo.columns.asSchema.fields
       .find(f => resolver(f.name, colNameParts.head))
       .getOrElse(throw QueryCompilationErrors.columnNotFoundError(colName))
     val dataType = field.dataType.catalogString

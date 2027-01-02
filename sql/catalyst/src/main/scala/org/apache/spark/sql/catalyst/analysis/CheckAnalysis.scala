@@ -31,7 +31,8 @@ import org.apache.spark.sql.catalyst.streaming.WriteToStream
 import org.apache.spark.sql.catalyst.trees.TreeNode
 import org.apache.spark.sql.catalyst.trees.TreePattern.{GENERATOR, LATERAL_COLUMN_ALIAS_REFERENCE, PLAN_EXPRESSION, PYTHON_UDF, UNRESOLVED_WINDOW_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper, StoredExpressionText, StringUtils, TypeUtils}
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, LookupCatalog, SupportsWrite, TableCapability}
+import org.apache.spark.sql.connector.catalog.{LookupCatalog, SupportsWrite, TableCapability}
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.ColumnsHelper
 import org.apache.spark.sql.connector.catalog.constraints.Check
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.internal.SQLConf
@@ -1134,8 +1135,7 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case CreateTableLike(_: ResolvedIdentifier, source, _, _, _, _, _) =>
             source match {
               case ResolvedTable(_, _, table, _) =>
-                TypeUtils.checkNoUnknownFileTypeWrite(
-                  CatalogV2Util.v2ColumnsToStructType(table.columns))
+                TypeUtils.checkNoUnknownFileTypeWrite(table.columns.asSchema)
               case view: ResolvedPersistentView =>
                 TypeUtils.checkNoUnknownFileTypeWrite(view.info.schema)
               case ResolvedTempView(_, metadata) =>

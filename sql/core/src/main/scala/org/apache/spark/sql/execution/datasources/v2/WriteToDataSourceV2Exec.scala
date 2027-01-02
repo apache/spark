@@ -27,7 +27,8 @@ import org.apache.spark.sql.catalyst.analysis.NoSuchTableException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.{AppendData, LogicalPlan, OverwriteByExpression, TableSpec, UnaryNode}
 import org.apache.spark.sql.catalyst.transactions.TransactionUtils
-import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils, ReplaceDataProjections, WriteDeltaProjections}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.{removeInternalMetadata, CharVarcharUtils, ObjectTypeEncoding, ReplaceDataProjections, WriteDeltaProjections}
 import org.apache.spark.sql.catalyst.util.RowDeltaUtils.{COPY_OPERATION, DELETE_OPERATION, INSERT_OPERATION, REINSERT_OPERATION, UPDATE_OPERATION}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Identifier, StagedTable, StagingTableCatalog, Table, TableCatalog, TableInfo, TableWritePrivilege, WriteDistributionMode}
 import org.apache.spark.sql.connector.catalog.transactions.Transaction
@@ -100,7 +101,7 @@ case class CreateTableAsSelectExec(
       throw QueryCompilationErrors.tableAlreadyExistsError(ident)
     }
     val tableInfo = new TableInfo.Builder()
-      .withColumns(getV2Columns(query.schema, catalog.useNullableQuerySchema))
+      .withColumns(getV2Columns(query.schema, catalog))
       .withPartitions(partitioning.toArray)
       .withProperties(properties.asJava)
       .withWriteDistributionMode(writeDistributionMode)
@@ -149,7 +150,7 @@ case class AtomicCreateTableAsSelectExec(
       throw QueryCompilationErrors.tableAlreadyExistsError(ident)
     }
     val tableInfo = new TableInfo.Builder()
-      .withColumns(getV2Columns(query.schema, catalog.useNullableQuerySchema))
+      .withColumns(getV2Columns(query.schema, catalog))
       .withPartitions(partitioning.toArray)
       .withProperties(properties.asJava)
       .withWriteDistributionMode(writeDistributionMode)
@@ -218,7 +219,7 @@ case class ReplaceTableAsSelectExec(
         CatalogV2Util.searchPathForTableIdentifier(catalog, ident))
     }
     val tableInfo = new TableInfo.Builder()
-      .withColumns(getV2Columns(refreshedQuery.schema, catalog.useNullableQuerySchema))
+      .withColumns(getV2Columns(refreshedQuery.schema, catalog))
       .withPartitions(partitioning.toArray)
       .withProperties(properties.asJava)
       .withWriteDistributionMode(writeDistributionMode)
@@ -266,7 +267,7 @@ case class AtomicReplaceTableAsSelectExec(
     DataSourceV2Utils.commitMetrics(sparkContext, catalog)
 
   override protected def run(): Seq[InternalRow] = {
-    val columns = getV2Columns(query.schema, catalog.useNullableQuerySchema)
+    val columns = getV2Columns(query.schema, catalog)
     if (catalog.tableExists(ident)) {
       invalidateCache(catalog, ident)
     }
@@ -1151,10 +1152,26 @@ private[v2] trait V2CreateTableAsSelectBaseExec extends LeafV2CommandExec {
       catalog, ident, Set(TableWritePrivilege.INSERT), options)
   }
 
-  protected def getV2Columns(schema: StructType, forceNullable: Boolean): Array[Column] = {
+  protected def getV2Columns(schema: StructType, catalog: TableCatalog): Array[Column] = {
     val rawSchema = CharVarcharUtils.getRawSchema(removeInternalMetadata(schema), conf)
-    val tableSchema = if (forceNullable) rawSchema.asNullable else rawSchema
-    CatalogV2Util.structTypeToV2Columns(tableSchema, keepIds = false)
+    val tableSchema = if (catalog.useNullableQuerySchema) rawSchema.asNullable else rawSchema
+    CatalogV2Util.columnsForCatalog(
+      catalog, CatalogV2Util.structTypeToV2Columns(tableSchema, keepIds = false))
+  }
+
+  /**
+   * A catalog that does not keep the metadata of columns or nested fields has a STRUCT for an
+   * OBJECT of the query. The values are then written as a STRUCT.
+   */
+  private def queryForNewTable(query: LogicalPlan, relation: DataSourceV2Relation): LogicalPlan = {
+    if (query.output.length != relation.output.length) {
+      return query
+    }
+    DataSourceV2Utils.castObjects(query, StructType(
+      query.schema.zip(relation.output).map { case (field, column) =>
+        val structType = DataTypeUtils.objectsAsStructs(field.dataType)
+        field.copy(dataType = ObjectTypeEncoding.restoreTypes(structType, column.dataType))
+      }))
   }
 
   protected def writeToTable(
@@ -1169,10 +1186,11 @@ private[v2] trait V2CreateTableAsSelectBaseExec extends LeafV2CommandExec {
       val tableOptions = new CaseInsensitiveStringMap(writeOptions.asJava)
       val relation =
         DataSourceV2Relation.create(table, Some(catalog), Some(ident), tableOptions)
+      val source = queryForNewTable(query, relation)
       val writeCommand = if (overwrite) {
-        OverwriteByExpression.byPosition(relation, query, Literal.TrueLiteral, writeOptions)
+        OverwriteByExpression.byPosition(relation, source, Literal.TrueLiteral, writeOptions)
       } else {
-        AppendData.byPosition(relation, query, writeOptions)
+        AppendData.byPosition(relation, source, writeOptions)
       }
       val (_, result) = QueryExecution.runCommand(
         session,

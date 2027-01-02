@@ -26,14 +26,15 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.expressions.objects.{Invoke, StaticInvoke}
 import org.apache.spark.sql.catalyst.expressions.variant.{VariantGet, VariantPathParser}
 import org.apache.spark.sql.catalyst.optimizer.{ConstantFolding, SpecialDatetimeValues}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.connector.catalog.CatalogV2Util.hasObjectType
 import org.apache.spark.sql.connector.catalog.functions.ScalarFunction
 import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, Extract => V2Extract, FieldReference, GeneralScalarExpression, GetArrayItem => V2GetArrayItem, LiteralValue, NullOrdering, SortDirection, SortValue, UserDefinedScalarFunc, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.aggregate.{AggregateFunc, Avg, Count, CountStar, GeneralAggregateFunc, Max, Min, Sum, UserDefinedAggregateFunc}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate => V2Predicate}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{AnyTimestampNanoType, BooleanType, DataType, DecimalType,
-  IntegerType, MapType, SqlObjectType, StringType, StructType, TimestampNTZNanosType,
-  TimestampNTZType, UuidType}
+  IntegerType, MapType, StringType, StructType, TimestampNTZNanosType, TimestampNTZType, UuidType}
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -52,12 +53,28 @@ import org.apache.spark.unsafe.types.UTF8String
  *                         result scale (see [[V2ExpressionBuilder.isRoundedDecimalArithmetic]]).
  *                         Push-down keeps the default. DDL metadata conversions pass `false` for
  *                         the same reason as `checkTimeZone`.
+ * @param objectsAsStructs whether an OBJECT that is cast to another type, or that is the value of
+ *                         `e`, has the type STRUCT in the V2 expression, as a connector may not
+ *                         know the OBJECT type. Push-down keeps the default. DDL metadata
+ *                         conversions pass `true`, so that a constant keeps its value: without a
+ *                         V2 form, a write would read the SQL text again, for example in another
+ *                         time zone.
+ * @param acceptsObjects whether the connector that gets the V2 expression accepts the OBJECT type,
+ *                       see `CatalogV2Util.acceptsObjectType`. Otherwise, an expression with an
+ *                       OBJECT literal, a cast from an OBJECT or the extraction of an OBJECT from a
+ *                       VARIANT is refused. `objectsAsStructs` lifts this only for an OBJECT that
+ *                       is the value of `e`, or the input of a cast in ANSI mode or an up-cast to a
+ *                       type without a STRUCT or an OBJECT, which then has the type STRUCT. An
+ *                       extraction of an OBJECT from a VARIANT, constant or not, and an OBJECT
+ *                       literal elsewhere are still refused.
  */
 class V2ExpressionBuilder(
     e: Expression,
     isPredicate: Boolean = false,
     checkTimeZone: Boolean = true,
-    checkResultScale: Boolean = true) extends Logging  {
+    checkResultScale: Boolean = true,
+    objectsAsStructs: Boolean = false,
+    acceptsObjects: Boolean = false) extends Logging  {
 
   // The legacy conf restores the zone-ignoring translation for every caller.
   private val guardTimeZone: Boolean =
@@ -69,8 +86,31 @@ class V2ExpressionBuilder(
 
   // Gives casts of 'epoch' their values first, so that the folding case also folds the
   // expressions around them.
-  def build(): Option[V2Expression] =
-    generateExpression(SpecialDatetimeValues.withEpochValues(e), isPredicate)
+  def build(): Option[V2Expression] = {
+    val expr = SpecialDatetimeValues.withEpochValues(e)
+    if (objectsAsStructs && hasObjectType(expr.dataType)) {
+      generateObjectAsStruct(expr)
+    } else {
+      generateExpression(expr, isPredicate)
+    }
+  }
+
+  // Both types have the same values. Only a literal carries its type in the V2 expression.
+  private def generateObjectAsStruct(expr: Expression): Option[V2Expression] = {
+    val folded = if (expr.contextIndependentFoldable && foldExpressions) {
+      ConstantFolding.constantFolding(expr)
+    } else {
+      expr
+    }
+    folded match {
+      case Literal(value, dataType) =>
+        Some(LiteralValue(value, DataTypeUtils.objectsAsStructs(dataType)))
+      case other => generateExpression(other)
+    }
+  }
+
+  private def foldExpressions: Boolean =
+    SQLConf.get.getConfByKeyStrict[Boolean]("spark.sql.optimizer.datasourceV2ExprFolding")
 
   // A V2 Cast and Extract carry no time zone, and JDBC exchanges timestamps in the JVM default
   // zone, so a zone-dependent expression whose zone has other rules yields other results remotely.
@@ -159,9 +199,9 @@ class V2ExpressionBuilder(
 
   private def generateExpression(
       expr: Expression, isPredicate: Boolean = false): Option[V2Expression] = expr match {
+    case Literal(_, dataType) if !acceptsObjects && hasObjectType(dataType) => None
     case literal: Literal => Some(translateLiteral(literal))
-    case _ if expr.contextIndependentFoldable
-        && SQLConf.get.getConfByKeyStrict[Boolean]("spark.sql.optimizer.datasourceV2ExprFolding") =>
+    case _ if expr.contextIndependentFoldable && foldExpressions =>
       // If the expression is context independent foldable, we can convert it to a literal.
       // This is useful for increasing the coverage of V2 expressions.
       // Folding returns the expression unchanged when it failed to evaluate inside a conditional
@@ -184,6 +224,7 @@ class V2ExpressionBuilder(
     // not change its value there.
     case KnownNotNull(col @ ColumnOrField(_)) =>
       generateExpression(col, isPredicate)
+    case InSet(child, _) if !acceptsObjects && hasObjectType(child.dataType) => None
     case InSet(child, hset) =>
       generateCharPadInSet(child, hset).orElse {
         generateExpression(child).map { v =>
@@ -243,9 +284,15 @@ class V2ExpressionBuilder(
     // A V2 cast does not keep the tags of `Cast`, without which a cast to an OBJECT, or from an
     // OBJECT to a STRUCT, is invalid. A constraint, default or generated column then uses its SQL
     // text instead.
-    case Cast(_, target, _, _) if target.existsRecursively(_.isInstanceOf[SqlObjectType]) => None
-    case Cast(child, target, _, _) if target.existsRecursively(_.isInstanceOf[StructType]) &&
-        child.dataType.existsRecursively(_.isInstanceOf[SqlObjectType]) => None
+    case Cast(_, target, _, _) if hasObjectType(target) => None
+    case Cast(child, target, _, _) if hasObjectType(child.dataType) &&
+        (!(objectsAsStructs || acceptsObjects) ||
+          target.existsRecursively(_.isInstanceOf[StructType])) => None
+    case Cast(child, dataType, _, evalMode) if objectsAsStructs && hasObjectType(child.dataType) &&
+        (evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType)) =>
+      generateObjectAsStruct(child).map { v =>
+        new V2Cast(v, DataTypeUtils.objectsAsStructs(child.dataType), dataType)
+      }
     case Cast(child, dataType, _, evalMode)
         if evalMode == EvalMode.ANSI || Cast.canUpCast(child.dataType, dataType) =>
       generateExpression(child).map(v => new V2Cast(v, child.dataType, dataType))
@@ -446,6 +493,7 @@ class V2ExpressionBuilder(
         case m: MapType => VariantGet.deduplicatesMapKeys(m, allowDuplicateMapKeys = false)
         case _ => false
       } => None
+    case v: VariantGet if !acceptsObjects && hasObjectType(v.targetType) => None
     case v: VariantGet if v.path.foldable && !v.hasWildcardPath =>
       (Option(v.path.eval()).map(_.toString), generateExpression(v.child)) match {
         case (Some(path), Some(colRef: FieldReference))

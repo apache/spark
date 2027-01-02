@@ -22,7 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver.DefaultValueFillMode.{NONE, RECURSE}
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, CreateNamedStruct, Expression, GetStructField, If, IsNull, Literal}
+import org.apache.spark.sql.catalyst.expressions.{And, Attribute, CreateNamedStruct, Expression, GetStructField, If, IsNull, Literal, StructToObject}
 import org.apache.spark.sql.catalyst.plans.logical.Assignment
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -31,7 +31,7 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig.AnsiStoreAssignmentCastCheck
-import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.sql.types.{DataType, SqlObjectType, StructLike, StructType}
 import org.apache.spark.util.ArrayImplicits._
 
 object AssignmentUtils extends SQLConfHelper with CastSupport {
@@ -229,7 +229,8 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
       ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Expression = {
 
     col.dataType match {
-      case structType: StructType =>
+      case StructLike(fields) =>
+        val structType = StructType(fields)
         val fieldAttrs = DataTypeUtils.toAttributes(structType)
         val fieldExprs = structType.fields.zipWithIndex.map { case (field, ordinal) =>
           GetStructField(colExpr, ordinal, Some(field.name))
@@ -238,7 +239,12 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
           applyAssignments(fieldAttr, fieldExpr, assignments, addError, colPath :+ fieldAttr.name,
             coerceNestedTypes, ansiStoreAssignmentCastCheck = ansiStoreAssignmentCastCheck)
         }
-        toNamedStruct(structType, updatedFieldExprs)
+        val namedStruct = toNamedStruct(structType, updatedFieldExprs)
+        col.dataType match {
+          case _: SqlObjectType =>
+            StructToObject(namedStruct, fields.map(_.metadata).toImmutableArraySeq)
+          case _ => namedStruct
+        }
 
       case otherType =>
         addError(

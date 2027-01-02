@@ -27,8 +27,8 @@ import org.apache.spark.SparkContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.analysis.TimeTravelSpec
-import org.apache.spark.sql.catalyst.expressions.Literal
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.expressions.{Alias, Cast, Literal}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, SessionConfigSupport, StagedTable, StagingTableCatalog, SupportsCatalogOptions, SupportsRead, Table, TableProvider}
 import org.apache.spark.sql.connector.catalog.TableCapability.{BATCH_READ, EXTERNAL_LOOKUP}
@@ -44,6 +44,25 @@ import org.apache.spark.sql.types.{LongType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 private[sql] object DataSourceV2Utils extends Logging {
+
+  /**
+   * Casts the columns of `query` to the types of `schema`, which has the same columns, but has a
+   * STRUCT for some or all OBJECTs in them.
+   */
+  def castObjects(query: LogicalPlan, schema: StructType): LogicalPlan = {
+    if (query.output.map(_.dataType) == schema.map(_.dataType)) {
+      query
+    } else {
+      Project(query.output.zip(schema).map {
+        case (attr, field) if attr.dataType == field.dataType => attr
+        case (attr, field) =>
+          val cast = Cast(attr, field.dataType)
+          // Only an explicit cast converts an OBJECT to a STRUCT.
+          cast.setTagValue(Cast.USER_SPECIFIED_CAST, ())
+          Alias(cast, attr.name)(explicitMetadata = Some(field.metadata))
+      }, query)
+    }
+  }
 
   /**
    * Helper method that extracts and transforms session configs into k/v pairs, the k/v pairs will

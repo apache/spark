@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{ReadSidePadding, ReadSidePaddingOrCheck}
+import org.apache.spark.sql.connector.catalog.CatalogV2Util
 import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, Avg, Count, CountStar, Max, Min, Sum}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
@@ -184,7 +185,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // `postScanFilters` and `pushedFilters` can overlap, e.g. the parquet row group filter.
       val partitionPredicateFields = PushDownUtils.getPartitionPredicateSchema(sHolder.relation)
       val (pushedFilters, residuals) = PushDownUtils.pushFilters(
-        sHolder.builder, offers, partitionPredicateFields)
+        sHolder.builder, offers, partitionPredicateFields, sHolder.acceptsObjectType)
       val pushedFiltersStr = if (pushedFilters.isLeft) {
         pushedFilters.swap
           .getOrElse(throw new NoSuchElementException("The left node doesn't have pushedFilters"))
@@ -324,7 +325,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       }
 
       val translatedCondition =
-        normalizedCondition.flatMap(DataSourceV2Strategy.translateFilterV2(_))
+        normalizedCondition.flatMap(DataSourceV2Strategy.translateFilterV2(
+          _, leftHolder.acceptsObjectType && rightHolder.acceptsObjectType))
       val translatedJoinType = DataSourceStrategy.translateJoinType(joinType)
 
       logInfo(log"DSv2 Join pushdown - translated join condition " +
@@ -571,9 +573,14 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
     // When the field coexists with real extractions the struct has >= 2 slots and is not collapsed,
     // so this is scoped to the sole-field case. Runs before the IsNull/IsNotNull injection so
     // presence-only references, which legitimately shred to a placeholder, are unaffected.
+    // Also drop a variant with an extraction of an OBJECT, unless the connector accepts the type.
+    // Spark then needs the whole value, so other extractions of this variant would save nothing.
+    val acceptsObjects = sHolder.acceptsObjectType
     variants.mapping.values.foreach { pathToFields =>
       pathToFields.filterInPlace { case (_, fields) =>
-        !(fields.size == 1 && fields.head._1.targetType.isInstanceOf[VariantType])
+        !(fields.size == 1 && fields.head._1.targetType.isInstanceOf[VariantType]) &&
+          (acceptsObjects ||
+            !fields.keysIterator.exists(f => CatalogV2Util.hasObjectType(f.targetType)))
       }
     }
     variants.mapping.filterInPlace { case (_, pathToFields) => pathToFields.nonEmpty }
@@ -711,7 +718,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         sHolder.output = sHolder.output.filter { a =>
           oldExprIdToRelAttr.get(newToOldExprId(a.exprId)).exists(requiredColumns.contains)
         }
-        r.pruneColumns(neededRelOutput.toStructType)
+        r.pruneColumns(PushDownUtils.schemaForScan(
+          sHolder.relation.table, neededRelOutput.toStructType))
       case _ => // builder does not support column pruning; holder.output stays full-schema
     }
 
@@ -1022,13 +1030,26 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       }
     }
 
+  // The columns that the scan reads for the output of `holder`, which has them in the same order,
+  // but possibly with other names.
+  private def readOutput(scan: Scan, holder: ScanBuilderHolder): Seq[AttributeReference] = {
+    val fields = scan.readSchema().fields.toSeq
+    if (fields.length == holder.output.length) {
+      toAttributes(StructType(fields.zip(holder.output).map { case (field, column) =>
+        PushDownUtils.restoreObjectTypes(field, column)
+      }))
+    } else {
+      toAttributes(StructType(fields))
+    }
+  }
+
   def buildScanWithPushedAggregate(plan: LogicalPlan): LogicalPlan = plan.transform {
     case holder: ScanBuilderHolder if holder.pushedAggregate.isDefined =>
       // No need to do column pruning because only the aggregate columns are used as
       // DataSourceV2ScanRelation output columns. All the other columns are not
       // included in the output.
       val scan = holder.builder.build()
-      val realOutput = toAttributes(scan.readSchema())
+      val realOutput = readOutput(scan, holder)
       assert(realOutput.length == holder.output.length,
         "The data source returns unexpected number of columns")
       val wrappedScan = getWrappedScan(scan, holder)
@@ -1050,7 +1071,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
   def buildScanWithPushedJoin(plan: LogicalPlan): LogicalPlan = plan.transform {
     case holder: ScanBuilderHolder if holder.joinedRelations.length > 1 =>
       val scan = holder.builder.build()
-      val realOutput = toAttributes(scan.readSchema())
+      val realOutput = readOutput(scan, holder)
       assert(realOutput.length == holder.output.length,
         "The data source returns unexpected number of columns")
       val wrappedScan = getWrappedScan(scan, holder)
@@ -1079,7 +1100,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
 
       // Build the scan
       val scan = holder.builder.build()
-      val realOutput = toAttributes(scan.readSchema())
+      val realOutput = readOutput(scan, holder)
       assert(realOutput.length == holder.output.length,
         s"The data source returns ${realOutput.length} columns but the plan expected " +
         s"${holder.output.length}: scan=[${realOutput.map(_.name).mkString(",")}], " +
@@ -1652,6 +1673,9 @@ case class ScanBuilderHolder(
   var pushedAggOutputMap: AttributeMap[Expression] = AttributeMap.empty[Expression]
 
   var joinedRelations: Seq[DataSourceV2RelationBase] = Seq(relation)
+
+  /** Whether pushed expressions can have an OBJECT: all tables of a pushed join must accept it. */
+  def acceptsObjectType: Boolean = joinedRelations.forall(_.acceptsObjectType)
 
   var joinedRelationsPushedDownOperators: Seq[PushedDownOperators] = Seq.empty[PushedDownOperators]
 

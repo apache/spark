@@ -27,9 +27,10 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.CurrentUserContext
 import org.apache.spark.sql.catalyst.analysis.{AsOfTimestamp, AsOfVersion, NamedRelation, NoSuchDatabaseException, NoSuchFunctionException, NoSuchTableException, RelationCache, TimeTravelSpec}
 import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
-import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, Literal, V2ExpressionUtils}
 import org.apache.spark.sql.catalyst.plans.logical.{SerdeInfo, TableSpec}
-import org.apache.spark.sql.catalyst.util.{GeneratedColumn, IdentityColumn}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, IdentityColumn, ObjectTypeEncoding}
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns._
 import org.apache.spark.sql.connector.catalog.TableChange._
@@ -40,7 +41,8 @@ import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, MapType, Metadata, MetadataBuilder, StructField, StructType}
+import org.apache.spark.sql.internal.connector.ColumnImpl
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, MetadataBuilder, SqlObjectType, StructField, StructLike, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -781,8 +783,8 @@ private[sql] object CatalogV2Util {
 
   /**
    * Converts DS v2 columns to StructType, which encodes column comment, default value, and
-   * column ID to StructField metadata. This is mainly used to define the schema of v2 scan,
-   * w.r.t. the columns of the v2 table.
+   * column ID to StructField metadata. For the columns of a loaded table, use `asSchema` of
+   * [[CatalogV2Implicits]] instead, which also restores the OBJECT types.
    */
   def v2ColumnsToStructType(columns: Seq[Column]): StructType = {
     StructType(columns.map(v2ColumnToStructField))
@@ -822,7 +824,7 @@ private[sql] object CatalogV2Util {
       //       columns.
       // The "exists default" may not be present if the data source has its own way for back-fill.
       val existsDefault = extractExistsDefault(default)
-      val (sql, expr) = extractCurrentDefault(default)
+      val (sql, expr) = extractCurrentDefault(default, f.dataType)
       var metadataBuilder = new MetadataBuilder().withMetadata(f.metadata)
       existsDefault.foreach { ed =>
         metadataBuilder = metadataBuilder.putString(EXISTS_DEFAULT_COLUMN_METADATA_KEY, ed)
@@ -840,8 +842,11 @@ private[sql] object CatalogV2Util {
     }
   }
 
-  private def extractCurrentDefault(default: ColumnDefaultValue): (String, Option[Expression]) = {
+  private def extractCurrentDefault(
+      default: ColumnDefaultValue,
+      columnType: DataType): (String, Option[Expression]) = {
     val expr = Option(default.getExpression).flatMap(V2ExpressionUtils.toCatalyst)
+      .flatMap(restoreObjectTypes(_, columnType))
     val sql = Option(default.getSql).orElse(expr.map(_.sql)).getOrElse {
       throw SparkException.internalError(
         s"Can't generate SQL for $default. The connector expression couldn't be " +
@@ -864,6 +869,167 @@ private[sql] object CatalogV2Util {
 
   def clearIds(columns: Array[Column]): Array[Column] = {
     columns.map(col => Column.builderFrom(col).clearIds().build())
+  }
+
+  /** Whether `catalog` stores the OBJECT type itself. The others get its stored form. */
+  def supportsObjectType(catalog: CatalogPlugin): Boolean = catalog match {
+    case c: TableCatalog =>
+      c.capabilities().contains(TableCatalogCapability.SUPPORTS_OBJECT_TYPE)
+    case _ => false
+  }
+
+  /**
+   * Returns `columns` as they are passed to `catalog`: with the stored form of the OBJECT type, see
+   * [[ObjectTypeEncoding]], unless the catalog supports the type itself.
+   */
+  def columnsForCatalog(catalog: CatalogPlugin, columns: Array[Column]): Array[Column] = {
+    if (supportsObjectType(catalog)) {
+      columns
+    } else {
+      columns.map { col =>
+        if (hasObjectType(col.dataType)) {
+          convertObjectTypes(
+            col, ObjectTypeEncoding.encode, (dt, _) => DataTypeUtils.objectsAsStructs(dt))
+        } else {
+          col
+        }
+      }
+    }
+  }
+
+  /**
+   * Returns the columns of a table with the OBJECT types restored that [[columnsForCatalog]]
+   * replaced. Spark must read the columns of a loaded table through this method, or through
+   * `asSchema` of [[CatalogV2Implicits]]. [[v2ColumnsToStructType]] does not restore them, because
+   * catalogs call it for the columns that they get.
+   */
+  def restoreObjectTypes(columns: Array[Column]): Array[Column] = columns.map { col =>
+    if (hasObjectMarkers(col)) {
+      convertObjectTypes(col, ObjectTypeEncoding.decode(_), ObjectTypeEncoding.restoreTypes(_, _))
+    } else {
+      col
+    }
+  }
+
+  /**
+   * Returns the default or generation expression `expr` of a column of the type `columnType`, read
+   * from its V2 expression, which has a STRUCT for an OBJECT (see `objectsAsStructs` of
+   * `V2ExpressionBuilder`). Returns None if a STRUCT is left where the column has an OBJECT,
+   * because the names differ in upper and lower case. The SQL text must be used then.
+   */
+  def restoreObjectTypes(expr: Expression, columnType: DataType): Option[Expression] = expr match {
+    case Literal(value, dataType) if hasObjectType(columnType) =>
+      val restored = ObjectTypeEncoding.restoreTypes(dataType, columnType)
+      // The value of a CHAR or VARCHAR attribute is a STRING.
+      val expected = CharVarcharUtils.replaceCharVarcharWithString(columnType)
+      Option.when(Cast.canAssignDefaultValue(restored, expected))(Literal(value, restored))
+    case other => Some(other)
+  }
+
+  /**
+   * Returns `schema` as it is passed to a connector that reads from or writes to `table`: with the
+   * stored form of the OBJECT type, unless the table has the type itself. If the table has neither,
+   * for example because it accepts any schema, `catalog` decides.
+   */
+  def schemaForConnector(
+      table: Table,
+      catalog: Option[CatalogPlugin],
+      schema: StructType): StructType = {
+    if (hasObjectType(schema) && !acceptsObjectType(table, catalog)) {
+      ObjectTypeEncoding.encode(schema)
+    } else {
+      schema
+    }
+  }
+
+  /**
+   * Whether the connector of `table` gets the OBJECT type in schemas and pushed expressions. The
+   * columns of the table decide, and `catalog` if they have neither the type nor its stored form.
+   */
+  def acceptsObjectType(table: Table, catalog: Option[CatalogPlugin]): Boolean = {
+    val columns = table.columns
+    columns.exists(col => hasObjectType(col.dataType)) ||
+      (!columns.exists(hasObjectMarkers) && catalog.forall(supportsObjectType))
+  }
+
+  /**
+   * Whether `table` itself has the OBJECT type. Push-down that does not know the catalog of the
+   * table must use this instead of [[acceptsObjectType]]: a predicate can also extract an OBJECT
+   * from a VARIANT column of a table that has no OBJECT column.
+   */
+  def hasObjectColumn(table: Table): Boolean =
+    table.columns.exists(col => hasObjectType(col.dataType))
+
+  /**
+   * Fails if one of `changes` has an OBJECT type that `catalog` cannot store: a table change has no
+   * metadata that could tell which STRUCT is an OBJECT. This also applies to a change of the type
+   * of a column that has an OBJECT in the current `schema`, because its marker would stay.
+   * The error names the `operation`.
+   */
+  def checkObjectTypeInChanges(
+      operation: String,
+      catalog: CatalogPlugin,
+      ident: Identifier,
+      schema: StructType,
+      changes: Seq[TableChange]): Unit = {
+    val hasObject = changes.exists {
+      case add: AddColumn => hasObjectType(add.dataType)
+      case update: UpdateColumnType =>
+        hasObjectType(update.newDataType) ||
+          findNestedType(schema, update.fieldNames.toSeq).exists(hasObjectType)
+      case _ => false
+    }
+    if (hasObject && !supportsObjectType(catalog)) {
+      throw QueryCompilationErrors.unsupportedTableOperationError(
+        catalog, ident, s"$operation with the OBJECT type")
+    }
+  }
+
+  private def findNestedType(dataType: DataType, path: Seq[String]): Option[DataType] =
+    (path, dataType) match {
+      case (Seq(), _) => Some(dataType)
+      case (name +: rest, StructLike(fields)) =>
+        fields.find(_.name == name).flatMap(f => findNestedType(f.dataType, rest))
+      case ("element" +: rest, ArrayType(elementType, _)) => findNestedType(elementType, rest)
+      case ("key" +: rest, MapType(keyType, _, _)) => findNestedType(keyType, rest)
+      case ("value" +: rest, MapType(_, valueType, _)) => findNestedType(valueType, rest)
+      case _ => None
+    }
+
+  def hasObjectType(dataType: DataType): Boolean =
+    dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
+
+  private def hasObjectMarkers(col: Column): Boolean = {
+    val metadata = col.metadataInJSON
+    (metadata != null && metadata.contains(ObjectTypeEncoding.OBJECTS_METADATA_KEY)) ||
+      ObjectTypeEncoding.hasMarkers(col.dataType)
+  }
+
+  /** The name, type, nullability and metadata of `col`, without its default and other details. */
+  private def v2ColumnToTypedField(col: Column): StructField = {
+    val metadata = Option(col.metadataInJSON()).map(Metadata.fromJson).getOrElse(Metadata.empty)
+    StructField(col.name, col.dataType, col.nullable, metadata)
+  }
+
+  /**
+   * Converts the type and metadata of `col` with `convert`, and the type of its default value, for
+   * which it has the new type of the column too, with `convertDefault`.
+   */
+  private def convertObjectTypes(
+      col: Column,
+      convert: StructType => StructType,
+      convertDefault: (DataType, DataType) => DataType): Column = {
+    val field = convert(StructType(Seq(v2ColumnToTypedField(col)))).head
+    val defaultValue = Option(col.defaultValue).map { default =>
+      val value = Option(default.getValue).map { v =>
+        LiteralValue[Any](v.value, convertDefault(v.dataType, field.dataType))
+      }
+      new ColumnDefaultValue(default.getSql, default.getExpression, value.orNull)
+    }
+    Column.builderFrom(col).build().asInstanceOf[ColumnImpl].copy(
+      dataType = field.dataType,
+      defaultValue = defaultValue.orNull,
+      metadataInJSON = if (field.metadata == Metadata.empty) null else field.metadata.json)
   }
 
   private def structFieldToV2Column(f: StructField, keepIds: Boolean): Column = {

@@ -282,10 +282,13 @@ case class DefaultValueExpression(
   // time-zone-dependent casts and datetime fields (`checkTimeZone = false`) and its rounded
   // decimal arithmetic (`checkResultScale = false`). A cast to a type that has an OBJECT,
   // unless it folds to a literal, has no V2 expression (see `V2ExpressionBuilder`). Such a default
-  // reaches the catalog with only its SQL text, from which Spark builds the cast again.
+  // reaches the catalog with only its SQL text, from which Spark builds the cast again. Otherwise
+  // an OBJECT is a STRUCT in the V2 expression (`objectsAsStructs = true`), which
+  // `CatalogV2Util` turns into an OBJECT again if the column has this type.
   private def v2Expression: Option[V2Expression] =
     analyzedChild
-      .flatMap(new V2ExpressionBuilder(_, checkTimeZone = false, checkResultScale = false).build())
+      .flatMap(new V2ExpressionBuilder(
+        _, checkTimeZone = false, checkResultScale = false, objectsAsStructs = true).build())
 
   // Convert the default expression to ColumnDefaultValue, which is required by DS v2 APIs.
   def toV2(statement: String, colName: String): ColumnDefaultValue = child match {

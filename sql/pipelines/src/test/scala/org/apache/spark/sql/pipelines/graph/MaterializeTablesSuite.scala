@@ -28,6 +28,7 @@ import org.apache.spark.sql.connector.catalog.{
   InMemoryTableCatalog,
   Table => V2Table,
   TableCatalog,
+  TableCatalogCapability,
   TableChange
 }
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, FieldReference}
@@ -1326,6 +1327,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
 
   private val recordingCatalogName = "recording_cat"
   private val recordingNamespace = "rec_ns"
+  private val objectCatalogName = "object_cat"
 
   /**
    * Registers [[RecordingInMemoryTableCatalog]] under `recordingCatalogName`, creates
@@ -1352,7 +1354,8 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
   private def materializeStreamingTable(
       name: String,
       schema: StructType,
-      properties: Map[String, String]): Unit = {
+      properties: Map[String, String],
+      catalogName: String = recordingCatalogName): Unit = {
     // All nulls dummy row, compatible with any schema type
     val row = Row.fromSeq(Seq.fill(schema.length)(null))
     val df = spark.createDataFrame(spark.sparkContext.parallelize(Seq(row)), schema)
@@ -1363,7 +1366,7 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
           query = Option(dfFlowFunc(df)),
           specifiedSchema = Option(schema),
           properties = properties,
-          catalog = Option(recordingCatalogName),
+          catalog = Option(catalogName),
           database = Option(recordingNamespace)
         )
       }.resolveToDataflowGraph(),
@@ -1393,6 +1396,104 @@ abstract class MaterializeTablesSuite extends BaseCoreExecutionTest {
       assert(recordingCatalog.recordedAlters.isEmpty)
       materializeStreamingTable("t", schema, props)
       assert(recordingCatalog.recordedAlters.isEmpty)
+    }
+  }
+
+  test("SPARK-63486: change the type of a column in a catalog without the OBJECT type") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withRecordingCatalog {
+        // The session of the Hive variant of this suite cannot read a table by a three-part name.
+        sql(s"USE $recordingCatalogName.$recordingNamespace")
+        val table = "mv"
+        def materialize(query: String): Unit = materializeGraph(
+          new TestGraphRegistrationContext(spark) {
+            registerMaterializedView(
+              "mv",
+              query = sqlFlowFunc(spark, query),
+              catalog = Option(recordingCatalogName),
+              database = Option(recordingNamespace))
+          }.resolveToDataflowGraph(),
+          storageRoot = storageRoot)
+
+        // The table keeps its schema and its data then.
+        def checkUnsupported(f: => Unit): Unit = {
+          val before = spark.table(table).collect()
+          val cause = intercept[TableMaterializationException](f).cause
+            .asInstanceOf[SparkThrowable]
+          assert(cause.getCondition === "UNSUPPORTED_FEATURE.TABLE_OPERATION")
+          assert(cause.getMessageParameters.get("operation") ===
+            "a schema change in a pipeline with the OBJECT type")
+          assert(spark.table(table).collect() === before)
+        }
+
+        materialize("SELECT 1 AS x")
+        Seq(
+          "named_struct('a', 1)" -> "struct<a:int>",
+          "array(1)" -> "array<int>",
+          "array(named_struct('a', 1))" -> "array<struct<a:int>>").foreach { case (expr, dt) =>
+          materialize(s"SELECT $expr AS x")
+          assert(spark.table(table).schema("x").dataType.simpleString === dt)
+        }
+
+        // The marker of an OBJECT cannot be added or removed.
+        materialize("SELECT named_struct('a', 1) AS x")
+        sql(s"INSERT INTO $table SELECT named_struct('a', 1)")
+        val structSchema = spark.table(table).schema
+        Seq("object('a', 1) AS x", "named_struct('a', 1) AS x, object('a', 1) AS y").foreach {
+          columns => checkUnsupported(materialize(s"SELECT $columns"))
+        }
+        assert(spark.table(table).schema === structSchema)
+        Seq("object('a', 1)", "array(object('a', 1))").foreach { obj =>
+          sql(s"DROP TABLE $table")
+          materialize(s"SELECT $obj AS x")
+          assert(!loadTableFromRecordingCatalog(table).columns().head.dataType()
+            .existsRecursively(_.isInstanceOf[SqlObjectType]))
+          val before = spark.table(table).schema
+          assert(before("x").dataType.existsRecursively(_.isInstanceOf[SqlObjectType]))
+          sql(s"INSERT INTO $table SELECT $obj")
+          Seq("1", "array(1)", "named_struct('a', 1)", "object('b', 1)").foreach { expr =>
+            checkUnsupported(materialize(s"SELECT $expr AS x"))
+            assert(spark.table(table).schema === before)
+            assert(spark.table(table).count() === 1)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63486: a table and a schema change in a catalog with the OBJECT type") {
+    withSQLConf(
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+        s"spark.sql.catalog.$objectCatalogName" -> classOf[ObjectInMemoryTableCatalog].getName) {
+      val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+      Seq(
+        new StructType().add("o", objectType),
+        new StructType().add("o", objectType).add("o2", objectType)
+      ).foreach { schema =>
+        materializeStreamingTable("t", schema, Map.empty, objectCatalogName)
+        val columns = spark.sessionState.catalogManager.catalog(objectCatalogName)
+          .asInstanceOf[TableCatalog]
+          .loadTable(Identifier.of(Array(recordingNamespace), "t")).columns()
+        assert(columns.map(c => (c.name(), c.dataType(), c.metadataInJSON())) ===
+          schema.map(f => (f.name, f.dataType, null)))
+      }
+    }
+  }
+
+  test("SPARK-63486: add an OBJECT to a streaming table in a catalog without the type") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withRecordingCatalog {
+        val schema = new StructType().add("id", IntegerType)
+        materializeStreamingTable("t", schema, Map.empty)
+        val e = intercept[TableMaterializationException] {
+          materializeStreamingTable("t",
+            schema.add("o", SqlObjectType(Array(StructField("a", IntegerType)))), Map.empty)
+        }
+        assert(e.cause.asInstanceOf[SparkThrowable].getCondition ===
+          "UNSUPPORTED_FEATURE.TABLE_OPERATION")
+        assert(loadTableFromRecordingCatalog("t").columns().map(_.name()) === Array("id"))
+        assert(recordingCatalog.recordedAlters.isEmpty)
+      }
     }
   }
 
@@ -1947,4 +2048,10 @@ class RecordingInMemoryTableCatalog extends InMemoryTableCatalog {
     recordedAlters += changes.toSeq
     super.alterTable(ident, changes: _*)
   }
+}
+
+/** A catalog that supports the OBJECT type. */
+class ObjectInMemoryTableCatalog extends InMemoryTableCatalog {
+  override def capabilities: java.util.Set[TableCatalogCapability] =
+    (super.capabilities.asScala.toSet + TableCatalogCapability.SUPPORTS_OBJECT_TYPE).asJava
 }

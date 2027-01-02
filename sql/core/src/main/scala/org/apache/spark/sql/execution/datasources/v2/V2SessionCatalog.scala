@@ -27,6 +27,7 @@ import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.catalyst.{QualifiedTableName, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, NoSuchTableException, TableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog.{CatalogDatabase, CatalogStorageFormat, CatalogTable, CatalogTableType, CatalogUtils, ClusterBySpec, SessionCatalog}
+import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding
 import org.apache.spark.sql.catalyst.util.TypeUtils._
 import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogV2Util, Column, FunctionCatalog, Identifier, NamespaceChange, SupportsNamespaces, Table, TableCatalog, TableCatalogCapability, TableChange, V1Table}
 import org.apache.spark.sql.connector.catalog.NamespaceChange.RemoveProperty
@@ -57,7 +58,8 @@ class V2SessionCatalog(catalog: SessionCatalog)
 
   override def capabilities(): util.Set[TableCatalogCapability] = {
     Set(
-      TableCatalogCapability.SUPPORT_COLUMN_DEFAULT_VALUE
+      TableCatalogCapability.SUPPORT_COLUMN_DEFAULT_VALUE,
+      TableCatalogCapability.SUPPORTS_OBJECT_TYPE
     ).asJava
   }
 
@@ -264,7 +266,8 @@ class V2SessionCatalog(catalog: SessionCatalog)
     if (Utils.isTesting) {
       throw QueryCompilationErrors.createTableDeprecatedError()
     }
-    createTable0(ident, schema, partitions, properties)
+    // A catalog extension without the capability for the OBJECT type passes on its stored form.
+    createTable0(ident, ObjectTypeEncoding.decode(schema), partitions, properties)
   }
 
   override def createTable(
@@ -272,7 +275,8 @@ class V2SessionCatalog(catalog: SessionCatalog)
       columns: Array[Column],
       partitions: Array[Transform],
       properties: util.Map[String, String]): Table = {
-    createTable0(ident, CatalogV2Util.v2ColumnsToStructType(columns), partitions, properties)
+    // As above, `asSchema` restores the OBJECT types.
+    createTable0(ident, columns.asSchema, partitions, properties)
   }
 
   private def toOptions(properties: Map[String, String]): Map[String, String] = {
