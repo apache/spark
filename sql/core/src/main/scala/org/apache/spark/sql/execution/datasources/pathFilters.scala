@@ -69,13 +69,7 @@ object PathGlobFilter extends StrategyBuilder {
  *     .option("modifiedBefore","2020-06-15T05:00:00").load()
  * }}}
  */
-abstract class ModifiedDateFilter extends PathFilterStrategy {
-
-  def timeZoneId: String
-
-  protected def localTime(micros: Long): Long =
-    DateTimeUtils.fromUTCTime(micros, timeZoneId)
-}
+abstract class ModifiedDateFilter extends PathFilterStrategy
 
 object ModifiedDateFilter {
 
@@ -97,13 +91,13 @@ object ModifiedDateFilter {
 /**
  * Filter used to determine whether file was modified before the provided timestamp.
  */
-class ModifiedBeforeFilter(thresholdTime: Long, val timeZoneId: String)
-    extends ModifiedDateFilter {
+class ModifiedBeforeFilter(thresholdTime: Long) extends ModifiedDateFilter {
 
   override def accept(fileStatus: FileStatus): Boolean =
     // We standardize on microseconds wherever possible
     // getModificationTime returns in milliseconds
-    thresholdTime - localTime(DateTimeUtils.millisToMicros(fileStatus.getModificationTime)) > 0
+    // Both are instants: `toThreshold` has already applied the time zone to the threshold.
+    thresholdTime - DateTimeUtils.millisToMicros(fileStatus.getModificationTime) > 0
 }
 
 object ModifiedBeforeFilter extends StrategyBuilder {
@@ -113,7 +107,7 @@ object ModifiedBeforeFilter extends StrategyBuilder {
     parameters.get(FileIndexOptions.MODIFIED_BEFORE).map { value =>
       val timeZoneId = getTimeZoneId(parameters)
       val thresholdTime = toThreshold(value, timeZoneId, FileIndexOptions.MODIFIED_BEFORE)
-      new ModifiedBeforeFilter(thresholdTime, timeZoneId)
+      new ModifiedBeforeFilter(thresholdTime)
     }
   }
 }
@@ -121,13 +115,13 @@ object ModifiedBeforeFilter extends StrategyBuilder {
 /**
  * Filter used to determine whether file was modified after the provided timestamp.
  */
-class ModifiedAfterFilter(thresholdTime: Long, val timeZoneId: String)
-    extends ModifiedDateFilter {
+class ModifiedAfterFilter(thresholdTime: Long) extends ModifiedDateFilter {
 
   override def accept(fileStatus: FileStatus): Boolean =
     // getModificationTime returns in milliseconds
     // We standardize on microseconds wherever possible
-    localTime(DateTimeUtils.millisToMicros(fileStatus.getModificationTime)) - thresholdTime > 0
+    // Both are instants: `toThreshold` has already applied the time zone to the threshold.
+    DateTimeUtils.millisToMicros(fileStatus.getModificationTime) - thresholdTime > 0
 }
 
 object ModifiedAfterFilter extends StrategyBuilder {
@@ -137,7 +131,7 @@ object ModifiedAfterFilter extends StrategyBuilder {
     parameters.get(FileIndexOptions.MODIFIED_AFTER).map { value =>
       val timeZoneId = getTimeZoneId(parameters)
       val thresholdTime = toThreshold(value, timeZoneId, FileIndexOptions.MODIFIED_AFTER)
-      new ModifiedAfterFilter(thresholdTime, timeZoneId)
+      new ModifiedAfterFilter(thresholdTime)
     }
   }
 }
