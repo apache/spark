@@ -172,6 +172,11 @@ object ParquetStorageFilter {
       "a storage filter must not have a key column named " +
         s"${ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME}, because the reader writes row " +
         "indexes over that column, so what it reads back depends on how its row group was read")
+    require(
+      !keyFields.exists(f => f.name == ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME),
+      "a storage filter must not have a key column named " +
+        s"${ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME}, because the reader writes " +
+        "row group indexes over that column")
     require(!keyFields.exists(f => f.name == FileFormat.STORAGE_FILTER_CHECKED_COLUMN_NAME),
       "a storage filter must not have a key column named " +
         s"${FileFormat.STORAGE_FILTER_CHECKED_COLUMN_NAME}, because the reader writes the rows " +
@@ -212,8 +217,8 @@ object ParquetStorageFilter {
    * `ParquetFileFormat.supportsStorageFilter` answers for the planner:
    *  - the whole conjunct is a `BloomFilterMightContain`, since the reader drops a row on false;
    *  - every column it references has a supported key type, since [[create]] binds all of them;
-   *  - no referenced column is named like the row-index metadata column, which the reader writes
-   *    row indexes over (SPARK-40059).
+   *  - no referenced column is named like the row-index or row-group-index metadata columns,
+   *    which the reader writes its own values over (SPARK-40059).
    *
    * Whether it is safe to evaluate on every row is handled where it arises, see
    * `StorageFilterErrors.rethrowIfMustPropagate`.
@@ -221,7 +226,9 @@ object ParquetStorageFilter {
   def isSupportedStorageFilter(expr: Expression): Boolean = expr match {
     case bloom: BloomFilterMightContain =>
       bloom.references.forall(a => isSupportedKeyType(a.dataType)) &&
-        !bloom.references.exists(a => a.name == ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME)
+        !bloom.references.exists(a =>
+          a.name == ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME ||
+            a.name == ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME)
     case _ => false
   }
 

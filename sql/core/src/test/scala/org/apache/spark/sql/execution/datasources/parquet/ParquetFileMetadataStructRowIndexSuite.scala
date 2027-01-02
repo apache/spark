@@ -26,7 +26,7 @@ import org.apache.spark.util.ArrayImplicits._
 
 class ParquetFileMetadataStructRowIndexSuite extends SharedSparkSession {
   import testImplicits._
-  import ParquetFileFormat.{ROW_INDEX, ROW_INDEX_TEMPORARY_COLUMN_NAME}
+  import ParquetFileFormat.{ROW_GROUP_INDEX, ROW_INDEX, ROW_INDEX_TEMPORARY_COLUMN_NAME}
 
   val EXPECTED_ROW_ID_COL = "expected_row_idx"
   val EXPECTED_EXTRA_COL = "expected_extra_col"
@@ -67,7 +67,8 @@ class ParquetFileMetadataStructRowIndexSuite extends SharedSparkSession {
     FileFormat.FILE_NAME,
     FileFormat.FILE_SIZE,
     FileFormat.FILE_MODIFICATION_TIME,
-    ParquetFileFormat.ROW_INDEX
+    ParquetFileFormat.ROW_INDEX,
+    ParquetFileFormat.ROW_GROUP_INDEX
   )
 
   /** Identifies the names of all the metadata columns present in the schema. */
@@ -95,6 +96,10 @@ class ParquetFileMetadataStructRowIndexSuite extends SharedSparkSession {
           val res = df.select("*", s"${FileFormat.METADATA_NAME}.${ROW_INDEX}")
             .where(s"$EXPECTED_ROW_ID_COL != ${ROW_INDEX}")
           assert(res.count() == 0)
+          // Each file has a single row group.
+          val rowGroupIndexes = df.select(s"${FileFormat.METADATA_NAME}.${ROW_GROUP_INDEX}")
+            .distinct().collect().map(_.getInt(0))
+          assert(rowGroupIndexes.toSeq == Seq(0))
         }
       }
     }
@@ -107,6 +112,7 @@ class ParquetFileMetadataStructRowIndexSuite extends SharedSparkSession {
       // `_metadata.row_index` column is present when selecting `_metadata` as a whole.
       val metadataCols = collectMetadataCols(withMetadataStruct.schema)
       assert(metadataCols.contains(ROW_INDEX))
+      assert(metadataCols.contains(ROW_GROUP_INDEX))
     }
   }
 
@@ -120,7 +126,8 @@ class ParquetFileMetadataStructRowIndexSuite extends SharedSparkSession {
       // Schema does not contain row index column, but contains all the remaining metadata columns.
       val metadataCols = collectMetadataCols(withMetadataStruct.schema)
       assert(!metadataCols.contains(ROW_INDEX))
-      assert(allMetadataCols.intersect(metadataCols).size == allMetadataCols.size - 1)
+      assert(!metadataCols.contains(ROW_GROUP_INDEX))
+      assert(allMetadataCols.intersect(metadataCols).size == allMetadataCols.size - 2)
     }
   }
 

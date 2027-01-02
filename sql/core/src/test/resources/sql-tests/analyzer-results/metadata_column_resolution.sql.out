@@ -402,7 +402,7 @@ Distinct
 -- !query
 SELECT _metadata.* FROM t1
 -- !query analysis
-Project [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL]
+Project [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL, _metadata#x.row_group_index AS row_group_index#x]
 +- SubqueryAlias spark_catalog.testdb.t1
    +- Relation spark_catalog.testdb.t1[id#x,name#x,value#x,_metadata#x] parquet
 
@@ -426,7 +426,7 @@ Project [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_nam
 -- !query
 SELECT t1._metadata.* FROM t1
 -- !query analysis
-Project [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL]
+Project [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL, _metadata#x.row_group_index AS row_group_index#x]
 +- SubqueryAlias spark_catalog.testdb.t1
    +- Relation spark_catalog.testdb.t1[id#x,name#x,value#x,_metadata#x] parquet
 
@@ -451,7 +451,7 @@ Project [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_nam
 SELECT id, name, _metadata.* FROM t1 ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, name#x, _metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL]
++- Project [id#x, name#x, _metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL, _metadata#x.row_group_index AS row_group_index#x]
    +- SubqueryAlias spark_catalog.testdb.t1
       +- Relation spark_catalog.testdb.t1[id#x,name#x,value#x,_metadata#x] parquet
 
@@ -471,7 +471,7 @@ SELECT sub.file_name, sub.file_size FROM (SELECT _metadata.* FROM t1) sub ORDER 
 Sort [file_name#x ASC NULLS FIRST], true
 +- Project [file_name#x, file_size#xL]
    +- SubqueryAlias sub
-      +- Project [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL]
+      +- Project [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL, _metadata#x.row_group_index AS row_group_index#x]
          +- SubqueryAlias spark_catalog.testdb.t1
             +- Relation spark_catalog.testdb.t1[id#x,name#x,value#x,_metadata#x] parquet
 
@@ -480,7 +480,7 @@ Sort [file_name#x ASC NULLS FIRST], true
 SELECT id, _metadata.* FROM t1 WHERE _metadata.file_size >= 0 ORDER BY id
 -- !query analysis
 Sort [id#x ASC NULLS FIRST], true
-+- Project [id#x, _metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL]
++- Project [id#x, _metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL, _metadata#x.row_group_index AS row_group_index#x]
    +- Project [id#x, name#x, value#x, _metadata#x]
       +- Filter (_metadata#x.file_size >= cast(0 as bigint))
          +- SubqueryAlias spark_catalog.testdb.t1
@@ -491,7 +491,7 @@ Sort [id#x ASC NULLS FIRST], true
 SELECT _metadata.*, COUNT(*) AS cnt FROM t1 GROUP BY ALL ORDER BY _metadata.file_name
 -- !query analysis
 Sort [file_name#x ASC NULLS FIRST], true
-+- Aggregate [_metadata#x.file_path, _metadata#x.file_name, _metadata#x.file_size, _metadata#x.file_block_start, _metadata#x.file_block_length, _metadata#x.file_modification_time, _metadata#x.row_index], [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL, count(1) AS cnt#xL]
++- Aggregate [_metadata#x.file_path, _metadata#x.file_name, _metadata#x.file_size, _metadata#x.file_block_start, _metadata#x.file_block_length, _metadata#x.file_modification_time, _metadata#x.row_index, _metadata#x.row_group_index], [_metadata#x.file_path AS file_path#x, _metadata#x.file_name AS file_name#x, _metadata#x.file_size AS file_size#xL, _metadata#x.file_block_start AS file_block_start#xL, _metadata#x.file_block_length AS file_block_length#xL, _metadata#x.file_modification_time AS file_modification_time#x, _metadata#x.row_index AS row_index#xL, _metadata#x.row_group_index AS row_group_index#x, count(1) AS cnt#xL]
    +- SubqueryAlias spark_catalog.testdb.t1
       +- Relation spark_catalog.testdb.t1[id#x,name#x,value#x,_metadata#x] parquet
 

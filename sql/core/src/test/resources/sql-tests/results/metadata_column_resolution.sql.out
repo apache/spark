@@ -360,7 +360,7 @@ struct<file_name:string,id:int>
 -- !query
 SELECT _metadata.* FROM t1
 -- !query schema
-struct<file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint>
+struct<file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint,row_group_index:int>
 -- !query output
 
 
@@ -384,7 +384,7 @@ struct<file_path:string,file_name:string,file_size:bigint,file_block_start:bigin
 -- !query
 SELECT t1._metadata.* FROM t1
 -- !query schema
-struct<file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint>
+struct<file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint,row_group_index:int>
 -- !query output
 
 
@@ -408,7 +408,7 @@ struct<file_path:string,file_name:string,file_size:bigint,file_block_start:bigin
 -- !query
 SELECT id, name, _metadata.* FROM t1 ORDER BY id
 -- !query schema
-struct<id:int,name:string,file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint>
+struct<id:int,name:string,file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint,row_group_index:int>
 -- !query output
 
 
@@ -432,7 +432,7 @@ struct<file_name:string,file_size:bigint>
 -- !query
 SELECT id, _metadata.* FROM t1 WHERE _metadata.file_size >= 0 ORDER BY id
 -- !query schema
-struct<id:int,file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint>
+struct<id:int,file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint,row_group_index:int>
 -- !query output
 
 
@@ -440,7 +440,7 @@ struct<id:int,file_path:string,file_name:string,file_size:bigint,file_block_star
 -- !query
 SELECT _metadata.*, COUNT(*) AS cnt FROM t1 GROUP BY ALL ORDER BY _metadata.file_name
 -- !query schema
-struct<file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint,cnt:bigint>
+struct<file_path:string,file_name:string,file_size:bigint,file_block_start:bigint,file_block_length:bigint,file_modification_time:timestamp,row_index:bigint,row_group_index:int,cnt:bigint>
 -- !query output
 
 

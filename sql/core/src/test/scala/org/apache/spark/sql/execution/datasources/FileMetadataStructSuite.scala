@@ -69,13 +69,15 @@ class FileMetadataStructSuite extends SharedSparkSession {
 
   private val METADATA_ROW_INDEX = "_metadata.row_index"
 
+  private val METADATA_ROW_GROUP_INDEX = "_metadata.row_group_index"
+
   private val FILE_FORMAT = "fileFormat"
 
   private def getMetadataRow(f: Map[String, Any]): Row = f(FILE_FORMAT) match {
     case "parquet" =>
       Row(f(METADATA_FILE_PATH), f(METADATA_FILE_NAME),
         f(METADATA_FILE_SIZE), f(METADATA_FILE_BLOCK_START), f(METADATA_FILE_BLOCK_LENGTH),
-        f(METADATA_FILE_MODIFICATION_TIME), f(METADATA_ROW_INDEX))
+        f(METADATA_FILE_MODIFICATION_TIME), f(METADATA_ROW_INDEX), f(METADATA_ROW_GROUP_INDEX))
     case _ =>
       Row(f(METADATA_FILE_PATH), f(METADATA_FILE_NAME),
         f(METADATA_FILE_SIZE), f(METADATA_FILE_BLOCK_START), f(METADATA_FILE_BLOCK_LENGTH),
@@ -93,6 +95,7 @@ class FileMetadataStructSuite extends SharedSparkSession {
       METADATA_FILE_BLOCK_LENGTH -> f.length(),
       METADATA_FILE_MODIFICATION_TIME -> new Timestamp(f.lastModified()),
       METADATA_ROW_INDEX -> 0,
+      METADATA_ROW_GROUP_INDEX -> 0,
       FILE_FORMAT -> f.getName.split("\\.").last
     )
   }
