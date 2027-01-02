@@ -99,6 +99,9 @@ object State extends Logging {
         if (fs1.exists(checkpointDir)) {
           val nextVersion = checkpointDir.getName.toInt + 1
           val nextPath = new Path(checkpointDir.getParent, nextVersion.toString)
+          graph.sink.get(flow.destinationIdentifier).foreach { sink =>
+            FileSinkBatchIdOffset.record(env.spark, sink, nextPath)
+          }
           fs1.mkdirs(nextPath)
           logInfo(
             log"Created new checkpoint for stream ${MDC(LogKeys.FLOW_NAME, flow.displayName)} " +

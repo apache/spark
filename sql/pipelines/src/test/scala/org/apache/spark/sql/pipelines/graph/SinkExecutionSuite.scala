@@ -19,9 +19,11 @@ package org.apache.spark.sql.pipelines.graph
 
 import org.apache.hadoop.fs.Path
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryWrapper}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.apache.spark.sql.test.SharedSparkSession
@@ -106,6 +108,65 @@ class SinkExecutionSuite extends ExecutionTest with SharedSparkSession {
         spark.read.format("parquet").load(externalDeltaPath.getPath),
         Seq(1, 2, 3, 4).toDF().collect().toSeq
       )
+    }
+  }
+
+  test("SPARK-63474: a file sink keeps receiving rows after a full refresh") {
+    val session = spark
+    import session.implicits._
+
+    // A compaction interval of 2 makes the sink log compact before and after the refresh.
+    withSQLConf(SQLConf.FILE_SINK_LOG_COMPACT_INTERVAL.key -> "2") {
+      withTempDir { dir =>
+        // A file source, which the refreshed flow can read again from the start.
+        val sourceDir = new Path(dir.getPath, "source").toString
+        val sinkDir = new Path(dir.getPath, "sink").toString
+        def addToSource(value: Int): Unit =
+          Seq(value).toDF().write.mode("append").parquet(sourceDir)
+
+        addToSource(1)
+        val unresolvedGraph = createDataflowGraph(
+          spark.readStream.schema("value INT").parquet(sourceDir),
+          "parquet_sink",
+          "flow_to_parquet_sink",
+          "parquet",
+          Map("path" -> sinkDir)
+        )
+
+        def run(fullRefresh: Boolean = false): Unit = {
+          val updateContext = TestPipelineUpdateContext(
+            spark,
+            unresolvedGraph,
+            storageRoot,
+            fullRefreshTables = if (fullRefresh) AllTables else NoTables,
+            failOnErrorEvent = true
+          )
+          updateContext.pipelineExecution.startPipeline()
+          updateContext.pipelineExecution.awaitCompletion()
+        }
+
+        def addAndRun(value: Int, fullRefresh: Boolean = false): Unit = {
+          addToSource(value)
+          run(fullRefresh)
+        }
+
+        def checkSink(expected: Int*): Unit = checkAnswer(
+          spark.read.parquet(sinkDir),
+          expected.map(Row(_))
+        )
+
+        run()
+        addAndRun(2)
+        // The refreshed flow reads the source from the start again.
+        addAndRun(3, fullRefresh = true)
+        checkSink(1, 2, 1, 2, 3)
+        addAndRun(4)
+        addAndRun(5)
+        checkSink(1, 2, 1, 2, 3, 4, 5)
+        addAndRun(6, fullRefresh = true)
+        addAndRun(7)
+        checkSink(1, 2, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 6, 7)
+      }
     }
   }
 
