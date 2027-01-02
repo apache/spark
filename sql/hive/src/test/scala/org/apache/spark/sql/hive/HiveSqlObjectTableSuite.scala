@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.util.ObjectTypeEncoding
 import org.apache.spark.sql.hive.test.TestHiveSingleton
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MetadataBuilder, PythonUserDefinedType, SqlObjectType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, IntegerType, MetadataBuilder, PythonUserDefinedType, SqlObjectType, StructField, StructType, TimestampNTZType}
 
 /** Tests for OBJECT columns of data source tables in the Hive metastore. */
 class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingleton {
@@ -78,6 +78,47 @@ class HiveSqlObjectTableSuite extends SqlObjectTableSuiteBase with TestHiveSingl
           catalog.client.alterTable(withSchema(json))
         }
       }
+    }
+  }
+
+  test("SPARK-63487: a column of a Hive SerDe table cannot become an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, s STRUCT<a: INT>) STORED AS PARQUET")
+        val e = intercept[AnalysisException] {
+          sql("ALTER TABLE t ALTER COLUMN s TYPE OBJECT<a INT>")
+        }
+        assert(e.getCondition === "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE")
+        assert(spark.table("t").schema("s").dataType === new StructType().add("a", IntegerType))
+      }
+    }
+  }
+
+  test("SPARK-63487: a comment change of a Hive SerDe table doesn't check the other columns") {
+    val avroSchema = """{"type": "record", "name": "r", "fields": [{"name": "id", "type": "int"},
+      |{"name": "l", "type": {"type": "array", "items": "string"}}]}""".stripMargin
+    withTable("t") {
+      sql(
+        s"""CREATE TABLE t (id INT, l ARRAY<TIMESTAMP>)
+          |ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.avro.AvroSerDe'
+          |WITH SERDEPROPERTIES ('respectSparkSchema' = 'true')
+          |STORED AS
+          |  INPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat'
+          |  OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.avro.AvroContainerOutputFormat'
+          |TBLPROPERTIES ('avro.schema.literal' = '$avroSchema')
+          |""".stripMargin)
+      // Older Spark versions could create such a table with a TIMESTAMP_NTZ.
+      val table = catalog.getRawTable("default", "t")
+      val key = HiveExternalCatalog.DATASOURCE_SCHEMA
+      val json = CatalogTable.readLargeTableProp(table.properties, key).get
+      val changed = json.replace("\"timestamp\"", "\"timestamp_ntz\"")
+      assert(changed != json)
+      catalog.client.alterTable(table.copy(
+        properties = table.properties.filterNot(_._1.startsWith(key)) + (key -> changed)))
+      spark.sessionState.catalog.invalidateAllCachedTables()
+      assert(spark.table("t").schema("l").dataType === ArrayType(TimestampNTZType))
+      sql("ALTER TABLE t ALTER COLUMN id COMMENT 'the id'")
+      assert(spark.table("t").schema("id").getComment() === Some("the id"))
     }
   }
 

@@ -41,7 +41,7 @@ import org.apache.spark.sql.errors.DataTypeErrors.toSQLType
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, ExtractV2Table}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, StringType, StructType, UpCastRule}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType, LongType, MapType, MetadataBuilder, SqlObjectType, StringType, StructType, UpCastRule}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
@@ -1408,8 +1408,8 @@ case class MergeIntoTable(
   private def actionsSchemaEvolutionReady: Boolean = {
     val actions = matchedActions ++ notMatchedActions
     actions.forall {
-      case a: UpdateAction => MergeIntoTable.areSchemaEvolutionReady(a.assignments, sourceTable)
-      case a: InsertAction => MergeIntoTable.areSchemaEvolutionReady(a.assignments, sourceTable)
+      case a: UpdateAction => MergeIntoTable.areSchemaEvolutionReady(a.assignments, this)
+      case a: InsertAction => MergeIntoTable.areSchemaEvolutionReady(a.assignments, this)
       case _: DeleteAction => true
       case _ => false
     }
@@ -1503,7 +1503,7 @@ object MergeIntoTable {
       case a: InsertAction => a.assignments
       case _ => Seq.empty
     }
-    assignments.filter(isSchemaEvolutionTrigger(_, merge.sourceTable))
+    assignments.filter(isSchemaEvolutionTrigger(_, merge))
   }
 
   private def extractFieldPath(expr: Expression, allowUnresolved: Boolean): Seq[String] = {
@@ -1520,10 +1520,18 @@ object MergeIntoTable {
     table.schema.findNestedField(fieldPath, resolver = SQLConf.get.resolver).isDefined
   }
 
+  /** Whether a column or nested field that contains `fieldPath` is an OBJECT. */
+  private def isInObject(table: LogicalPlan, fieldPath: Seq[String]): Boolean = {
+    fieldPath.inits.drop(1).filter(_.nonEmpty).exists { parent =>
+      table.schema.findNestedField(parent, resolver = SQLConf.get.resolver)
+        .exists(_._2.dataType.isInstanceOf[SqlObjectType])
+    }
+  }
+
   private def areSchemaEvolutionReady(
       assignments: Seq[Assignment],
-      source: LogicalPlan): Boolean = {
-    assignments.forall(assign => assign.resolved || isSchemaEvolutionTrigger(assign, source))
+      merge: MergeIntoTable): Boolean = {
+    assignments.forall(assign => assign.resolved || isSchemaEvolutionTrigger(assign, merge))
   }
 
   // Checks if an assignment key maps to the same-named source column, meaning the
@@ -1538,11 +1546,16 @@ object MergeIntoTable {
   //   value: GetStructField(AttributeReference("addr"), ..., "city") from source
   //
   // `references` contains only root attributes, so subsetOf(source.outputSet) works for both.
-  private def isSchemaEvolutionTrigger(assignment: Assignment, source: LogicalPlan): Boolean = {
+  //
+  // Nothing inside an OBJECT evolves, like in a write of the whole OBJECT. A missing attribute
+  // stays unresolved, so the MERGE fails before any other change is applied to the table.
+  private def isSchemaEvolutionTrigger(assignment: Assignment, merge: MergeIntoTable): Boolean = {
     assignment.value.resolved && {
       val keyPath = extractFieldPath(assignment.key, allowUnresolved = true)
       val valuePath = extractFieldPath(assignment.value, allowUnresolved = false)
-      keyPath == valuePath && assignment.value.references.subsetOf(source.outputSet)
+      keyPath == valuePath &&
+        assignment.value.references.subsetOf(merge.sourceTable.outputSet) &&
+        !isInObject(merge.targetTable, keyPath)
     }
   }
 }

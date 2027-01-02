@@ -67,7 +67,7 @@ case class CreateTableLikeExec(
     if (!targetCatalog.tableExists(targetIdent)) {
       try {
         val tableInfo = new TableInfo.Builder()
-          .withColumns(targetColumns)
+          .withColumns(CatalogV2Util.columnsForCatalog(targetCatalog, targetColumns))
           .withPartitions(sourceTable.partitioning)
           .withConstraints(sourceTable.constraints)
           .withProperties(targetProperties.asJava)
@@ -94,7 +94,7 @@ case class CreateTableLikeExec(
         val rawSchema = CharVarcharUtils.getRawSchema(v1.catalogTable.schema)
         CatalogV2Util.structTypeToV2Columns(rawSchema, keepIds = false)
       case _ =>
-        CatalogV2Util.clearIds(sourceTable.columns)
+        CatalogV2Util.clearIds(CatalogV2Util.restoreObjectTypes(sourceTable.columns))
     }
   }
 

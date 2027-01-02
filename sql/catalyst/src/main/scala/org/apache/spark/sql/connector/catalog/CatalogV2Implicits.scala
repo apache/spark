@@ -250,7 +250,10 @@ private[sql] object CatalogV2Implicits {
   }
 
   implicit class ColumnsHelper(columns: Array[Column]) {
-    def asSchema: StructType = CatalogV2Util.v2ColumnsToStructType(columns)
+    /** The schema of a table with these columns, with OBJECT types restored. */
+    def asSchema: StructType =
+      CatalogV2Util.v2ColumnsToStructType(CatalogV2Util.restoreObjectTypes(columns))
+
     def toAttributes: Seq[AttributeReference] = DataTypeUtils.toAttributes(asSchema)
 
     /**

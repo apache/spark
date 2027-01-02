@@ -26,11 +26,13 @@ import org.mockito.invocation.InvocationOnMock
 
 import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{
   AsOfTimestamp, AsOfVersion, TableCacheKey, TimeTravelSpec, UnresolvedRelation}
+import org.apache.spark.sql.connector.expressions.LiteralValue
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, StructType}
+import org.apache.spark.sql.types.{ArrayType, IntegerType, SqlObjectType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class CatalogV2UtilSuite extends SparkFunSuite {
@@ -463,6 +465,42 @@ class CatalogV2UtilSuite extends SparkFunSuite {
     val existing = viewWithDependencies(None)
     val rebuilt = CatalogV2Util.viewInfoBuilderFrom(existing).build()
     assert(rebuilt.viewDependencies() === null)
+  }
+
+  test("SPARK-63486: convert and restore the OBJECT types of columns") {
+    val objectType = SqlObjectType(Array(StructField("a", IntegerType)))
+    val structType = new StructType().add("a", IntegerType)
+    val value = InternalRow(1)
+    val sql = "object('a', 1)"
+    val column = Column.create("o", objectType, false, "comment",
+      new ColumnDefaultValue(sql, LiteralValue(value, objectType)), """{"k":1}""")
+    val columns = Array(
+      column,
+      Column.create("l", ArrayType(objectType)),
+      Column.create("s", structType, true, null, """{"k":2}"""),
+      Column.create("i", IntegerType))
+
+    // Only the capabilities of the catalog matter to columnsForCatalog.
+    val catalog = mock(classOf[TableCatalog])
+    when(catalog.capabilities()).thenReturn(java.util.Set.of[TableCatalogCapability]())
+    val converted = CatalogV2Util.columnsForCatalog(catalog, columns)
+    assert(converted.map(_.dataType) ===
+      Array(structType, ArrayType(structType), structType, IntegerType))
+    assert(converted.map(_.metadataInJSON) ===
+      Array("""{"__OBJECTS":[""],"k":1}""", """{"__OBJECTS":["element"]}""", """{"k":2}""", null))
+    assert(converted.head.comment === "comment")
+    assert(!converted.head.nullable)
+    assert(converted.head.defaultValue ===
+      new ColumnDefaultValue(sql, LiteralValue(value, structType)))
+    assert(CatalogV2Util.restoreObjectTypes(converted) === columns)
+
+    // A catalog that only has views has no capabilities.
+    assert(CatalogV2Util.columnsForCatalog(mock(classOf[ViewCatalog]), columns) === converted)
+
+    when(catalog.capabilities())
+      .thenReturn(java.util.Set.of(TableCatalogCapability.SUPPORTS_OBJECT_TYPE))
+    assert(CatalogV2Util.columnsForCatalog(catalog, columns) === columns)
+    assert(CatalogV2Util.restoreObjectTypes(columns) === columns)
   }
 
   private def viewWithDependencies(dependencies: Option[DependencyList]): View = {

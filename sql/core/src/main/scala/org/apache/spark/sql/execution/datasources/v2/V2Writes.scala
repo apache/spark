@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertOnlyMerge,
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes._
 import org.apache.spark.sql.catalyst.util.WriteDeltaProjections
-import org.apache.spark.sql.connector.catalog.Table
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Table}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.write.{DeltaWriteBuilder, LogicalWriteInfoImpl, RequiresDistributionAndOrdering, SupportsColumnUpdates, SupportsDynamicOverwrite, SupportsOverwriteV2, SupportsTruncate, Write, WriteBuilder}
 import org.apache.spark.sql.connector.write.RowLevelOperation.Command.UPDATE
@@ -49,14 +49,14 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
   override def apply(plan: LogicalPlan): LogicalPlan = plan transformDown {
     case a @ AppendData(r: DataSourceV2Relation, query, options, _, _, None, _, _) =>
       val writeOptions = mergeOptions(options, r.options.asCaseSensitiveMap.asScala.toMap)
-      val writeBuilder = newWriteBuilder(r.table, writeOptions, query.schema)
+      val writeBuilder = newWriteBuilder(r, writeOptions, query.schema)
       val write = writeBuilder.build()
       val newQuery = DistributionAndOrderingUtils.prepareQuery(write, query, r.funCatalog)
       a.copy(write = Some(write), query = newQuery)
 
     case m @ InsertOnlyMerge(r: DataSourceV2Relation, query, _, None, _) =>
       val writeOptions = r.options.asCaseSensitiveMap.asScala.toMap
-      val writeBuilder = newWriteBuilder(r.table, writeOptions, query.schema)
+      val writeBuilder = newWriteBuilder(r, writeOptions, query.schema)
       val write = writeBuilder.build()
       val newQuery = DistributionAndOrderingUtils.prepareQuery(write, query, r.funCatalog)
       m.copy(write = Some(write), query = newQuery)
@@ -64,8 +64,9 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
     case o @ OverwriteByExpression(
         r: DataSourceV2Relation, deleteExpr, query, options, _, _, None, _, _) =>
       // fail if any filter cannot be converted. correctness depends on removing all matching data.
+      val acceptsObjects = r.acceptsObjectType
       val predicates = splitConjunctivePredicates(deleteExpr).flatMap { pred =>
-        val predicate = DataSourceV2Strategy.translateFilterV2(pred)
+        val predicate = DataSourceV2Strategy.translateFilterV2(pred, acceptsObjects)
         if (predicate.isEmpty) {
           throw QueryCompilationErrors.cannotTranslateExpressionToSourceFilterError(pred)
         }
@@ -74,7 +75,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
 
       val table = r.table
       val writeOptions = mergeOptions(options, r.options.asCaseSensitiveMap.asScala.toMap)
-      val writeBuilder = newWriteBuilder(table, writeOptions, query.schema)
+      val writeBuilder = newWriteBuilder(r, writeOptions, query.schema)
       val write = writeBuilder match {
         case builder: SupportsTruncate if isTruncate(predicates) =>
           builder.truncate().build()
@@ -90,7 +91,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
     case o @ OverwritePartitionsDynamic(r: DataSourceV2Relation, query, options, _, _, None, _) =>
       val table = r.table
       val writeOptions = mergeOptions(options, r.options.asCaseSensitiveMap.asScala.toMap)
-      val writeBuilder = newWriteBuilder(table, writeOptions, query.schema)
+      val writeBuilder = newWriteBuilder(r, writeOptions, query.schema)
       val write = writeBuilder match {
         case builder: SupportsDynamicOverwrite =>
           builder.overwriteDynamicPartitions().build()
@@ -105,7 +106,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       val table = r.table
       val writeOptions = mergeOptions(options, r.options.asCaseSensitiveMap.asScala.toMap)
       val writeBuilder = newWriteBuilder(
-        table, writeOptions, query.schema, queryId = queryId, isStreaming = true)
+        r, writeOptions, query.schema, queryId = queryId, isStreaming = true)
       val write = buildWriteForMicroBatch(table, writeBuilder, outputMode)
       val microBatchWrite = new MicroBatchWrite(batchId, write.toStreaming)
       val customMetrics = write.supportedCustomMetrics.toImmutableArraySeq
@@ -119,7 +120,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
         writeSchemas(projections.rowProjection.schema, narrowRows)
       val metadataSchema = projections.metadataProjection.map(_.schema)
       val writeOptions = mergeOptions(Map.empty, r.options.asCaseSensitiveMap.asScala.toMap)
-      val writeBuilder = newWriteBuilder(r.table, writeOptions, rowSchema, metadataSchema,
+      val writeBuilder = newWriteBuilder(r, writeOptions, rowSchema, metadataSchema,
         columnUpdateSchema)
       val write = writeBuilder.build()
       validateColumnUpdateWrite(rd, write, narrowRows)
@@ -130,7 +131,7 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
       val narrowRows = hasNarrowRows(wd)
       validateWriteRelation(wd, narrowRows)
       val writeOptions = mergeOptions(Map.empty, r.options.asCaseSensitiveMap.asScala.toMap)
-      val deltaWriteBuilder = newDeltaWriteBuilder(r.table, writeOptions, projections, narrowRows)
+      val deltaWriteBuilder = newDeltaWriteBuilder(r, writeOptions, projections, narrowRows)
       val deltaWrite = deltaWriteBuilder.build()
       validateColumnUpdateWrite(wd, deltaWrite, narrowRows)
       val newQuery = DistributionAndOrderingUtils.prepareQuery(deltaWrite, query, r.funCatalog)
@@ -240,8 +241,11 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
     predicates.length == 1 && predicates(0).name().equals("ALWAYS_TRUE")
   }
 
+  private def schemaForWrite(relation: DataSourceV2Relation, schema: StructType): StructType =
+    CatalogV2Util.schemaForConnector(relation.table, relation.catalog, schema)
+
   private def newWriteBuilder(
-      table: Table,
+      relation: DataSourceV2Relation,
       writeOptions: Map[String, String],
       rowSchema: StructType,
       metadataSchema: Option[StructType] = None,
@@ -251,16 +255,16 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
 
     val info = LogicalWriteInfoImpl(
       queryId,
-      rowSchema,
+      schemaForWrite(relation, rowSchema),
       writeOptions.asOptions,
       rowIdSchema = None,
-      metadataSchema,
-      columnUpdateSchema).copy(isStreaming = isStreaming)
-    table.asWritable.newWriteBuilder(info)
+      metadataSchema.map(schemaForWrite(relation, _)),
+      columnUpdateSchema.map(schemaForWrite(relation, _))).copy(isStreaming = isStreaming)
+    relation.table.asWritable.newWriteBuilder(info)
   }
 
   private def newDeltaWriteBuilder(
-      table: Table,
+      relation: DataSourceV2Relation,
       writeOptions: Map[String, String],
       projections: WriteDeltaProjections,
       narrowRows: Boolean,
@@ -273,13 +277,13 @@ object V2Writes extends Rule[LogicalPlan] with PredicateHelper {
 
     val info = LogicalWriteInfoImpl(
       queryId,
-      rowSchema,
+      schemaForWrite(relation, rowSchema),
       writeOptions.asOptions,
-      rowIdSchema,
-      metadataSchema,
-      columnUpdateSchema)
+      rowIdSchema.map(schemaForWrite(relation, _)),
+      metadataSchema.map(schemaForWrite(relation, _)),
+      columnUpdateSchema.map(schemaForWrite(relation, _)))
 
-    val writeBuilder = table.asWritable.newWriteBuilder(info)
+    val writeBuilder = relation.table.asWritable.newWriteBuilder(info)
     assert(writeBuilder.isInstanceOf[DeltaWriteBuilder], s"$writeBuilder must be DeltaWriteBuilder")
     writeBuilder.asInstanceOf[DeltaWriteBuilder]
   }

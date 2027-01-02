@@ -451,7 +451,8 @@ private[spark] object SchemaUtils {
     }
 
     (dataType, otherDataType) match {
-      case (StructType(fields), StructType(otherFields)) =>
+      case (StructLike(fields), StructLike(otherFields))
+          if dataType.getClass == otherDataType.getClass =>
         val otherCandidates = index(otherFields, resolver)
 
         // Iterates the fields rather than the index so that every field is reported even when two
@@ -594,16 +595,9 @@ private[spark] object SchemaUtils {
    * Recursively clears field IDs from a data type.
    */
   def clearFieldIds(dataType: DataType): DataType = dataType match {
-    case s: StructType =>
-      StructType(s.fields.map { field =>
-        val fieldWithoutId = field.clearId()
-        val newDataType = clearFieldIds(field.dataType)
-        if (newDataType ne field.dataType) {
-          fieldWithoutId.copy(dataType = newDataType)
-        } else {
-          fieldWithoutId
-        }
-      })
+    case StructType(fields) => StructType(fields.map(clearFieldIds))
+
+    case SqlObjectType(fields) => SqlObjectType(fields.map(clearFieldIds))
 
     case a: ArrayType =>
       val newElementType = clearFieldIds(a.elementType)
@@ -620,6 +614,16 @@ private[spark] object SchemaUtils {
 
     case other =>
       other
+  }
+
+  private def clearFieldIds(field: StructField): StructField = {
+    val fieldWithoutId = field.clearId()
+    val newDataType = clearFieldIds(field.dataType)
+    if (newDataType ne field.dataType) {
+      fieldWithoutId.copy(dataType = newDataType)
+    } else {
+      fieldWithoutId
+    }
   }
 }
 

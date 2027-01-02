@@ -2315,7 +2315,7 @@ class StreamingV2ScanPushDownSuite extends StreamTest with BeforeAndAfter {
       StreamingV2ScanPushDown.buildScan(table, CaseInsensitiveStringMap.empty(), output,
           spark.sessionState.conf,
           Some(StreamingV2ScanPushDown.Reads(AttributeSet(output), Seq(filters))),
-          Seq(table.name()))(_ => null)
+          Seq(table.name()), acceptsObjects = false)(_ => null)
         .pushedFilters
     }
     assert(pushed(matches, positive) === Nil)

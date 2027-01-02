@@ -38,7 +38,7 @@ import org.apache.spark.internal.LogKeys.{CHECKPOINT_PATH, CHECKPOINT_ROOT, CONF
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes._
 import org.apache.spark.sql.classic.{SparkSession, StreamingQuery}
-import org.apache.spark.sql.connector.catalog.{SupportsWrite, Table}
+import org.apache.spark.sql.connector.catalog.{CatalogPlugin, CatalogV2Util, SupportsWrite, Table}
 import org.apache.spark.sql.connector.read.streaming.{Offset => OffsetV2, ReadLimit, SparkDataStream}
 import org.apache.spark.sql.connector.write.{LogicalWriteInfoImpl, SupportsTruncate, Write}
 import org.apache.spark.sql.execution.SparkPlan
@@ -797,11 +797,12 @@ abstract class StreamExecution(
 
   protected def createWrite(
       table: SupportsWrite,
+      catalog: Option[CatalogPlugin],
       options: Map[String, String],
       inputPlan: LogicalPlan): Write = {
     val info = LogicalWriteInfoImpl(
       queryId = id.toString,
-      inputPlan.schema,
+      CatalogV2Util.schemaForConnector(table, catalog, inputPlan.schema),
       new CaseInsensitiveStringMap(options.asJava),
       isStreaming = true)
     val writeBuilder = table.newWriteBuilder(info)

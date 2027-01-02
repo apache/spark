@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.plans.logical.{AddColumns, AlterColumns, AlterColumnSpec, AlterTableClusterBy, AlterTableCommand, QualifiedColType, RenameColumn, ReplaceColumns}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, TypeUtils}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.MultipartIdentifierHelper
-import org.apache.spark.sql.errors.QueryErrorsBase
+import org.apache.spark.sql.errors.{DataTypeErrors, QueryCompilationErrors, QueryErrorsBase}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.SchemaUtils
 
@@ -54,10 +54,23 @@ private[sql] object AlterTableValidation {
       }
     }
 
+    // The constructor of the type checks this too, but not in a catalog that stores a STRUCT.
+    def checkAttributeName(parent: DataType, name: String, position: SqlObjectType => Int): Unit =
+      parent match {
+        case obj: SqlObjectType if name.isEmpty =>
+          throw DataTypeErrors.objectEmptyAttributeNameError(position(obj), obj)
+        case _ =>
+      }
+
     alter match {
       case AddColumns(table: ResolvedTable, colsToAdd) =>
         colsToAdd.foreach { colToAdd =>
           checkColumnNotExists("add", colToAdd.name, table.schema)
+          colToAdd.path.foreach {
+            case parent: ResolvedFieldName =>
+              checkAttributeName(parent.field.dataType, colToAdd.colName, _.fields.length + 1)
+            case _ =>
+          }
         }
         checkColumnNameDuplication(colsToAdd)
         checkNoCollationsInMapKeys(colsToAdd)
@@ -68,6 +81,12 @@ private[sql] object AlterTableValidation {
 
       case RenameColumn(table: ResolvedTable, col: ResolvedFieldName, newName) =>
         checkColumnNotExists("rename", col.path :+ newName, table.schema)
+        if (col.path.nonEmpty) {
+          table.schema.findNestedField(col.path, includeCollections = true).foreach {
+            case (_, parent) => checkAttributeName(
+              parent.dataType, newName, _.fields.indexWhere(_.name == col.field.name) + 1)
+          }
+        }
 
       case AlterColumns(table: ResolvedTable, specs, _) =>
         AlterColumns.findRepeatedColumn(specs).foreach { name =>
@@ -85,7 +104,19 @@ private[sql] object AlterTableValidation {
                 .map(dt => col.field.copy(dataType = dt))
                 .getOrElse(col.field)
               val newDataType = dataType.get
+              val betweenStructAndObject =
+                StructObjectConversion.convert(col.field, newDataType).isDefined
+              // The DEFAULT of a column that contains the field has the old type too.
+              def parents = col.path.inits.filter(_.nonEmpty).flatMap(
+                table.schema.findNestedField(_, includeCollections = true).map(_._2))
+              if (betweenStructAndObject &&
+                  (StructObjectConversion.affectsDefault(col.field, newDataType) ||
+                    parents.exists(StructObjectConversion.hasDefault))) {
+                throw QueryCompilationErrors.structObjectConversionWithDefaultError(
+                  errors.toSQLId(table.name), errors.toSQLId(fieldName), alter.origin)
+              }
               newDataType match {
+                case _ if betweenStructAndObject => // only the schema changes
                 case _: StructType => alter.failAnalysis(
                   "CANNOT_UPDATE_FIELD.STRUCT_TYPE",
                   Map(
@@ -125,7 +156,7 @@ private[sql] object AlterTableValidation {
                 case (_: SqlObjectType, _: SqlObjectType) => false
                 case _ => Cast.canUpCast(from, to)
               }
-              if (!canAlterColumnType(field.dataType, newDataType)) {
+              if (!betweenStructAndObject && !canAlterColumnType(field.dataType, newDataType)) {
                 alter.failAnalysis(
                   errorClass = "NOT_SUPPORTED_CHANGE_COLUMN",
                   messageParameters = Map(

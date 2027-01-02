@@ -26,7 +26,7 @@ import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.ColumnsHelper
 import org.apache.spark.sql.connector.catalog.TableChange.{After, ColumnPosition}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{SqlObjectType, StructType}
 
 /** Resolves field names and positions in table and index commands. */
 private[sql] object FieldNameAndPositionResolution {
@@ -101,6 +101,7 @@ private[sql] object FieldNameAndPositionResolution {
           val resolvedParent = resolveFieldNames(table, parent.name, parent, conf)
           val parentSchema = resolvedParent.field.dataType match {
             case s: StructType => s
+            case o: SqlObjectType => o.toStructType
             case _ => throw QueryCompilationErrors.invalidFieldName(
               col.name, parent.name, parent.origin)
           }
@@ -128,7 +129,11 @@ private[sql] object FieldNameAndPositionResolution {
         val newDataType = dataType.flatMap { dt =>
           // Hive style syntax provides the column type, even if it may not have changed.
           val existing = CharVarcharUtils.getRawType(field.metadata).getOrElse(field.dataType)
-          if (existing == dt) None else Some(dt)
+          if (existing == dt) {
+            None
+          } else {
+            StructObjectConversion.convert(field, dt).orElse(Some(dt))
+          }
         }
         val newPosition = position map {
           case u @ UnresolvedFieldPosition(after: After) =>

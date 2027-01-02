@@ -151,7 +151,7 @@ private[sql] object V1Table {
           case (k, v) => k.drop(TableCatalog.OPTION_PREFIX.length) -> v
         }
       ),
-      schema = CatalogV2Util.v2ColumnsToStructType(info.columns),
+      schema = info.columns.asSchema,
       provider = props.get(TableCatalog.PROP_PROVIDER),
       partitionColumnNames = partCols,
       bucketSpec = bucketSpec,
@@ -204,7 +204,7 @@ private[sql] object V1Table {
       identifier = ident.asLegacyTableIdentifier(catalog.name()),
       tableType = tableType,
       storage = CatalogStorageFormat.empty,
-      schema = CatalogV2Util.v2ColumnsToStructType(info.columns),
+      schema = info.columns.asSchema,
       owner = props.getOrElse(TableCatalog.PROP_OWNER, ""),
       viewText = Some(info.queryText),
       viewOriginalText = Some(info.queryText),

@@ -302,8 +302,8 @@ abstract class InMemoryBaseTable(
       val value = row.get(index, field.dataType)
       if (fieldNames.length > 1) {
         (value, schema(index).dataType) match {
-          case (row: InternalRow, nestedSchema: StructType) =>
-            extractor(fieldNames.drop(1), nestedSchema, row)
+          case (row: InternalRow, StructLike(nestedFields)) =>
+            extractor(fieldNames.drop(1), StructType(nestedFields), row)
           case (_, dataType) =>
             throw new IllegalArgumentException(s"Unsupported type, ${dataType.simpleString}")
         }
@@ -1575,13 +1575,17 @@ private class BufferedRowsReader(
         }
 
         field.dataType match {
-          case StructType(fields) =>
+          case StructLike(fields) =>
             if (row.isNullAt(writeIndex)) {
               return null
             }
             val childRow = row.toSeq(writeSchema)(writeIndex).asInstanceOf[InternalRow]
-            val childWriteSchema = writeSchema.fields(writeIndex).dataType.asInstanceOf[StructType]
-            val childReadSchema = readSchema.fields(readIndex).dataType.asInstanceOf[StructType]
+            def childSchema(schema: StructType, index: Int): StructType =
+              schema.fields(index).dataType match {
+                case StructLike(childFields) => StructType(childFields)
+              }
+            val childWriteSchema = childSchema(writeSchema, writeIndex)
+            val childReadSchema = childSchema(readSchema, readIndex)
             val resultValue = new Array[Any](fields.length)
             fields.zipWithIndex.foreach { case (childField, idx) =>
               val childValue = extractFieldValue(childField, childReadSchema,
@@ -1653,7 +1657,9 @@ private class BufferedRowsReader(
       readType: DataType,
       writeType: DataType) = {
     (readType, writeType) match {
-      case (readSt: StructType, writeSt: StructType) =>
+      case (StructLike(readFields), StructLike(writeFields)) =>
+        val readSt = StructType(readFields)
+        val writeSt = StructType(writeFields)
         elements.map { elem =>
           if (elem == null) {
             null

@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.{And, Attribute, Cast, CheckInv
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, LogicalPlan, RowLevelWrite, V2WriteCommand}
 import org.apache.spark.sql.catalyst.trees.TreePattern.LAMBDA_VARIABLE
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn, StoredExpressionText, StoredSqlText}
-import org.apache.spark.sql.connector.catalog.CatalogManager
+import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogV2Util}
 import org.apache.spark.sql.connector.catalog.constraints.Check
 import org.apache.spark.sql.connector.write.RowLevelOperation
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -42,7 +42,8 @@ private[sql] class TableConstraintResolution(
       r: DataSourceV2Relation): V2WriteCommand = {
     val tableCheckInvariants =
       if (r.table.constraints != null && r.table.constraints.nonEmpty) {
-        val input = CharVarcharUtils.withCharVarcharTypes(v2Write.query.output, r.table.columns())
+        val input = CharVarcharUtils.withCharVarcharTypes(
+          v2Write.query.output, CatalogV2Util.restoreObjectTypes(r.table.columns()))
         // Check constraint is the only enforced constraint for DSV2 tables.
         r.table.constraints.collect {
           case c: Check => buildCheckInvariant(c, input)
@@ -131,11 +132,11 @@ private[sql] class TableConstraintResolution(
       .toSet
 
     // Use V2 columns from the table to access both V2 expressions and SQL strings.
-    r.table.columns().flatMap { col =>
+    CatalogV2Util.restoreObjectTypes(r.table.columns()).flatMap { col =>
       GeneratedColumn.columnGenerationExpression(col)
         .filter(_ => !autoFilledGenCols.exists(n => resolver(n, col.name)))
         .map { genExpr =>
-          val reader = new GeneratedColumn.ExpressionReader(r, col.name, genExpr)
+          val reader = new GeneratedColumn.ExpressionReader(r, col.name, col.dataType, genExpr)
           val catalystExpr = reader.toCatalyst()
           val colRef = UnresolvedAttribute.quoted(col.name)
           val columnExtractors = Seq(col.name -> colRef)

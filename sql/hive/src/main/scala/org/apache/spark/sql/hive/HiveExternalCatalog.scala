@@ -785,6 +785,10 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
           client.alterTableDataSchema(db, table, EMPTY_DATA_SCHEMA, schemaProps)
       }
     } else {
+      // Only check the new types, so that other columns of an existing table can be changed.
+      verifyHiveSerdeDataColumnTypes(oldTable.copy(schema = StructType(newDataSchema.filterNot {
+        f => oldTable.schema.exists(old => old.name == f.name && old.dataType == f.dataType)
+      })))
       client.alterTableDataSchema(db, table, hiveSchema, schemaProps)
     }
   }

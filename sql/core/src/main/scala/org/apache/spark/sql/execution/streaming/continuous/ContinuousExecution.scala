@@ -31,7 +31,7 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, WriteToStream}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, TableCapability}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, SupportsRead, SupportsWrite, TableCapability}
 import org.apache.spark.sql.connector.distributions.UnspecifiedDistribution
 import org.apache.spark.sql.connector.read.streaming.{ContinuousStream, PartitionOffset, ReadLimit, SparkDataStream}
 import org.apache.spark.sql.connector.write.{RequiresDistributionAndOrdering, Write}
@@ -103,7 +103,8 @@ class ContinuousExecution(
           // readSchema().
           val streamingScan = StreamingV2ScanPushDown.buildScan(
             table, options, output, streamConf, columnsAndFiltersOfSources.get(s),
-            StreamingV2ScanPushDown.sourceName(table, catalog, identifier))(
+            StreamingV2ScanPushDown.sourceName(table, catalog, identifier),
+            CatalogV2Util.acceptsObjectType(table, catalog))(
             _.toContinuousStream(metadataPath))
           val relation = StreamingDataSourceV2Relation(
               table, output, catalog, identifier, options, metadataPath)
@@ -117,7 +118,11 @@ class ContinuousExecution(
     uniqueSources = sources.distinct.map(s => s -> ReadLimit.allAvailable()).toMap
 
     // TODO (SPARK-27484): we should add the writing node before the plan is analyzed.
-    val write = createWrite(plan.sink.asInstanceOf[SupportsWrite], extraOptions, _logicalPlan)
+    val write = createWrite(
+      plan.sink.asInstanceOf[SupportsWrite],
+      plan.catalogAndIdent.map(_._1),
+      extraOptions,
+      _logicalPlan)
 
     if (hasDistributionRequirements(write) || hasOrderingRequirements(write)) {
       throw QueryCompilationErrors.writeDistributionAndOrderingNotSupportedInContinuousExecution()

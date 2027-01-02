@@ -67,8 +67,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.connector.catalog.{CatalogManager, SupportsNamespaces, TableCatalog}
-import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{CatalogHelper, MultipartIdentifierHelper, NamespaceHelper, TransformHelper}
-import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructType
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{CatalogHelper, ColumnsHelper, MultipartIdentifierHelper, NamespaceHelper, TransformHelper}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.{
   ShowNamespacesCommand,
@@ -457,12 +456,12 @@ class Catalog(sparkSession: SparkSession) extends catalog.Catalog with Logging {
         val clusteringColumnNames = clusterBySpecOpt.map { clusterBySpec =>
           clusterBySpec.columnNames.map(_.toString)
         }.getOrElse(Nil).toSet
-        val schema = v2ColumnsToStructType(table.columns())
+        val schema = table.columns().asSchema
         schemaToColumns(schema, partitionColumnNames.contains, bucketColumnNames.contains,
           clusteringColumnNames.contains)
 
       case ResolvedPersistentView(_, _, info) =>
-        schemaToColumns(info.schema)
+        schemaToColumns(info.columns.asSchema)
 
       case ResolvedTempView(_, metadata) =>
         schemaToColumns(metadata.schema)

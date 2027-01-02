@@ -37,7 +37,7 @@ import org.apache.spark.sql.connector.catalog.{
   TableChange,
   TableInfo
 }
-import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructType
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.ColumnsHelper
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, Transform}
 import org.apache.spark.sql.execution.command.CreateViewCommand
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
@@ -438,6 +438,14 @@ object DatasetManager extends Logging {
 
     // Wipe the data if we need to
     if (existingTableOpt.isDefined && !isTableIncrementallyUpdated) {
+      // Fail before that if the catalog cannot change a column to or from a type with an OBJECT,
+      // or add one.
+      val currentSchema = existingTableOpt.get.columns().asSchema
+      if (Seq(currentSchema, outputSchema).exists(CatalogV2Util.hasObjectType)) {
+        CatalogV2Util.checkObjectTypeInChanges(
+          "a schema change in a pipeline", catalog, identifier, currentSchema,
+          diffSchemas(currentSchema, outputSchema))
+      }
       context.spark.sql(s"TRUNCATE TABLE ${table.identifier.quotedString}")
     }
 
@@ -476,7 +484,7 @@ object DatasetManager extends Logging {
           autoCdcAuxTableSpecOpt.foreach { autoCdcSpec =>
             AutoCdcAuxiliaryTable.validateNoTargetSequencingTypeDrift(
               existingTargetSchema =
-                CatalogV2Util.v2ColumnsToStructType(existingTable.columns()),
+                existingTable.columns().asSchema,
               targetTableIdentifier = autoCdcSpec.targetTableIdentifier,
               expectedScdType = autoCdcSpec.expectedScdType,
               expectedSequencingType = autoCdcSpec.expectedSequencingType,
@@ -721,11 +729,16 @@ object DatasetManager extends Logging {
       schema: StructType,
       properties: Map[String, String],
       transforms: Seq[Transform]): Unit = {
+    // TODO: In a catalog without SUPPORTS_OBJECT_TYPE that drops column metadata, the table gets
+    // the STRUCT form of an OBJECT column while the flow returns an OBJECT, so a materialized view
+    // fails on its first run and a streaming table when a later run updates it. Cast the flow's
+    // OBJECTs to the table's STRUCT, as CTAS and RTAS do in `queryForNewTable`.
     catalog.createTable(
       tableIdentifier,
       new TableInfo.Builder()
         .withProperties(properties.asJava)
-        .withColumns(CatalogV2Util.structTypeToV2Columns(schema))
+        .withColumns(CatalogV2Util.columnsForCatalog(
+          catalog, CatalogV2Util.structTypeToV2Columns(schema)))
         .withPartitions(transforms.toArray)
         .build()
     )
@@ -771,7 +784,7 @@ object DatasetManager extends Logging {
       mergeWithExistingSchema: Boolean,
       mergeWithDesiredMetadata: Boolean,
       caseSensitive: Boolean): Unit = {
-    val currentSchema = v2ColumnsToStructType(existingTable.columns())
+    val currentSchema = existingTable.columns().asSchema
     val targetSchema = if (mergeWithExistingSchema && mergeWithDesiredMetadata) {
       // Only comment changes are applied; other metadata changes (e.g. defaults, SPARK-59269) are
       // only logged.
@@ -817,6 +830,8 @@ object DatasetManager extends Logging {
 
     // If there are no table changes to evolve with, avoid the no-op round-trip alter altogether.
     if (allTableChanges.nonEmpty) {
+      CatalogV2Util.checkObjectTypeInChanges(
+        "a schema change in a pipeline", catalog, tableIdentifier, currentSchema, allTableChanges)
       catalog.alterTable(tableIdentifier, allTableChanges.toArray: _*)
     }
   }

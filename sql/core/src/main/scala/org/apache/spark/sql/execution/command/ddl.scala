@@ -32,7 +32,7 @@ import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.internal.config.RDD_PARALLEL_LISTING_THRESHOLD
 import org.apache.spark.sql.{Row, SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Resolver}
+import org.apache.spark.sql.catalyst.analysis.{EliminateSubqueryAliases, Resolver, StructObjectConversion}
 import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
@@ -402,12 +402,25 @@ case class AlterTableChangeColumnCommand(
     }
     // Find the origin column from dataSchema by column name.
     val originColumn = findColumnByName(table.dataSchema, columnName, resolver)
-    val validType = canEvolveType(originColumn, newColumn)
+    // The converted type has the comments of the nested fields.
+    val convertedType = StructObjectConversion.convert(originColumn, newColumn.dataType)
+    if (convertedType.isDefined) {
+      if (StructObjectConversion.affectsDefault(originColumn, newColumn.dataType)) {
+        throw QueryCompilationErrors.structObjectConversionWithDefaultError(
+          toSQLId(table.identifier.nameParts), toSQLId(originColumn.name), this.origin)
+      }
+      DDLUtils.checkTableColumns(table, StructType(Seq(newColumn)))
+    }
+    val validType = convertedType.isDefined || canEvolveType(originColumn, newColumn)
     // Throw an AnalysisException on attempt to change collation of bucket column.
     if (validType && originColumn.dataType != newColumn.dataType) {
       val isBucketColumn = table.bucketSpec match {
         case Some(bucketSpec) => bucketSpec.bucketColumnNames.exists(resolver(columnName, _))
         case _ => false
+      }
+      if (isBucketColumn && convertedType.isDefined) {
+        throw QueryCompilationErrors.alterTableChangeColumnNotSupportedForColumnTypeError(
+          toSQLId(table.identifier.nameParts), originColumn, newColumn, this.origin)
       }
       if (isBucketColumn) {
         throw QueryCompilationErrors.cannotAlterCollationBucketColumn(
@@ -415,7 +428,8 @@ case class AlterTableChangeColumnCommand(
       }
     }
     // Throw an AnalysisException if the column name is changed or we cannot evolve the data type.
-    // Only changes in collation of column data type or its nested types (recursively) are allowed.
+    // Only changes in collation of column data type or its nested types (recursively), and changes
+    // between STRUCT and OBJECT, are allowed.
     if (!validType || !namesEqual(originColumn, newColumn, resolver)) {
       throw QueryCompilationErrors.alterTableChangeColumnNotSupportedForColumnTypeError(
         toSQLId(table.identifier.nameParts), originColumn, newColumn, this.origin)
@@ -426,7 +440,7 @@ case class AlterTableChangeColumnCommand(
         // Create a new column from the origin column with the new type and new comment. When
         // `dropComment` is set (COMMENT ON COLUMN ... IS NULL), the comment is removed entirely
         // rather than kept or set to an empty string.
-        val typedField = withNewType(field, newColumn.dataType)
+        val typedField = withNewType(field, convertedType.getOrElse(newColumn.dataType))
         val withNewTypeAndComment: StructField = if (dropComment) {
           typedField.clearComment()
         } else {

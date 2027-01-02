@@ -20,10 +20,10 @@ package org.apache.spark.sql.execution.datasources.v2
 import org.apache.spark.{SparkException, SparkThrowable}
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.Resolver
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, AttributeReference, AttributeSeq, CreateNamedStruct, Expression, ExtractValue, GetStructField, If, IsNull, KnownNotNull, LambdaFunction, Literal, MetadataAttributeWithLogicalName, NamedLambdaVariable, TaggingExpression, TransformKeys, TransformValues, UnresolvedNamedLambdaVariable}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayTransform, AttributeReference, AttributeSeq, CreateNamedStruct, CreateObjectValue, Expression, ExtractValue, GetStructField, If, IsNull, KnownNotNull, LambdaFunction, Literal, MetadataAttributeWithLogicalName, NamedLambdaVariable, TaggingExpression, TransformKeys, TransformValues, UnresolvedNamedLambdaVariable}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, MetadataColumnHelper}
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, SqlObjectType, StructLike}
 import org.apache.spark.sql.util.SchemaUtils
 
 /**
@@ -141,11 +141,11 @@ private[sql] object AnalyzedSchemaProjection extends SQLConfHelper {
     }
 
     val projected = (from, to) match {
-      case (fromStruct: StructType, toStruct: StructType) =>
+      case (StructLike(fromFields), StructLike(toFields)) if from.getClass == to.getClass =>
         val structInput = if (input.nullable) KnownNotNull(input) else input
-        val fields = toStruct.fields.iterator.flatMap { targetField =>
-          val index = matchStructField(structInput, fromStruct, targetField.name, resolver)
-          val sourceField = fromStruct.fields(index)
+        val fields = toFields.iterator.flatMap { targetField =>
+          val index = matchStructField(structInput, from, targetField.name, resolver)
+          val sourceField = fromFields(index)
           val value = projectToType(
             GetStructField(structInput, index, Some(sourceField.name)),
             sourceField.dataType,
@@ -161,9 +161,14 @@ private[sql] object AnalyzedSchemaProjection extends SQLConfHelper {
           }
           Iterator(Literal(targetField.name), namedValue)
         }.toSeq
-        val rebuilt = CreateNamedStruct(fields)
+        val struct = CreateNamedStruct(fields)
+        val rebuilt = to match {
+          case _: SqlObjectType =>
+            CreateObjectValue(struct, SqlObjectType(struct.dataType.fields))
+          case _ => struct
+        }
         if (input.nullable) {
-          // The null literal takes the rebuilt type rather than `toStruct` so that the type check
+          // The null literal takes the rebuilt type rather than `to` so that the type check
           // below still sees any mismatch: `If` merges its branch types and only requires them to
           // match up to `sameType`, which ignores nullability and metadata.
           If(IsNull(input), Literal.create(null, rebuilt.dataType), rebuilt)
@@ -241,7 +246,7 @@ private[sql] object AnalyzedSchemaProjection extends SQLConfHelper {
   }
 
   /**
-   * Returns the ordinal in `fromStruct` that the captured field name refers to, by asking the same
+   * Returns the ordinal in `from` that the captured field name refers to, by asking the same
    * resolution Spark uses for `st.field` in a query.
    *
    * Deciding this here instead would mean maintaining a second rule, and Spark's two rules are not
@@ -260,7 +265,7 @@ private[sql] object AnalyzedSchemaProjection extends SQLConfHelper {
    */
   private def matchStructField(
       structInput: Expression,
-      fromStruct: StructType,
+      from: DataType,
       capturedName: String,
       resolver: Resolver): Int = {
     ExtractValue.extractValue(structInput, Literal(capturedName), resolver) match {
@@ -273,7 +278,7 @@ private[sql] object AnalyzedSchemaProjection extends SQLConfHelper {
         throw ambiguous.asInstanceOf[Throwable]
       case Right(_) =>
         unexpectedSchemaChange(
-          s"captured struct field $capturedName is missing from $fromStruct")
+          s"captured struct field $capturedName is missing from $from")
     }
   }
 

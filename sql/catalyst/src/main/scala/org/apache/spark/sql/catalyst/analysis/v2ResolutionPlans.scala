@@ -268,7 +268,7 @@ case class ResolvedPersistentView(
   // SELECT on a view goes through view-text expansion and never produces this node, so giving
   // it output does not affect query resolution.
   override lazy val output: Seq[Attribute] =
-    toAttributes(CharVarcharUtils.replaceCharVarcharWithStringInSchema(info.schema))
+    toAttributes(CharVarcharUtils.replaceCharVarcharWithStringInSchema(info.columns.asSchema))
 
   // Render `info` in plan-tree output as the qualified view name. The default case-class
   // `toString` would format `info` via `Object.toString`, which produces `V1View@<hash>`

@@ -69,7 +69,7 @@ object ResolveSchemaEvolution extends Rule[LogicalPlan] {
               log"resolution and alignment. This may cause the write to fail after the table " +
               log"schema has been updated. Consider disabling ACCEPT_ANY_SCHEMA.")
           }
-          evolveSchema(catalog, ident, write.pendingSchemaChanges)
+          evolveSchema(catalog, ident, relation.schema, write.pendingSchemaChanges)
           val newTable = CatalogV2Util.loadTableForV2Write(
             catalog, ident, write.writePrivileges, relation.options)
           val writeWithNewTarget = replaceWriteTarget(write, relation, newTable)
@@ -89,7 +89,9 @@ object ResolveSchemaEvolution extends Rule[LogicalPlan] {
   private def evolveSchema(
       catalog: TableCatalog,
       ident: Identifier,
+      schema: StructType,
       changes: Seq[TableChange]): Unit = {
+    CatalogV2Util.checkObjectTypeInChanges("schema evolution", catalog, ident, schema, changes)
     try {
       catalog.alterTable(ident, changes: _*)
     } catch {
