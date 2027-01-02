@@ -438,6 +438,66 @@ class ReplayListenerSuite extends SparkFunSuite with BeforeAndAfter with LocalSp
     }
   }
 
+  test("SPARK-60114: Replay tolerates an incomplete UTF-8 sequence at the end of a truncated log") {
+    val end = JsonProtocol.sparkEventToJsonString(SparkListenerApplicationEnd(1000L))
+    val head = (end + "\n").getBytes(StandardCharsets.UTF_8)
+    // scalastyle:off nonascii
+    val chars = Seq("\u00e9", "\u4e2d", "\ud840\udc00")
+    // scalastyle:on nonascii
+    // Every proper prefix of a 2-, 3- and 4-byte code point, after a short and a long line start.
+    for {
+      char <- chars
+      charBytes = char.getBytes(StandardCharsets.UTF_8)
+      prefixLength <- 1 until charBytes.length
+      lineStart <- Seq("{\"Event\":\"", "{\"Event\":\"" + "x" * 9000)
+    } {
+      val bytes = head ++ lineStart.getBytes(StandardCharsets.UTF_8) ++
+        charBytes.take(prefixLength)
+      def replay(maybeTruncated: Boolean, startOffset: Long = 0L): Boolean = {
+        val bus = new ReplayListenerBus()
+        val listener = new EventBufferingListener
+        bus.addListener(listener)
+        val result = bus.replayFromOffset(new ByteArrayInputStream(bytes), "partial-utf8",
+          startOffset, maybeTruncated, ReplayListenerBus.SELECT_ALL_FILTER)
+        assert(listener.loggedEvents.toSeq == Seq(end))
+        result
+      }
+      val appender = new LogAppender
+      withLogAppender(appender) {
+        assert(replay(maybeTruncated = true))
+        assert(replay(maybeTruncated = true, startOffset = 42L))
+      }
+      val warnings = appender.loggingEvents.map(_.getMessage.getFormattedMessage)
+        .filter(_.contains("Got JsonParseException"))
+      assert(warnings.size == 2 && warnings.forall(_.contains("at line 2")), warnings)
+      // A log that is not truncated still rejects it.
+      intercept[java.nio.charset.MalformedInputException] {
+        replay(maybeTruncated = false)
+      }
+    }
+  }
+
+  test("SPARK-60114: Replay of a truncated log rejects malformed UTF-8 before its end") {
+    val end = JsonProtocol.sparkEventToJsonString(SparkListenerApplicationEnd(1000L))
+    // scalastyle:off nonascii
+    val incomplete = "\u4e2d".getBytes(StandardCharsets.UTF_8).take(2)
+    // scalastyle:on nonascii
+    val lineStart = "{\"Event\":\"".getBytes(StandardCharsets.UTF_8)
+    val inputs = Seq(
+      // An incomplete sequence followed by more lines.
+      lineStart ++ incomplete ++ ("\n" + end + "\n").getBytes(StandardCharsets.UTF_8),
+      // An incomplete sequence followed by more characters on the last line.
+      lineStart ++ incomplete ++ "x\"}".getBytes(StandardCharsets.UTF_8),
+      // A byte that never occurs in UTF-8, at the end.
+      lineStart :+ 0xff.toByte)
+    inputs.foreach { bytes =>
+      intercept[java.nio.charset.MalformedInputException] {
+        new ReplayListenerBus().replay(new ByteArrayInputStream(bytes), "invalid-utf8",
+          maybeTruncated = true)
+      }
+    }
+  }
+
   /**
    * Test replaying compressed spark history file that internally throws an EOFException.  To
    * avoid sensitivity to the compression specifics the test forces an EOFException to occur
