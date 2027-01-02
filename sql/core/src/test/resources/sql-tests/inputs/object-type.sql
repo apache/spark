@@ -670,8 +670,34 @@ SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY o.b;
 
 DROP VIEW object_star;
 
--- ASSERT ERROR: collection-wide field access is not supported on ARRAY<OBJECT>.
-SELECT array(object('a', 1)).a;
+-- Field access on an ARRAY of OBJECT returns the field of every element (SPARK-63537).
+CREATE TEMPORARY VIEW object_array AS
+SELECT id, CASE id
+    WHEN 1 THEN array(object('a', 1, 'B', 'x', 'n', array(object('c', 10), object('c', 11)),
+      's', named_struct('d', 1.5)), NULL)
+    WHEN 2 THEN array() END AS arr
+  FROM VALUES (1), (2), (3) AS t(id);
+SELECT id, arr.a, arr.b, object_array.arr.`B`, arr['a'], arr.s.d FROM object_array ORDER BY id;
+SELECT array(object('a', 1)).a, typeof(array(object('a', 1)).a);
+-- ASSERT: a NULL element gives a NULL, also if the attribute is NOT NULL.
+SELECT CAST(array(object('a', 1), NULL) AS ARRAY<OBJECT<a INT NOT NULL>>).a;
+-- ASSERT: the field of an ARRAY in an ARRAY is an ARRAY of ARRAYs, and can be indexed.
+SELECT arr.n, arr[0].n.c, arr.n[0].c FROM object_array WHERE id = 1;
+SELECT transform(arr, e -> e.n.c) FROM object_array WHERE id = 1;
+SELECT array_contains(arr.a, 1), explode(arr.a) FROM object_array WHERE id = 1;
+SELECT arr.a, count(*) FROM object_array GROUP BY arr.a ORDER BY arr.a;
+SELECT s.arr.a FROM (SELECT named_struct('arr', arr) AS s FROM object_array WHERE id = 1);
+-- ASSERT: the elements keep the collation of the attribute.
+SELECT typeof(array(object('s', 'A' COLLATE UTF8_LCASE)).s),
+  array(object('s', 'A' COLLATE UTF8_LCASE)).s = array('a' COLLATE UTF8_LCASE);
+-- ASSERT ERROR: as for an ARRAY of STRUCT, only the elements of one ARRAY are read, the field
+-- must exist, and it cannot be expanded.
+SELECT arr.n.c FROM object_array;
+SELECT array(array(named_struct('c', 1))).c;
+SELECT arr.missing FROM object_array;
+SELECT array(named_struct('a', 1)).missing;
+SELECT arr.* FROM object_array;
+DROP VIEW object_array;
 
 -- ASSERT ERROR: missing fields and non-string extraction keys are rejected.
 SELECT object('a', 1).missing;
@@ -680,8 +706,10 @@ SELECT object('a', 1)[0];
 -- Field names are case-sensitive under the case-sensitive resolver.
 SET spark.sql.caseSensitive=true;
 SELECT object('A', 1, 'a', 2).A, object('A', 1, 'a', 2).a;
+SELECT array(object('A', 1, 'a', 2)).A, array(object('A', 1, 'a', 2)).a;
 -- ASSERT ERROR: differently cased field is not found.
 SELECT object('a', 1).A;
+SELECT array(object('a', 1)).A;
 
 -- ASSERT: STRUCT field access is unchanged.
 SET spark.sql.caseSensitive=false;

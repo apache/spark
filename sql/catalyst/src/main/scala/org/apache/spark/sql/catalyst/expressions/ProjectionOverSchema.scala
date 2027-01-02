@@ -57,6 +57,9 @@ case class ProjectionOverSchema(schema: StructType, output: AttributeSet) {
               projSchema.fieldIndex(selectedField.name),
               projSchema.size,
               a.containsNull)
+          // An OBJECT is not pruned (see SelectedField), so its attributes keep their ordinals.
+          case (projection, ArrayType(_: SqlObjectType, _)) =>
+            a.copy(child = projection)
           case (_, projSchema) =>
             throw SparkException.internalError(
               s"unmatched child schema for GetArrayStructFields: ${projSchema.toString}"

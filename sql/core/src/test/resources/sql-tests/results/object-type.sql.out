@@ -5439,8 +5439,8 @@ org.apache.spark.sql.AnalysisException
   "errorClass" : "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
   "sqlState" : "428H2",
   "messageParameters" : {
-    "columnName" : "__auto_generated_subquery_name.o['a']",
-    "dataType" : "\"OBJECT<a: INT NOT NULL>\""
+    "columnName" : "__auto_generated_subquery_name.o.`a`",
+    "dataType" : "\"ARRAY<INT>\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -5503,7 +5503,98 @@ struct<>
 
 
 -- !query
-SELECT array(object('a', 1)).a
+CREATE TEMPORARY VIEW object_array AS
+SELECT id, CASE id
+    WHEN 1 THEN array(object('a', 1, 'B', 'x', 'n', array(object('c', 10), object('c', 11)),
+      's', named_struct('d', 1.5)), NULL)
+    WHEN 2 THEN array() END AS arr
+  FROM VALUES (1), (2), (3) AS t(id)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT id, arr.a, arr.b, object_array.arr.`B`, arr['a'], arr.s.d FROM object_array ORDER BY id
+-- !query schema
+struct<id:int,a:array<int>,b:array<string>,B:array<string>,arr.a:array<int>,d:array<decimal(2,1)>>
+-- !query output
+1	[1,null]	["x",null]	["x",null]	[1,null]	[1.5,null]
+2	[]	[]	[]	[]	[]
+3	NULL	NULL	NULL	NULL	NULL
+
+
+-- !query
+SELECT array(object('a', 1)).a, typeof(array(object('a', 1)).a)
+-- !query schema
+struct<array(object(a, 1)).a:array<int>,typeof(array(object(a, 1)).a):string>
+-- !query output
+[1]	array<int>
+
+
+-- !query
+SELECT CAST(array(object('a', 1), NULL) AS ARRAY<OBJECT<a INT NOT NULL>>).a
+-- !query schema
+struct<cast(array(object(a, 1), NULL) as array<object<a:int>>).a:array<int>>
+-- !query output
+[1,null]
+
+
+-- !query
+SELECT arr.n, arr[0].n.c, arr.n[0].c FROM object_array WHERE id = 1
+-- !query schema
+struct<n:array<array<object<c:int>>>,arr[0].n.c:array<int>,arr.n[0].c:array<int>>
+-- !query output
+[[{"c":10},{"c":11}],null]	[10,11]	[10,11]
+
+
+-- !query
+SELECT transform(arr, e -> e.n.c) FROM object_array WHERE id = 1
+-- !query schema
+struct<transform(arr, lambdafunction(namedlambdavariable().n.c, namedlambdavariable())):array<array<int>>>
+-- !query output
+[[10,11],null]
+
+
+-- !query
+SELECT array_contains(arr.a, 1), explode(arr.a) FROM object_array WHERE id = 1
+-- !query schema
+struct<array_contains(arr.a, 1):boolean,col:int>
+-- !query output
+true	1
+true	NULL
+
+
+-- !query
+SELECT arr.a, count(*) FROM object_array GROUP BY arr.a ORDER BY arr.a
+-- !query schema
+struct<a:array<int>,count(1):bigint>
+-- !query output
+NULL	1
+[]	1
+[1,null]	1
+
+
+-- !query
+SELECT s.arr.a FROM (SELECT named_struct('arr', arr) AS s FROM object_array WHERE id = 1)
+-- !query schema
+struct<a:array<int>>
+-- !query output
+[1,null]
+
+
+-- !query
+SELECT typeof(array(object('s', 'A' COLLATE UTF8_LCASE)).s),
+  array(object('s', 'A' COLLATE UTF8_LCASE)).s = array('a' COLLATE UTF8_LCASE)
+-- !query schema
+struct<typeof(array(object(s, collate(A, UTF8_LCASE))).s):string,(array(object(s, collate(A, UTF8_LCASE))).s = array(collate(a, UTF8_LCASE))):boolean>
+-- !query output
+array<string collate UTF8_LCASE>	true
+
+
+-- !query
+SELECT arr.n.c FROM object_array
 -- !query schema
 struct<>
 -- !query output
@@ -5512,20 +5603,116 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
   "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
   "sqlState" : "42K09",
   "messageParameters" : {
-    "inputSql" : "\"a\"",
+    "inputSql" : "\"c\"",
     "inputType" : "\"STRING\"",
     "paramIndex" : "second",
     "requiredType" : "\"INTEGRAL\"",
-    "sqlExpr" : "\"array(object(a, 1))[a]\""
+    "sqlExpr" : "\"arr.n[c]\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
-    "stopIndex" : 30,
-    "fragment" : "array(object('a', 1)).a"
+    "stopIndex" : 14,
+    "fragment" : "arr.n.c"
   } ]
 }
+
+
+-- !query
+SELECT array(array(named_struct('c', 1))).c
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"c\"",
+    "inputType" : "\"STRING\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"INTEGRAL\"",
+    "sqlExpr" : "\"array(array(named_struct(c, 1)))[c]\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 43,
+    "fragment" : "array(array(named_struct('c', 1))).c"
+  } ]
+}
+
+
+-- !query
+SELECT arr.missing FROM object_array
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`missing`",
+    "fields" : "`a`, `B`, `n`, `s`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 18,
+    "fragment" : "arr.missing"
+  } ]
+}
+
+
+-- !query
+SELECT array(named_struct('a', 1)).missing
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`missing`",
+    "fields" : "`a`"
+  }
+}
+
+
+-- !query
+SELECT arr.* FROM object_array
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "STAR_EXPAND_NON_STRUCT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "attribute" : "`arr`",
+    "dataType" : "\"ARRAY<OBJECT<a: INT NOT NULL, B: STRING NOT NULL, n: ARRAY<OBJECT<c: INT NOT NULL>> NOT NULL, s: STRUCT<d: DECIMAL(2,1) NOT NULL> NOT NULL>>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 12,
+    "fragment" : "arr.*"
+  } ]
+}
+
+
+-- !query
+DROP VIEW object_array
+-- !query schema
+struct<>
+-- !query output
+
 
 
 -- !query
@@ -5576,7 +5763,31 @@ struct<object(A, 1, a, 2).A:int,object(A, 1, a, 2).a:int>
 
 
 -- !query
+SELECT array(object('A', 1, 'a', 2)).A, array(object('A', 1, 'a', 2)).a
+-- !query schema
+struct<array(object(A, 1, a, 2)).A:array<int>,array(object(A, 1, a, 2)).a:array<int>>
+-- !query output
+[1]	[2]
+
+
+-- !query
 SELECT object('a', 1).A
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`A`",
+    "fields" : "`a`"
+  }
+}
+
+
+-- !query
+SELECT array(object('a', 1)).A
 -- !query schema
 struct<>
 -- !query output

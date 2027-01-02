@@ -5145,8 +5145,8 @@ org.apache.spark.sql.AnalysisException
   "errorClass" : "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
   "sqlState" : "428H2",
   "messageParameters" : {
-    "columnName" : "__auto_generated_subquery_name.o['a']",
-    "dataType" : "\"OBJECT<a: INT NOT NULL>\""
+    "columnName" : "__auto_generated_subquery_name.o.`a`",
+    "dataType" : "\"ARRAY<INT>\""
   },
   "queryContext" : [ {
     "objectType" : "",
@@ -5203,27 +5203,234 @@ DropTempViewCommand object_star, false
 
 
 -- !query
-SELECT array(object('a', 1)).a
+CREATE TEMPORARY VIEW object_array AS
+SELECT id, CASE id
+    WHEN 1 THEN array(object('a', 1, 'B', 'x', 'n', array(object('c', 10), object('c', 11)),
+      's', named_struct('d', 1.5)), NULL)
+    WHEN 2 THEN array() END AS arr
+  FROM VALUES (1), (2), (3) AS t(id)
+-- !query analysis
+CreateViewCommand `object_array`, SELECT id, CASE id
+    WHEN 1 THEN array(object('a', 1, 'B', 'x', 'n', array(object('c', 10), object('c', 11)),
+      's', named_struct('d', 1.5)), NULL)
+    WHEN 2 THEN array() END AS arr
+  FROM VALUES (1), (2), (3) AS t(id), false, false, LocalTempView, UNSUPPORTED, true
+   +- Project [id#x, CASE WHEN (id#x = 1) THEN array(object(a, 1, B, x, n, array(object(c, 10), object(c, 11)), s, named_struct(d, 1.5)), cast(null as object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>)) WHEN (id#x = 2) THEN cast(array() as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) END AS arr#x]
+      +- SubqueryAlias t
+         +- LocalRelation [id#x]
+
+
+-- !query
+SELECT id, arr.a, arr.b, object_array.arr.`B`, arr['a'], arr.s.d FROM object_array ORDER BY id
+-- !query analysis
+Sort [id#x ASC NULLS FIRST], true
++- Project [id#x, arr#x.a AS a#x, arr#x.b AS b#x, arr#x.B AS B#x, arr#x.a AS arr.a#x, arr#x.s.d AS d#x]
+   +- SubqueryAlias object_array
+      +- View (`object_array`, [id#x, arr#x])
+         +- Project [cast(id#x as int) AS id#x, cast(arr#x as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) AS arr#x]
+            +- Project [id#x, CASE WHEN (id#x = 1) THEN array(object(a, 1, B, x, n, array(object(c, 10), object(c, 11)), s, named_struct(d, 1.5)), cast(null as object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>)) WHEN (id#x = 2) THEN cast(array() as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) END AS arr#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [id#x]
+
+
+-- !query
+SELECT array(object('a', 1)).a, typeof(array(object('a', 1)).a)
+-- !query analysis
+Project [array(object(a, 1)).a AS array(object(a, 1)).a#x, typeof(array(object(a, 1)).a) AS typeof(array(object(a, 1)).a)#x]
++- OneRowRelation
+
+
+-- !query
+SELECT CAST(array(object('a', 1), NULL) AS ARRAY<OBJECT<a INT NOT NULL>>).a
+-- !query analysis
+Project [cast(array(object(a, 1), cast(null as object<a:int>)) as array<object<a:int>>).a AS cast(array(object(a, 1), NULL) as array<object<a:int>>).a#x]
++- OneRowRelation
+
+
+-- !query
+SELECT arr.n, arr[0].n.c, arr.n[0].c FROM object_array WHERE id = 1
+-- !query analysis
+Project [arr#x.n AS n#x, arr#x[0].n.c AS arr[0].n.c#x, arr#x.n[0].c AS arr.n[0].c#x]
++- Filter (id#x = 1)
+   +- SubqueryAlias object_array
+      +- View (`object_array`, [id#x, arr#x])
+         +- Project [cast(id#x as int) AS id#x, cast(arr#x as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) AS arr#x]
+            +- Project [id#x, CASE WHEN (id#x = 1) THEN array(object(a, 1, B, x, n, array(object(c, 10), object(c, 11)), s, named_struct(d, 1.5)), cast(null as object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>)) WHEN (id#x = 2) THEN cast(array() as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) END AS arr#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [id#x]
+
+
+-- !query
+SELECT transform(arr, e -> e.n.c) FROM object_array WHERE id = 1
+-- !query analysis
+Project [transform(arr#x, lambdafunction(lambda e#x.n.c, lambda e#x, false)) AS transform(arr, lambdafunction(namedlambdavariable().n.c, namedlambdavariable()))#x]
++- Filter (id#x = 1)
+   +- SubqueryAlias object_array
+      +- View (`object_array`, [id#x, arr#x])
+         +- Project [cast(id#x as int) AS id#x, cast(arr#x as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) AS arr#x]
+            +- Project [id#x, CASE WHEN (id#x = 1) THEN array(object(a, 1, B, x, n, array(object(c, 10), object(c, 11)), s, named_struct(d, 1.5)), cast(null as object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>)) WHEN (id#x = 2) THEN cast(array() as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) END AS arr#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [id#x]
+
+
+-- !query
+SELECT array_contains(arr.a, 1), explode(arr.a) FROM object_array WHERE id = 1
+-- !query analysis
+Project [array_contains(arr#x.a, 1) AS array_contains(arr.a, 1)#x, col#x]
++- Generate explode(arr#x.a), false, [col#x]
+   +- Filter (id#x = 1)
+      +- SubqueryAlias object_array
+         +- View (`object_array`, [id#x, arr#x])
+            +- Project [cast(id#x as int) AS id#x, cast(arr#x as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) AS arr#x]
+               +- Project [id#x, CASE WHEN (id#x = 1) THEN array(object(a, 1, B, x, n, array(object(c, 10), object(c, 11)), s, named_struct(d, 1.5)), cast(null as object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>)) WHEN (id#x = 2) THEN cast(array() as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) END AS arr#x]
+                  +- SubqueryAlias t
+                     +- LocalRelation [id#x]
+
+
+-- !query
+SELECT arr.a, count(*) FROM object_array GROUP BY arr.a ORDER BY arr.a
+-- !query analysis
+Sort [a#x ASC NULLS FIRST], true
++- Aggregate [arr#x.a], [arr#x.a AS a#x, count(1) AS count(1)#xL]
+   +- SubqueryAlias object_array
+      +- View (`object_array`, [id#x, arr#x])
+         +- Project [cast(id#x as int) AS id#x, cast(arr#x as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) AS arr#x]
+            +- Project [id#x, CASE WHEN (id#x = 1) THEN array(object(a, 1, B, x, n, array(object(c, 10), object(c, 11)), s, named_struct(d, 1.5)), cast(null as object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>)) WHEN (id#x = 2) THEN cast(array() as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) END AS arr#x]
+               +- SubqueryAlias t
+                  +- LocalRelation [id#x]
+
+
+-- !query
+SELECT s.arr.a FROM (SELECT named_struct('arr', arr) AS s FROM object_array WHERE id = 1)
+-- !query analysis
+Project [s#x.arr.a AS a#x]
++- SubqueryAlias __auto_generated_subquery_name
+   +- Project [named_struct(arr, arr#x) AS s#x]
+      +- Filter (id#x = 1)
+         +- SubqueryAlias object_array
+            +- View (`object_array`, [id#x, arr#x])
+               +- Project [cast(id#x as int) AS id#x, cast(arr#x as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) AS arr#x]
+                  +- Project [id#x, CASE WHEN (id#x = 1) THEN array(object(a, 1, B, x, n, array(object(c, 10), object(c, 11)), s, named_struct(d, 1.5)), cast(null as object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>)) WHEN (id#x = 2) THEN cast(array() as array<object<a:int,B:string,n:array<object<c:int>>,s:struct<d:decimal(2,1)>>>) END AS arr#x]
+                     +- SubqueryAlias t
+                        +- LocalRelation [id#x]
+
+
+-- !query
+SELECT typeof(array(object('s', 'A' COLLATE UTF8_LCASE)).s),
+  array(object('s', 'A' COLLATE UTF8_LCASE)).s = array('a' COLLATE UTF8_LCASE)
+-- !query analysis
+Project [typeof(array(object(s, collate(A, UTF8_LCASE))).s) AS typeof(array(object(s, collate(A, UTF8_LCASE))).s)#x, (array(object(s, collate(A, UTF8_LCASE))).s = array(collate(a, UTF8_LCASE))) AS (array(object(s, collate(A, UTF8_LCASE))).s = array(collate(a, UTF8_LCASE)))#x]
++- OneRowRelation
+
+
+-- !query
+SELECT arr.n.c FROM object_array
 -- !query analysis
 org.apache.spark.sql.catalyst.ExtendedAnalysisException
 {
   "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
   "sqlState" : "42K09",
   "messageParameters" : {
-    "inputSql" : "\"a\"",
+    "inputSql" : "\"c\"",
     "inputType" : "\"STRING\"",
     "paramIndex" : "second",
     "requiredType" : "\"INTEGRAL\"",
-    "sqlExpr" : "\"array(object(a, 1))[a]\""
+    "sqlExpr" : "\"arr.n[c]\""
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
     "startIndex" : 8,
-    "stopIndex" : 30,
-    "fragment" : "array(object('a', 1)).a"
+    "stopIndex" : 14,
+    "fragment" : "arr.n.c"
   } ]
 }
+
+
+-- !query
+SELECT array(array(named_struct('c', 1))).c
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"c\"",
+    "inputType" : "\"STRING\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"INTEGRAL\"",
+    "sqlExpr" : "\"array(array(named_struct(c, 1)))[c]\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 43,
+    "fragment" : "array(array(named_struct('c', 1))).c"
+  } ]
+}
+
+
+-- !query
+SELECT arr.missing FROM object_array
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`missing`",
+    "fields" : "`a`, `B`, `n`, `s`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 18,
+    "fragment" : "arr.missing"
+  } ]
+}
+
+
+-- !query
+SELECT array(named_struct('a', 1)).missing
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`missing`",
+    "fields" : "`a`"
+  }
+}
+
+
+-- !query
+SELECT arr.* FROM object_array
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "STAR_EXPAND_NON_STRUCT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "attribute" : "`arr`",
+    "dataType" : "\"ARRAY<OBJECT<a: INT NOT NULL, B: STRING NOT NULL, n: ARRAY<OBJECT<c: INT NOT NULL>> NOT NULL, s: STRUCT<d: DECIMAL(2,1) NOT NULL> NOT NULL>>\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 12,
+    "fragment" : "arr.*"
+  } ]
+}
+
+
+-- !query
+DROP VIEW object_array
+-- !query analysis
+DropTempViewCommand object_array, false
 
 
 -- !query
@@ -5267,7 +5474,28 @@ Project [object(A, 1, a, 2).A AS object(A, 1, a, 2).A#x, object(A, 1, a, 2).a AS
 
 
 -- !query
+SELECT array(object('A', 1, 'a', 2)).A, array(object('A', 1, 'a', 2)).a
+-- !query analysis
+Project [array(object(A, 1, a, 2)).A AS array(object(A, 1, a, 2)).A#x, array(object(A, 1, a, 2)).a AS array(object(A, 1, a, 2)).a#x]
++- OneRowRelation
+
+
+-- !query
 SELECT object('a', 1).A
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "FIELD_NOT_FOUND",
+  "sqlState" : "42704",
+  "messageParameters" : {
+    "fieldName" : "`A`",
+    "fields" : "`a`"
+  }
+}
+
+
+-- !query
+SELECT array(object('a', 1)).A
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {

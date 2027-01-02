@@ -79,6 +79,7 @@ object ExtractValue {
    * --------------------------------------------------------------------
    * Struct/Object/File |   Literal String   |        GetStructField
    *   Array[Struct]    |   Literal String   |     GetArrayStructFields
+   *   Array[Object]    |   Literal String   |     GetArrayStructFields
    *       Array        |   Integral type    |         GetArrayItem
    *        Map         |   map key type     |         GetMapValue
    *
@@ -112,7 +113,7 @@ object ExtractValue {
       case (_: FileType, NonNullLiteral(v, _: StringType)) =>
         extractStructField(FileType.PUBLIC_FIELDS, v.toString)
 
-      case (ArrayType(StructType(fields), containsNull), NonNullLiteral(v, _: StringType)) =>
+      case (ArrayType(StructLike(fields), containsNull), NonNullLiteral(v, _: StringType)) =>
         val fieldName = v.toString
         findField(fields, fieldName, resolver) match {
           case Left(ordinal) =>
@@ -293,8 +294,8 @@ case class GetStructField(child: Expression, ordinal: Int, name: Option[String] 
 }
 
 /**
- * For a child whose data type is an array of structs, extracts the `ordinal`-th fields of all array
- * elements, and returns them as a new array.
+ * For a child whose data type is an array of structs or objects, extracts the `ordinal`-th fields
+ * of all array elements, and returns them as a new array.
  *
  * No need to do type checking since it is handled by [[ExtractValue]].
  */
@@ -306,10 +307,11 @@ case class GetArrayStructFields(
     containsNull: Boolean) extends UnaryExpression with ExtractValue with NoThrow {
 
   override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
-    case ArrayType(_: StructType, _) => TypeCheckResult.TypeCheckSuccess
+    // An OBJECT has the row layout of a STRUCT.
+    case ArrayType(_: StructType | _: SqlObjectType, _) => TypeCheckResult.TypeCheckSuccess
     // This should never happen, unless we hit a bug.
     case other => TypeCheckResult.TypeCheckFailure(
-      "GetArrayStructFields.child must be array of struct type, but got " + other)
+      "GetArrayStructFields.child must be array of struct or object type, but got " + other)
   }
 
   override def dataType: DataType = ArrayType(field.dataType, containsNull)

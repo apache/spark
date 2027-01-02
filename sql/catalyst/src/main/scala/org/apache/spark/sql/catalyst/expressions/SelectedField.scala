@@ -96,6 +96,9 @@ object SelectedField {
           case _: FileType | _: SqlObjectType => selectField(c.child, Option(c.child.dataType))
           case _ => selectField(c.child, Option(struct(newField)))
         }
+      case GetArrayStructFields(child @ ArrayOfObject(), _, _, _, _) =>
+        // As above, an OBJECT is not pruned, so neither is an array of them.
+        selectField(child, Option(child.dataType))
       case GetArrayStructFields(child, _, ordinal, _, containsNull) =>
         // For case-sensitivity aware field resolution, we should take `ordinal` which
         // points to correct struct field.
@@ -190,6 +193,13 @@ object SelectedField {
         selectField(child, opt)
       case _ =>
         None
+    }
+  }
+
+  private object ArrayOfObject {
+    def unapply(expr: Expression): Boolean = expr.dataType match {
+      case ArrayType(_: SqlObjectType, _) => true
+      case _ => false
     }
   }
 

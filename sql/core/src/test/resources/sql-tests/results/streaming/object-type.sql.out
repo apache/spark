@@ -223,6 +223,58 @@ struct<v:int>
 
 
 -- !query
+DROP TABLE IF EXISTS streaming_sql_golden_object_array_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE TABLE streaming_sql_golden_object_array_sink (a ARRAY<INT>) USING parquet
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+CREATE FLOW streaming_sql_golden_object_array_flow AS
+INSERT INTO streaming_sql_golden_object_array_sink BY NAME
+SELECT array(object('a', v, 'b', 'x'), NULL).a AS a
+FROM STREAM(streaming_sql_golden_object_enabled_source)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+REFRESH FLOW streaming_sql_golden_object_array_flow
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT a FROM streaming_sql_golden_object_array_sink ORDER BY a
+-- !query schema
+struct<a:array<int>>
+-- !query output
+[1,null]
+[2,null]
+
+
+-- !query
+DROP TABLE streaming_sql_golden_object_array_sink
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
 DROP TABLE IF EXISTS streaming_sql_golden_object_lt_sink
 -- !query schema
 struct<>

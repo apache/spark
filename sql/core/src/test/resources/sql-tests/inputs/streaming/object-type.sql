@@ -54,6 +54,19 @@ WHERE object('a', v) <=> object('a', 2);
 REFRESH FLOW streaming_sql_golden_object_eqns_flow;
 SELECT v FROM streaming_sql_golden_object_eqns_sink ORDER BY v;
 
+-- Field access on an ARRAY of OBJECT (SPARK-63537).
+DROP TABLE IF EXISTS streaming_sql_golden_object_array_sink;
+CREATE TABLE streaming_sql_golden_object_array_sink (a ARRAY<INT>) USING parquet;
+
+CREATE FLOW streaming_sql_golden_object_array_flow AS
+INSERT INTO streaming_sql_golden_object_array_sink BY NAME
+SELECT array(object('a', v, 'b', 'x'), NULL).a AS a
+FROM STREAM(streaming_sql_golden_object_enabled_source);
+
+REFRESH FLOW streaming_sql_golden_object_array_flow;
+SELECT a FROM streaming_sql_golden_object_array_sink ORDER BY a;
+DROP TABLE streaming_sql_golden_object_array_sink;
+
 -- Ordering comparison of OBJECT values (SPARK-62161).
 DROP TABLE IF EXISTS streaming_sql_golden_object_lt_sink;
 CREATE TABLE streaming_sql_golden_object_lt_sink (v INT) USING parquet;

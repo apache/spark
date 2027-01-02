@@ -25,7 +25,7 @@ Name resolution is the process by which [identifiers](sql-ref-identifier.html) a
 Identifiers in expressions can be references to any one of the following:
 
 - Column name based on a view, table, common table expression (CTE), or a column_alias.
-- Field name or map key within a struct or map.
+- Field name or map key within a struct, an object, an array of structs or objects, or a map.
   Fields and keys can never be unqualified.
 - Parameter name of a SQL User Defined Function.
 - Session or SQL script local variable name.
@@ -67,11 +67,16 @@ In detail, resolution of identifiers to a specific reference follows these rules
 
          - If there is a match and the column is a:
 
-           - **`STRUCT`**: Match the field.
+           - **`STRUCT`** or **`OBJECT`**: Match the field.
 
              If the field cannot be matched, raise a FIELD_NOT_FOUND error.
 
              If there is more than one field, raise an AMBIGUOUS_COLUMN_OR_FIELD error.
+
+           - **`ARRAY`** of **`STRUCT`** or **`OBJECT`**: Match the field of the array elements, as for a `STRUCT`.
+
+             The result is an `ARRAY` with the field of every element, in the order of the elements.
+             The field of a `NULL` element is `NULL`.
 
            - **`MAP`**: Raise an error if the key is qualified.
 
@@ -159,6 +164,10 @@ This restriction also applies to parameter references in SQL functions.
 
 > SELECT t.a FROM VALUES(named_struct('a', 1)) AS t(t);
  1
+
+-- A field of an array of structs is an array with the field of every element
+> SELECT t.a FROM VALUES(array(named_struct('a', 1), NULL, named_struct('a', 2))) AS t(t);
+ [1,null,2]
 
 -- A column takes precedence over a field
 > SELECT t.a FROM VALUES(named_struct('a', 1), 2) AS t(t, a);

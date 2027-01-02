@@ -27,7 +27,9 @@ import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.parquet.schema.MessageTypeParser
 
 import org.apache.spark.SparkException
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.parquet.ParquetReadSupport
+import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{DataType, Metadata, StructField, StructType}
@@ -131,6 +133,46 @@ class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
               checkAnswer(
                 spark.read.schema("o OBJECT<a: INT>").format(format).load(path).select("o"),
                 Seq(Row(Row(1)), Row(Row(2))))
+            }
+          }
+        }
+      }
+    }
+
+    test(s"SPARK-63537: read attributes of arrays of OBJECT of $format files") {
+      withObjectType() {
+        withV1AndV2 {
+          withTempPath { dir =>
+            val path = dir.getCanonicalPath
+            sql("""SELECT array(object('a', 1, 'b', 'x', 'os', array(object('y', 5, 'z', 6))),
+                |    NULL) AS os,
+                |  named_struct('os', array(object('a', 2, 'b', 'y')), 'c', 3) AS s,
+                |  array(named_struct('o', object('a', 4, 'b', 'z'), 'd', 5)) AS so""".stripMargin)
+              .write.format(format).save(path)
+            val os = "os ARRAY<OBJECT<a: INT, b: STRING, os: ARRAY<OBJECT<y: INT, z: INT>>>>"
+            val sOs = "s STRUCT<os: ARRAY<OBJECT<a: INT, b: STRING>>>"
+            val so = "so ARRAY<STRUCT<o: OBJECT<a: INT, b: STRING>>>"
+            // Only whole OBJECTs are read, but the other fields of a STRUCT around them are not.
+            for {
+              (exprs, expectedSchema, expected) <- Seq(
+                (Seq("os.b"), os, Row(Seq("x", null))),
+                (Seq("os[0].os.z"), os, Row(Seq(6))),
+                (Seq("s.os.b"), sOs, Row(Seq("y"))),
+                (Seq("so.o.b"), so, Row(Seq("z"))),
+                (Seq("os.b", "s.os.b", "so.o.b"), s"$os, $sOs, $so",
+                  Row(Seq("x", null), Seq("y"), Seq("z"))),
+                (Seq("transform(os, o -> o.os.z)"), os, Row(Seq(Seq(6), null))))
+              pruning <- Seq("true", "false")
+            } withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning) {
+              val df = spark.read.format(format).load(path).selectExpr(exprs: _*)
+              checkAnswer(df, expected)
+              if (pruning.toBoolean) {
+                val readSchema = df.queryExecution.executedPlan.collectFirst {
+                  case scan: FileSourceScanExec => scan.requiredSchema
+                  case scan: BatchScanExec => scan.scan.readSchema()
+                }.get
+                assert(readSchema === StructType.fromDDL(expectedSchema), exprs)
+              }
             }
           }
         }

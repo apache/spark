@@ -243,6 +243,30 @@ class NestedColumnAliasingSuite extends SchemaPruningTest {
     comparePlans(nestedOptimized, nestedExpected)
   }
 
+  test("SPARK-63537: fields of an array of OBJECT in generator nested column aliasing") {
+    val objType = SqlObjectType(Array(
+      StructField("a", IntegerType),
+      StructField("b", StringType)))
+    val docs = AttributeReference("docs", ArrayType(StructType(Seq(
+      StructField("os", ArrayType(objType)),
+      StructField("n", IntegerType)))))()
+    val relation = LocalRelation(AttributeReference("id", IntegerType)(), docs)
+
+    // `d.os.a` pushes `d.os` into the generator, with whole OBJECTs, and reads `a` above it.
+    val optimized = Optimize.execute(relation
+      .generate(Explode(docs), outputNames = Seq("d"))
+      .select($"d".getField("os").getField("a"))
+      .analyze)
+    assert(optimized.resolved)
+    val aliases = collectGeneratedAliases(optimized)
+    val expected = relation
+      .select($"docs".getField("os").as(aliases(0)))
+      .generate(Explode($"${aliases(0)}"), unrequiredChildIndex = Seq(0), outputNames = Seq("d"))
+      .select($"d".getField("a").as("d.os.a"))
+      .analyze
+    comparePlans(optimized, expected)
+  }
+
   test("A FileType field read in a struct that a generator produces pushes the FILE") {
     val docs = AttributeReference("docs", ArrayType(StructType(Seq(
       StructField("name", StringType),
