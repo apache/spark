@@ -3237,8 +3237,20 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
       if fields.forall(_.deterministic) && canPushThroughCondition(grandChild, condition) =>
       // All of the aliases in the projection
       val aliasMap = getAliasMap(project)
-      if (!SQLConf.get.avoidDoubleFilterEval) {
-        // If the user is ok with double evaluation of projections short circuit
+      // Inlining a correlated scalar subquery into another one's join condition would
+      // leave it there when RewriteCorrelatedScalarSubquery rewrites the enclosing subquery.
+      def wouldNestScalarSubqueries(cond: Expression): Boolean = {
+        cond.containsPattern(SCALAR_SUBQUERY) && cond.exists {
+          case s: ScalarSubquery =>
+            s.references.exists { a =>
+              aliasMap.get(a).exists(ScalarSubquery.hasCorrelatedScalarSubquery)
+            }
+          case _ => false
+        }
+      }
+
+      val avoidDoubleEval = conf.avoidDoubleFilterEval
+      if (!avoidDoubleEval && !wouldNestScalarSubqueries(condition)) {
         project.copy(child = Filter(replaceAlias(condition, aliasMap), grandChild))
       } else {
         // Break up the filter into its respective components by &&s.
@@ -3262,7 +3274,9 @@ object PushPredicateThroughNonJoin extends Rule[LogicalPlan] with PredicateHelpe
         // so it is not evaluated on rows the components before it would have filtered out.
         val (cheapWithUsed, expensiveWithUsed) = splitPushable(
           originalAndRewrittenConditionsWithUsedAlias)(
-          canPush = { case (_, used, _) => isCheap(used) },
+          canPush = { case (cond, used, _) =>
+            (!avoidDoubleEval || isCheap(used)) && !wouldNestScalarSubqueries(cond)
+          },
           throwable = { case (_, _, replaced) => replaced.throwable })
         // Short circuit if we do not have any cheap filters return the original filter as is.
         if (cheapWithUsed.isEmpty) {

@@ -2520,6 +2520,48 @@ class SubquerySuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-62283: filter on a scalar subquery correlated on a projected scalar subquery") {
+    val query =
+      """
+        |SELECT k, s FROM (
+        |  SELECT k, (SELECT sum(v) FROM VALUES (1), (1) a(v) WHERE v = o.k) AS s
+        |  FROM VALUES (1), (2) o(k)
+        |) d
+        |WHERE (SELECT count(*) FROM VALUES (2) b(w) WHERE w = d.s) > 0
+        |""".stripMargin
+    Seq(true, false).foreach { avoidDoubleEval =>
+      withSQLConf(SQLConf.AVOID_DOUBLE_FILTER_EVAL.key -> avoidDoubleEval.toString) {
+        checkAnswer(sql(query), Row(1, 2L))
+      }
+    }
+  }
+
+  test("SPARK-62283: a correlated count over empty input still supplies zero to the filter") {
+    // Both counts over w are zero, so the second count matches the one row with a = 0.
+    checkAnswer(
+      sql("""
+        |WITH v(a, b) AS (VALUES (0, CAST(NULL AS INT)), (1, 2)),
+        |     w AS (SELECT a FROM VALUES (9) t(a) WHERE a < 0)
+        |SELECT a, n FROM (
+        |  SELECT a, (SELECT count(*) FROM w WHERE w.a = t.b) AS n FROM v t
+        |) x
+        |WHERE a = (SELECT count(*) FROM v y WHERE y.a = x.n)
+        |""".stripMargin),
+      Row(1, 0L))
+  }
+
+  test("SPARK-62472: filter correlated on the result of a non-equi scalar subquery") {
+    withSQLConf(SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true") {
+      checkAnswer(
+        sql("""
+          |WITH t(g, s) AS (VALUES ('a', 1D), ('b', 2D), ('c', 2D)),
+          |     t1 AS (SELECT g, (SELECT count(*) FROM t i WHERE i.s != o.s) AS v FROM t o)
+          |SELECT g, v FROM t1 o WHERE o.v = (SELECT sum(i.v) FROM t1 i WHERE i.v = o.v)
+          |""".stripMargin),
+        Row("a", 2L))
+    }
+  }
+
   test("SPARK-39672: Fix removing project before filter with correlated subquery") {
     withTempView("v1", "v2") {
       Seq((1, 2, 3), (4, 5, 6)).toDF("a", "b", "c").createTempView("v1")
