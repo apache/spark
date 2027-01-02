@@ -71,7 +71,7 @@ In detail, resolution of identifiers to a specific reference follows these rules
 
              If the field cannot be matched, raise a FIELD_NOT_FOUND error.
 
-             If there is more than one field, raise an AMBIGUOUS_COLUMN_OR_FIELD error.
+             If there is more than one field, raise an AMBIGUOUS_REFERENCE_TO_FIELDS error.
 
            - **`ARRAY`** of **`STRUCT`**: Match the field of the array elements, as for a `STRUCT`.
 
@@ -92,7 +92,7 @@ In detail, resolution of identifiers to a specific reference follows these rules
 
    If there is more than one such match, raise an AMBIGUOUS_LATERAL_COLUMN_ALIAS error.
 
-   Match each remaining identifier as a field or a map key, and raise FIELD_NOT_FOUND or AMBIGUOUS_COLUMN_OR_FIELD error if they cannot be matched.
+   Match each remaining identifier as a field or a map key, and raise FIELD_NOT_FOUND or AMBIGUOUS_REFERENCE_TO_FIELDS error if they cannot be matched.
 
 1. **Correlation**
 
