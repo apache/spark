@@ -819,6 +819,181 @@ class DataFrameTestsMixin:
         cnts = [df.count() for i in range(10)]
         self.assertEqual(1, len(set(cnts)))
 
+    def test_sample_method_arguments(self):
+        # SPARK-56503: the sample method is validated when sample() is called.
+        df = self.spark.range(10)
+        with self.assertRaises(PySparkTypeError) as pe:
+            df.sample(fraction=0.5, sampleMethod=1)
+        self.check_error(
+            exception=pe.exception,
+            errorClass="NOT_EXPECTED_TYPE",
+            messageParameters={
+                "expected_type": "str",
+                "arg_name": "sampleMethod",
+                "arg_type": "int",
+            },
+        )
+
+        for method in ["row", "block", "percent", "", " system"]:
+            with self.assertRaises(AnalysisException) as pe:
+                df.sample(fraction=0.5, sampleMethod=method)
+            self.check_error(
+                exception=pe.exception,
+                errorClass="UNSUPPORTED_SAMPLE_METHOD",
+                messageParameters={"method": method, "supported": "'bernoulli', 'system'"},
+            )
+
+        # Like SQL TABLESAMPLE, neither sample method samples with replacement.
+        for method in ["system", "bernoulli", "SYSTEM"]:
+            with self.assertRaises(PySparkValueError) as pe:
+                df.sample(True, 0.5, sampleMethod=method)
+            self.check_error(
+                exception=pe.exception,
+                errorClass="CANNOT_SET_TOGETHER",
+                messageParameters={"arg_list": "sampleMethod and withReplacement=True"},
+            )
+
+        # Like SQL TABLESAMPLE SYSTEM, which does not support REPEATABLE, SYSTEM takes no seed.
+        for sample in [
+            lambda: df.sample(fraction=0.5, seed=3, sampleMethod="system"),
+            lambda: df.sample(False, 0.5, 3, sampleMethod="system"),
+            lambda: df.sample(0.5, 3, sampleMethod="System"),
+            # Checked before the seed is converted.
+            lambda: df.sample(0.5, "bad", sampleMethod="system"),
+        ]:
+            with self.assertRaises(PySparkValueError) as pe:
+                sample()
+            self.check_error(
+                exception=pe.exception,
+                errorClass="CANNOT_SET_TOGETHER",
+                messageParameters={"arg_list": "sampleMethod='system' and seed"},
+            )
+
+        # The existing argument checks still apply.
+        with self.assertRaises(PySparkTypeError):
+            df.sample(sampleMethod="system")
+
+        # The sample method is keyword-only: positionally, it is passed as the seed.
+        for method in ["system", "Bernoulli"]:
+            with self.assertRaises(PySparkTypeError) as pe:
+                df.sample(0.5, method)
+            self.check_error(
+                exception=pe.exception,
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={"expected_type": "int", "arg_name": "seed", "arg_type": "str"},
+            )
+        # A seed given as a numeric string keeps working.
+        self.assertEqual(df.sample(0.5, "3").collect(), df.sample(0.5, 3).collect())
+
+    def test_sample_method_bernoulli(self):
+        # SPARK-56503: the BERNOULLI sample method is the same as not passing one.
+        df = self.spark.range(0, 100, 1, 1)
+        expected = df.sample(fraction=0.5, seed=3).collect()
+        for method in ["bernoulli", "BERNOULLI", "Bernoulli"]:
+            self.assertEqual(
+                df.sample(fraction=0.5, seed=3, sampleMethod=method).collect(), expected
+            )
+            self.assertEqual(df.sample(0.5, 3, sampleMethod=method).collect(), expected)
+            self.assertEqual(df.sample(False, 0.5, 3, sampleMethod=method).collect(), expected)
+        self.assertEqual(df.sample(fraction=1.0, sampleMethod="bernoulli").count(), 100)
+        self.assertEqual(df.sample(0.0, sampleMethod="bernoulli").count(), 0)
+        # The seed is generated when sample() is called, like for sample(fraction).
+        sampled = df.sample(0.5, sampleMethod="bernoulli")
+        self.assertEqual(len({sampled.count() for _ in range(5)}), 1)
+
+    def test_sample_method_system_without_table(self):
+        # SPARK-56503: like SQL TABLESAMPLE SYSTEM, a SYSTEM sample must apply directly to a table
+        # whose data source supports block sampling, as it cannot fall back to row sampling.
+        for df in [self.spark.range(10), self.spark.createDataFrame([(1, "a")], ["id", "v"])]:
+            with self.assertRaises(AnalysisException) as pe:
+                df.sample(0.5, sampleMethod="system").collect()
+            self.check_error(
+                exception=pe.exception,
+                errorClass="UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM_NO_SCAN",
+                messageParameters={},
+            )
+
+    def test_sample_method_system(self):
+        # SPARK-56503: SYSTEM samples of a DataSource V2 table that supports block sampling.
+        filename_pattern = (
+            "sql/catalyst/target/scala-*/test-classes/org/apache/spark/sql/connector/catalog/"
+            "InMemoryTableWithTableSampleCatalog.class"
+        )
+        if not bool(glob.glob(os.path.join(SPARK_HOME, filename_pattern))):
+            raise unittest.SkipTest(
+                "org.apache.spark.sql.connector.catalog.InMemoryTableWithTableSampleCatalog "
+                "is not available. Will skip the related tests"
+            )
+
+        def explain(df):
+            with io.StringIO() as buf, redirect_stdout(buf):
+                df.explain()
+                return buf.getvalue()
+
+        tbl = "testsample.ns.sample_tbl"
+        with self.sql_conf(
+            {
+                "spark.sql.catalog.testsample": (
+                    "org.apache.spark.sql.connector.catalog.InMemoryTableWithTableSampleCatalog"
+                )
+            }
+        ):
+            with self.table(tbl):
+                # 4 partitions (input splits) of 3 rows each, to observe block sampling.
+                self.spark.sql(f"CREATE TABLE {tbl} (id bigint, part int) PARTITIONED BY (part)")
+                self.spark.range(12).selectExpr("id", "CAST(id % 4 AS INT) AS part").writeTo(
+                    tbl
+                ).append()
+
+                sampled = self.spark.table(tbl).sample(0.5, sampleMethod="system")
+                self.assertIn("SYSTEM SAMPLE (50.0) false SEED(", explain(sampled))
+                rows = sampled.collect()
+                # Every partition is either complete or absent.
+                for part in {r.part for r in rows}:
+                    self.assertEqual(
+                        {r.id for r in rows if r.part == part},
+                        {i for i in range(12) if i % 4 == part},
+                    )
+                # The seed is generated when sample() is called, so every execution of the
+                # DataFrame, and of the DataFrames derived from it, reads the same blocks.
+                self.assertEqual(sorted(sampled.collect()), sorted(rows))
+                self.assertEqual(sampled.count(), len(rows))
+                self.assertEqual(
+                    sampled.where("id >= 6").count(), len([r for r in rows if r.id >= 6])
+                )
+
+                for method in ["system", "SYSTEM", "System"]:
+                    self.assertEqual(
+                        self.spark.table(tbl).sample(1.0, sampleMethod=method).count(), 12
+                    )
+                self.assertEqual(
+                    self.spark.table(tbl).sample(fraction=0.0, sampleMethod="system").count(), 0
+                )
+                self.assertIn(
+                    "BERNOULLI SAMPLE (50.0) false SEED(",
+                    explain(self.spark.table(tbl).sample(0.5, sampleMethod="bernoulli")),
+                )
+
+                # SYSTEM samples compose with projections, filters, joins and aggregates.
+                left = self.spark.table(tbl).select("id").sample(1.0, sampleMethod="system")
+                right = self.spark.table(tbl).sample(1.0, sampleMethod="system")
+                self.assertEqual(left.join(right, "id").count(), 12)
+                self.assertEqual(
+                    right.where("part = 1").groupBy("part").count().collect(),
+                    [Row(part=1, count=3)],
+                )
+
+                # A filter below the sample leaves no table scan to sample blocks of.
+                with self.assertRaises(AnalysisException) as pe:
+                    self.spark.table(tbl).where("id > 1").sample(
+                        0.5, sampleMethod="system"
+                    ).collect()
+                self.check_error(
+                    exception=pe.exception,
+                    errorClass="UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM_NO_SCAN",
+                    messageParameters={},
+                )
+
     def test_random_split_int_weights(self):
         # SPARK-62073: int weights, including ones that Py4J sends as a java.lang.Long, and a mix
         # of int and float weights split the rows like the equal float weights.

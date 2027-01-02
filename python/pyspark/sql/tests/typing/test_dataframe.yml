@@ -34,12 +34,16 @@
 
     df.sample(withReplacement=False)
 
+    df.sample(0.5, sampleMethod="system")
+    df.sample(fraction=0.5, sampleMethod="bernoulli")
+    df.sample(False, 0.5, sampleMethod="system")
+
   out: |
     main:16: error: No overload variant of "sample" of "DataFrame" matches argument type "bool"  [call-overload]
     main:16: note: Possible overload variants:
-    main:16: note:     def sample(self, *, withReplacement: bool | None = ..., fraction: float, seed: int | None = ...) -> DataFrame
-    main:16: note:     def sample(self, float, int | None = ..., /) -> DataFrame
-    main:16: note:     def sample(self, withReplacement: bool | None, fraction: float, seed: int | None = ...) -> DataFrame
+    main:16: note:     def sample(self, *, withReplacement: bool | None = ..., fraction: float, seed: int | None = ..., sampleMethod: str | None = ...) -> DataFrame
+    main:16: note:     def sample(self, float, int | None = ..., /, *, sampleMethod: str | None = ...) -> DataFrame
+    main:16: note:     def sample(self, withReplacement: bool | None, fraction: float, seed: int | None = ..., *, sampleMethod: str | None = ...) -> DataFrame
 
 
 - case: selectColumns

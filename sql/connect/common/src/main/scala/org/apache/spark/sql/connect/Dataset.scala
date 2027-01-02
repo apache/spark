@@ -36,11 +36,12 @@ import org.apache.spark.sql.catalyst.ScalaReflection
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoder
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders._
 import org.apache.spark.sql.catalyst.expressions.OrderUtils
-import org.apache.spark.sql.catalyst.plans.NearestByJoinValidation
+import org.apache.spark.sql.catalyst.plans.{NearestByJoinValidation, SampleMethodValidation}
 import org.apache.spark.sql.connect.ColumnNodeToProtoConverter.{toExpr, toLiteral, toTypedExpr}
 import org.apache.spark.sql.connect.ConnectConversions._
 import org.apache.spark.sql.connect.client.SparkResult
 import org.apache.spark.sql.connect.common.{DataTypeProtoConverter, StorageLevelProtoConverter}
+import org.apache.spark.sql.errors.CompilationErrors
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
 import org.apache.spark.sql.execution.QueryExecution
 import org.apache.spark.sql.expressions.SparkUserDefinedFunction
@@ -842,6 +843,42 @@ class Dataset[T] private[sql] (
         .setLowerBound(0.0d)
         .setUpperBound(fraction)
         .setSeed(seed)
+    }
+  }
+
+  /** @inheritdoc */
+  def sample(fraction: Double, sampleMethod: String): Dataset[T] = {
+    toSampleMethod(sampleMethod) match {
+      case proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM =>
+        sparkSession.newDataset(agnosticEncoder) { builder =>
+          builder.getSampleBuilder
+            .setInput(plan.getRoot)
+            .setWithReplacement(false)
+            .setLowerBound(0.0d)
+            .setUpperBound(fraction)
+            // Like the other samples of this client, set the seed here so that every execution
+            // of this Dataset picks the same sample (SPARK-48184). Like the seed Spark generates
+            // for a pushed-down sample, it is non-negative (SPARK-56573).
+            .setSeed(SparkClassUtils.random.nextLong() & Long.MaxValue)
+            .setSampleMethod(proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM)
+        }
+      case _ =>
+        // Leave the sample method unset for BERNOULLI, so the plan is the same as the one of
+        // `sample(fraction)` and also runs on servers that predate the sample method.
+        sample(fraction)
+    }
+  }
+
+  private def toSampleMethod(name: String): proto.Sample.SampleMethod = {
+    Option(name).map(_.toLowerCase(util.Locale.ROOT)) match {
+      case Some(SampleMethodValidation.Bernoulli) =>
+        proto.Sample.SampleMethod.SAMPLE_METHOD_BERNOULLI
+      case Some(SampleMethodValidation.System) =>
+        proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM
+      case _ =>
+        throw CompilationErrors.unsupportedSampleMethodError(
+          String.valueOf(name),
+          SampleMethodValidation.SupportedSampleMethods)
     }
   }
 

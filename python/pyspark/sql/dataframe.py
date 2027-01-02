@@ -2210,11 +2210,23 @@ class DataFrame:
 
     @overload
     def sample(
-        self, *, withReplacement: Optional[bool] = None, fraction: float, seed: Optional[int] = ...
+        self,
+        *,
+        withReplacement: Optional[bool] = None,
+        fraction: float,
+        seed: Optional[int] = ...,
+        sampleMethod: Optional[str] = ...,
     ) -> "DataFrame": ...
 
     @overload
-    def sample(self, withReplacement: float, fraction: Optional[int] = ..., /) -> "DataFrame": ...
+    def sample(
+        self,
+        withReplacement: float,
+        fraction: Optional[int] = ...,
+        /,
+        *,
+        sampleMethod: Optional[str] = ...,
+    ) -> "DataFrame": ...
 
     @overload
     def sample(
@@ -2222,6 +2234,8 @@ class DataFrame:
         withReplacement: Optional[bool],
         fraction: float,
         seed: Optional[int] = ...,
+        *,
+        sampleMethod: Optional[str] = ...,
     ) -> "DataFrame": ...
 
     @dispatch_df_method
@@ -2230,6 +2244,8 @@ class DataFrame:
         withReplacement: Optional[Union[float, bool]] = None,
         fraction: Optional[Union[int, float]] = None,
         seed: Optional[int] = None,
+        *,
+        sampleMethod: Optional[str] = None,
     ) -> "DataFrame":
         """Returns a sampled subset of this :class:`DataFrame`.
 
@@ -2246,6 +2262,22 @@ class DataFrame:
             Fraction of rows to generate, range [0.0, 1.0].
         seed : int, optional
             Seed for sampling (default a random seed).
+        sampleMethod : str, optional
+            The sample method, the DataFrame equivalent of SQL ``TABLESAMPLE <method>``.
+            Case-insensitive. The sample methods are the ones ANSI SQL defines:
+
+            * ``bernoulli``: each row is selected independently with probability
+              ``fraction``. This is the same as not setting ``sampleMethod``.
+            * ``system``: whole blocks of data (for example, file splits) are selected, each
+              with probability ``fraction``, so the data source can skip reading the blocks
+              it leaves out. This must apply directly to a table of a DataSource V2 source that
+              supports block sampling, optionally through column selections; otherwise, the
+              query fails when it runs. Like SQL ``TABLESAMPLE SYSTEM``, it does not take a
+              ``seed`` and the data source decides which blocks it returns.
+
+            Neither sample method samples with replacement.
+
+            .. versionadded:: 4.5.0
 
         Returns
         -------
@@ -2257,7 +2289,7 @@ class DataFrame:
         This is not guaranteed to provide exactly the fraction specified of the total
         count of the given :class:`DataFrame`.
 
-        `fraction` is required and, `withReplacement` and `seed` are optional.
+        `fraction` is required and, `withReplacement`, `seed` and `sampleMethod` are optional.
 
         Examples
         --------
@@ -2274,6 +2306,17 @@ class DataFrame:
         10
         >>> df.sample(False, fraction=1.0).count()
         10
+
+        The ``bernoulli`` sample method is the default one.
+
+        >>> df.sample(fraction=0.5, seed=3, sampleMethod="bernoulli").count()
+        4
+
+        Block sampling of a table whose data source supports it.
+
+        >>> spark.table("catalog.db.events").sample(
+        ...     fraction=0.1, sampleMethod="system") # doctest: +SKIP
+        DataFrame[...]
         """
         ...
 
@@ -2317,6 +2360,69 @@ class DataFrame:
                     "arg_type": ", ".join(argtypes),
                 },
             )
+
+    def _prepare_sample_method(
+        self,
+        sampleMethod: Optional[str],
+        withReplacement: Optional[Union[float, bool]],
+        fraction: Optional[Union[int, float]],
+        seed: Optional[int],
+    ) -> Optional[str]:
+        """
+        Validates the ``sampleMethod`` argument of :meth:`sample` against its other arguments.
+        Returns ``"system"`` for a SYSTEM sample, and ``None`` for a BERNOULLI one, which has the
+        same plan as a sample without a sample method.
+        """
+        from pyspark.errors import AnalysisException, PySparkTypeError, PySparkValueError
+
+        if sampleMethod is None:
+            # Unlike Scala's `sample(fraction, sampleMethod)`, `sample(0.5, "system")` passes the
+            # sample method as the seed, which is an int.
+            if (
+                isinstance(withReplacement, float)
+                and isinstance(fraction, str)
+                and fraction.lower() in ("bernoulli", "system")
+            ):
+                raise PySparkTypeError(
+                    errorClass="NOT_EXPECTED_TYPE",
+                    messageParameters={
+                        "expected_type": "int",
+                        "arg_name": "seed",
+                        "arg_type": "str",
+                    },
+                )
+            return None
+        if not isinstance(sampleMethod, str):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "expected_type": "str",
+                    "arg_name": "sampleMethod",
+                    "arg_type": type(sampleMethod).__name__,
+                },
+            )
+        method = sampleMethod.lower()
+        if method not in ("bernoulli", "system"):
+            raise AnalysisException(
+                errorClass="UNSUPPORTED_SAMPLE_METHOD",
+                messageParameters={"method": sampleMethod, "supported": "'bernoulli', 'system'"},
+            )
+        # Like SQL TABLESAMPLE, neither sample method samples with replacement.
+        if withReplacement is True:
+            raise PySparkValueError(
+                errorClass="CANNOT_SET_TOGETHER",
+                messageParameters={"arg_list": "sampleMethod and withReplacement=True"},
+            )
+        if method == "bernoulli":
+            return None
+        # Like SQL TABLESAMPLE SYSTEM, which does not support REPEATABLE, SYSTEM takes no seed.
+        # `sample(0.5, 3)` passes the seed as `fraction`.
+        if seed is not None or (isinstance(withReplacement, float) and fraction is not None):
+            raise PySparkValueError(
+                errorClass="CANNOT_SET_TOGETHER",
+                messageParameters={"arg_list": "sampleMethod='system' and seed"},
+            )
+        return method
 
     @dispatch_df_method
     def sampleBy(

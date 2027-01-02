@@ -32,6 +32,7 @@ import org.junit.jupiter.api.*;
 
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
+import org.apache.spark.sql.AnalysisException;
 import org.apache.spark.sql.Column;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Encoders;
@@ -600,5 +601,21 @@ public class JavaDataFrameSuite {
     Integer[] got = transformed.collectAsList().toArray(new Integer[0]);
     Arrays.sort(got);
     Assertions.assertArrayEquals(expected, got);
+  }
+
+  @Test
+  public void testSampleWithSampleMethod() {
+    // SPARK-56503 - the sample method overload is callable from Java
+    Dataset<Row> df = spark.range(10).toDF();
+    Assertions.assertEquals(10L, df.sample(1.0, "bernoulli").count());
+    Assertions.assertEquals(0L, df.sample(0.0, "BERNOULLI").count());
+    AnalysisException unsupported =
+      Assertions.assertThrows(AnalysisException.class, () -> df.sample(0.5, "row"));
+    Assertions.assertEquals("UNSUPPORTED_SAMPLE_METHOD", unsupported.getCondition());
+    // SYSTEM sampling needs a table whose data source supports block sampling.
+    AnalysisException noScan = Assertions.assertThrows(
+      AnalysisException.class, () -> df.sample(0.5, "system").collectAsList());
+    Assertions.assertEquals(
+      "UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM_NO_SCAN", noScan.getCondition());
   }
 }

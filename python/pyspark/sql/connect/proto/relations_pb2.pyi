@@ -2317,12 +2317,35 @@ class Sample(google.protobuf.message.Message):
 
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
 
+    class _SampleMethod:
+        ValueType = typing.NewType("ValueType", builtins.int)
+        V: typing_extensions.TypeAlias = ValueType
+
+    class _SampleMethodEnumTypeWrapper(
+        google.protobuf.internal.enum_type_wrapper._EnumTypeWrapper[Sample._SampleMethod.ValueType],
+        builtins.type,
+    ):  # noqa: F821
+        DESCRIPTOR: google.protobuf.descriptor.EnumDescriptor
+        SAMPLE_METHOD_UNSPECIFIED: Sample._SampleMethod.ValueType  # 0
+        SAMPLE_METHOD_BERNOULLI: Sample._SampleMethod.ValueType  # 1
+        """Row-level sampling: each row is selected independently."""
+        SAMPLE_METHOD_SYSTEM: Sample._SampleMethod.ValueType  # 2
+        """Block-level sampling: whole blocks of data are selected, by the data source."""
+
+    class SampleMethod(_SampleMethod, metaclass=_SampleMethodEnumTypeWrapper): ...
+    SAMPLE_METHOD_UNSPECIFIED: Sample.SampleMethod.ValueType  # 0
+    SAMPLE_METHOD_BERNOULLI: Sample.SampleMethod.ValueType  # 1
+    """Row-level sampling: each row is selected independently."""
+    SAMPLE_METHOD_SYSTEM: Sample.SampleMethod.ValueType  # 2
+    """Block-level sampling: whole blocks of data are selected, by the data source."""
+
     INPUT_FIELD_NUMBER: builtins.int
     LOWER_BOUND_FIELD_NUMBER: builtins.int
     UPPER_BOUND_FIELD_NUMBER: builtins.int
     WITH_REPLACEMENT_FIELD_NUMBER: builtins.int
     SEED_FIELD_NUMBER: builtins.int
     DETERMINISTIC_ORDER_FIELD_NUMBER: builtins.int
+    SAMPLE_METHOD_FIELD_NUMBER: builtins.int
     @property
     def input(self) -> global___Relation:
         """(Required) Input relation for a Sample."""
@@ -2342,6 +2365,13 @@ class Sample(google.protobuf.message.Message):
     This flag is true when invoking `dataframe.randomSplit` to randomly splits DataFrame with the
     provided weights. Otherwise, it is false.
     """
+    sample_method: global___Sample.SampleMethod.ValueType
+    """(Optional) The sample method, as in SQL `TABLESAMPLE <method>`. Unset means BERNOULLI.
+
+    Clients set it only for SYSTEM, so the plans of other samples are unchanged and still run
+    on servers that predate this field. A server that predates it ignores it and runs a SYSTEM
+    sample as a BERNOULLI one.
+    """
     def __init__(
         self,
         *,
@@ -2351,6 +2381,7 @@ class Sample(google.protobuf.message.Message):
         with_replacement: builtins.bool | None = ...,
         seed: builtins.int | None = ...,
         deterministic_order: builtins.bool = ...,
+        sample_method: global___Sample.SampleMethod.ValueType = ...,
     ) -> None: ...
     def HasField(
         self,
@@ -2380,6 +2411,8 @@ class Sample(google.protobuf.message.Message):
             b"input",
             "lower_bound",
             b"lower_bound",
+            "sample_method",
+            b"sample_method",
             "seed",
             b"seed",
             "upper_bound",

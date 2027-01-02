@@ -855,7 +855,10 @@ class DataFrame(ParentDataFrame):
         withReplacement: Optional[Union[float, bool]] = None,
         fraction: Optional[Union[int, float]] = None,
         seed: Optional[int] = None,
+        *,
+        sampleMethod: Optional[str] = None,
     ) -> ParentDataFrame:
+        _m = self._prepare_sample_method(sampleMethod, withReplacement, fraction, seed)
         _w, _f, _s = self._preapare_args_for_sample(withReplacement, fraction, seed)
         res = DataFrame(
             plan.Sample(
@@ -864,6 +867,7 @@ class DataFrame(ParentDataFrame):
                 upper_bound=_f,
                 with_replacement=_w,
                 seed=_s,
+                sample_method=_m,
             ),
             session=self._session,
         )

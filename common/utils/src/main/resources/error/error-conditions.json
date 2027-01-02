@@ -11721,6 +11721,12 @@
     ],
     "sqlState" : "0A000"
   },
+  "UNSUPPORTED_SAMPLE_METHOD" : {
+    "message" : [
+      "Unsupported sample method '<method>'. Supported sample methods: <supported>."
+    ],
+    "sqlState" : "0A000"
+  },
   "UNSUPPORTED_SAVE_MODE" : {
     "message" : [
       "The save mode <saveMode> is not supported for:"

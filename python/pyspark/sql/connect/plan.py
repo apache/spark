@@ -944,13 +944,16 @@ class Sample(LogicalPlan):
         with_replacement: bool,
         seed: int,
         deterministic_order: bool = False,
+        sample_method: Optional[str] = None,
     ) -> None:
         super().__init__(child)
+        assert sample_method in (None, "system")
         self.lower_bound = lower_bound
         self.upper_bound = upper_bound
         self.with_replacement = with_replacement
         self.seed = seed
         self.deterministic_order = deterministic_order
+        self.sample_method = sample_method
 
     def plan(self, session: "SparkConnectClient") -> proto.Relation:
         assert self._child is not None
@@ -961,6 +964,10 @@ class Sample(LogicalPlan):
         plan.sample.with_replacement = self.with_replacement
         plan.sample.seed = self.seed
         plan.sample.deterministic_order = self.deterministic_order
+        # Leave the sample method unset for BERNOULLI, so the plan also runs on servers that
+        # predate the sample method.
+        if self.sample_method == "system":
+            plan.sample.sample_method = proto.Sample.SampleMethod.SAMPLE_METHOD_SYSTEM
         return plan
 
 

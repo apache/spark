@@ -799,6 +799,14 @@ private[v2] trait V2JDBCTest
         spark.range(10).select($"id" * 2, $"id" * 2 + 1).write.insertInto(s"$catalogName.new_table")
 
         val (tableOptions, partitionInfo) = getTableOptions("new_table", partitioningEnabled)
+        // The DataFrame API counterpart of `$catalogName.new_table $tableOptions`
+        def readTable(): DataFrame = partitionInfo.foldLeft(spark.read) { (reader, info) =>
+          reader
+            .option("numPartitions", info.numPartitions)
+            .option("lowerBound", info.lowerBound)
+            .option("upperBound", info.upperBound)
+            .option("partitionColumn", info.partitionColumn)
+        }.table(s"$catalogName.new_table")
         // sample push down + column pruning
         val df1 = sql(s"SELECT col1 FROM $catalogName.new_table $tableOptions " +
           s"TABLESAMPLE (BUCKET 6 OUT OF 10) REPEATABLE (12345)")
@@ -899,7 +907,53 @@ private[v2] trait V2JDBCTest
             multiplePartitionAdditionalCheck(df1, partitionInfo)
           }
           assert(df10.collect().length <= 10)
+
+          // SYSTEM sampling pushdown through the DataFrame API
+          val df11 = readTable().sample(0.5, "system")
+          checkSamplePushed(df11)
+          if (partitioningEnabled) {
+            multiplePartitionAdditionalCheck(df11, partitionInfo)
+          }
+          assert(df11.collect().length <= 10)
+
+          // DataFrame SYSTEM sampling + column pruning + filter and limit above the sample
+          val df12 = readTable().select("col1").sample(0.5, "system").where($"col1" > 0).limit(2)
+          checkSamplePushed(df12)
+          checkColumnPruned(df12, "col1")
+          assert(df12.collect().length <= 2)
+
+          // The database applies the pushed SYSTEM sample: a 0% sample returns no rows, and a
+          // 100% sample returns all of them
+          val df12Empty = readTable().sample(0.0, "system")
+          checkSamplePushed(df12Empty)
+          assert(df12Empty.collect().isEmpty)
+          val df12All = readTable().sample(1.0, "system")
+          checkSamplePushed(df12All)
+          assert(df12All.collect().length == 10)
+
+          // A filter below the SYSTEM sample leaves no table scan to sample blocks of
+          checkError(
+            exception = intercept[AnalysisException] {
+              spark.read.table(s"$catalogName.new_table").where($"col1" > 1)
+                .sample(0.5, "system").collect()
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM_NO_SCAN")
+        } else {
+          // A dialect that compiles BERNOULLI but not SYSTEM samples
+          checkError(
+            exception = intercept[AnalysisException] {
+              spark.read.table(s"$catalogName.new_table").sample(0.5, "system").collect()
+            },
+            condition = "UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM")
         }
+
+        // BERNOULLI sampling pushdown through the DataFrame API, the same as sample(fraction)
+        val df13 = readTable().sample(0.5, "bernoulli")
+        checkSamplePushed(df13)
+        if (partitioningEnabled) {
+          multiplePartitionAdditionalCheck(df13, partitionInfo)
+        }
+        assert(df13.collect().length <= 10)
       }
     }
   }

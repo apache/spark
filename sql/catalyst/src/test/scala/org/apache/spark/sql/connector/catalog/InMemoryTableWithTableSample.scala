@@ -106,20 +106,20 @@ class InMemoryTableWithTableSample(
     override def build: Scan = {
       val allPartitions = data.map(_.asInstanceOf[InputPartition]).toImmutableArraySeq
       val filteredPartitions = if (samplePushed && sampleMethod == SampleMethod.SYSTEM) {
-        // SYSTEM sampling: include/skip entire splits based on hash of index + seed
+        // SYSTEM sampling: include/skip entire splits based on a hash of index + seed, mixed
+        // so that the splits of one sample are selected independently of each other.
         allPartitions.zipWithIndex.filter { case (_, idx) =>
-          val hash = ((idx.toLong * 31 + sampleSeed) & Long.MaxValue).toDouble / Long.MaxValue
-          hash < sampleFraction
+          new java.util.SplittableRandom(sampleSeed + idx).nextDouble() < sampleFraction
         }.map(_._1)
       } else {
         allPartitions
       }
       if (samplePushed) {
         new InMemoryBatchScanWithSample(
-          filteredPartitions, schema, tableSchema, options,
+          filteredPartitions, prunedSchema, tableSchema, options,
           sampleFraction, sampleSeed, sampleMethod, sampleWithReplacement)
       } else {
-        InMemoryBatchScan(filteredPartitions, schema, tableSchema, options)
+        InMemoryBatchScan(filteredPartitions, prunedSchema, tableSchema, options)
       }
     }
 

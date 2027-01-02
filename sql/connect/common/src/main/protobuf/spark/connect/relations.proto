@@ -585,6 +585,21 @@ message Sample {
   // This flag is true when invoking `dataframe.randomSplit` to randomly splits DataFrame with the
   // provided weights. Otherwise, it is false.
   bool deterministic_order = 6;
+
+  // (Optional) The sample method, as in SQL `TABLESAMPLE <method>`. Unset means BERNOULLI.
+  //
+  // Clients set it only for SYSTEM, so the plans of other samples are unchanged and still run
+  // on servers that predate this field. A server that predates it ignores it and runs a SYSTEM
+  // sample as a BERNOULLI one.
+  SampleMethod sample_method = 7;
+
+  enum SampleMethod {
+    SAMPLE_METHOD_UNSPECIFIED = 0;
+    // Row-level sampling: each row is selected independently.
+    SAMPLE_METHOD_BERNOULLI = 1;
+    // Block-level sampling: whole blocks of data are selected, by the data source.
+    SAMPLE_METHOD_SYSTEM = 2;
+  }
 }
 
 // Relation of type [[Range]] that generates a sequence of integers.

@@ -742,6 +742,13 @@ class PlanGenerationTestSuite extends ConnectFunSuite with Logging {
     simple.sample(withReplacement = true, 0.23, 898L)
   }
 
+  test("sample fraction_system") {
+    // The client generates the seed of a SYSTEM sample, so pin it for a stable golden file.
+    val sampled = simple.sample(0.43, "system").plan.getRoot.toBuilder
+    sampled.getSampleBuilder.setSeed(9890823L)
+    session.newDataFrame(_.mergeFrom(sampled.build()))
+  }
+
   test("withColumn single") {
     simple.withColumn("z", fn.expr("a + 100"))
   }

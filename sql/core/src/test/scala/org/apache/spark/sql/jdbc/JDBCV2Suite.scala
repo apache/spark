@@ -33,7 +33,7 @@ import org.apache.spark.sql.{AnalysisException, DataFrame, ExplainSuiteHelper, R
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, IndexAlreadyExistsException, NoSuchIndexException}
 import org.apache.spark.sql.catalyst.expressions.BloomFilterMightContain
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalLimit, Offset, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, GlobalLimit, Join, LocalLimit, Offset, Sample, Sort}
 import org.apache.spark.sql.connector.{IntegralAverage, NondeterministicIntegralAverage, StrLen}
 import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalog}
 import org.apache.spark.sql.connector.catalog.functions.{ScalarFunction, UnboundFunction}
@@ -399,6 +399,28 @@ class JDBCV2Suite extends SharedSparkSession with ExplainSuiteHelper {
       "PushedFilters: []",
       "PushedLimit: LIMIT 3")
     checkAnswer(df, Seq(Row("amy"), Row("alex"), Row("cathy")))
+  }
+
+  test("SPARK-56503: DataFrame sample methods with a dialect that does not support TABLESAMPLE") {
+    // H2Dialect compiles no TABLESAMPLE clause, so BERNOULLI falls back to the Sample node,
+    // and SYSTEM, which cannot fall back, fails like SQL TABLESAMPLE SYSTEM.
+    val bernoulli = spark.table("h2.test.employee").sample(1.0, "bernoulli")
+    assert(bernoulli.queryExecution.optimizedPlan.collect { case s: Sample => s }.nonEmpty)
+    assert(bernoulli.count() === 5)
+    Seq(
+      spark.table("h2.test.employee").sample(0.5, "system"),
+      sql("SELECT * FROM h2.test.employee TABLESAMPLE SYSTEM (50 PERCENT)")).foreach { df =>
+      checkError(
+        exception = intercept[AnalysisException](df.collect()),
+        condition = "UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM")
+    }
+    // The V1 JDBC source has no scan builder to push the sample into.
+    checkError(
+      exception = intercept[AnalysisException] {
+        spark.read.jdbc(url, "\"test\".\"employee\"", new Properties())
+          .sample(0.5, "system").collect()
+      },
+      condition = "UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM_NO_SCAN")
   }
 
   private def scanOf(df: DataFrame): DataSourceV2ScanRelation =

@@ -796,6 +796,68 @@ class ClientE2ETestSuite
     checkSample(datasets.get(3), 6.0 / 10.0, 1.0, 9L)
   }
 
+  test("SPARK-56503: Dataset sample with the SYSTEM sample method") {
+    val catalog = "testsample"
+    val table = s"$catalog.ns.sample_tbl"
+    spark.conf.set(
+      s"spark.sql.catalog.$catalog",
+      "org.apache.spark.sql.connector.catalog.InMemoryTableWithTableSampleCatalog")
+    try {
+      withTable(table) {
+        // 4 partitions (input splits) of 3 rows each, to observe block sampling.
+        spark.sql(s"CREATE TABLE $table (id bigint, part int) PARTITIONED BY (part)")
+        spark.range(12).selectExpr("id", "CAST(id % 4 AS INT) AS part").writeTo(table).append()
+
+        val sampled = spark.table(table).sample(0.5, "system")
+        assert(sampled.explainString("simple").contains("SYSTEM SAMPLE (50.0) false SEED("))
+        val rows = sampled.collect().toSeq
+        // Every partition is either complete or absent.
+        rows.groupBy(_.getInt(1)).foreach { case (part, partRows) =>
+          assert(partRows.map(_.getLong(0)).toSet === (0L until 12L).filter(_ % 4 == part).toSet)
+        }
+        // The client sets the seed of the sample, so every execution of the Dataset, and of the
+        // Datasets derived from it, reads the same blocks.
+        assert(sampled.collect().toSeq.sortBy(_.getLong(0)) === rows.sortBy(_.getLong(0)))
+        assert(sampled.count() === rows.length)
+        assert(sampled.where("id >= 6").count() === rows.count(_.getLong(0) >= 6))
+
+        assert(spark.table(table).sample(1.0, "SYSTEM").count() === 12)
+        assert(spark.table(table).sample(0.0, "system").isEmpty)
+        assert(
+          spark
+            .table(table)
+            .select("id")
+            .sample(1.0, "system")
+            .join(spark.table(table).sample(1.0, "System"), "id")
+            .count() === 12)
+        assert(
+          spark
+            .table(table)
+            .sample(0.5, "bernoulli")
+            .explainString("simple")
+            .contains("BERNOULLI SAMPLE (50.0) false SEED("))
+
+        // The server rejects SYSTEM samples that do not apply directly to a table that
+        // supports block sampling, like SQL TABLESAMPLE SYSTEM.
+        Seq(
+          spark.range(10).toDF().sample(0.5, "system"),
+          spark.table(table).where("id > 1").sample(0.5, "system")).foreach { df =>
+          val e = intercept[AnalysisException](df.collect())
+          assert(e.getCondition === "UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM_NO_SCAN")
+        }
+        withTable("testcat.no_sample_tbl") {
+          spark.sql("CREATE TABLE testcat.no_sample_tbl (id bigint)")
+          val e = intercept[AnalysisException] {
+            spark.table("testcat.no_sample_tbl").sample(0.5, "system").collect()
+          }
+          assert(e.getCondition === "UNSUPPORTED_FEATURE.TABLESAMPLE_SYSTEM")
+        }
+      }
+    } finally {
+      spark.conf.unset(s"spark.sql.catalog.$catalog")
+    }
+  }
+
   test("Dataset count") {
     assert(spark.range(10).count() === 10)
   }

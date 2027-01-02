@@ -19,7 +19,7 @@ package org.apache.spark.sql.connect.planner
 
 import scala.collection.mutable
 
-import com.google.protobuf.Descriptors.Descriptor
+import com.google.protobuf.Descriptors.{Descriptor, EnumDescriptor}
 import com.google.protobuf.Internal.EnumLite
 import com.google.protobuf.ProtocolMessageEnum
 
@@ -134,6 +134,18 @@ object InvalidInputErrors {
         "fullName" -> protoEnum.getDescriptorForType.getFullName,
         "name" -> protoEnum.name(),
         "number" -> protoEnum.getNumber.toString))
+
+  /**
+   * Like [[invalidEnum]], for an enum value this server does not know, e.g. one a newer client
+   * sends. Protobuf reads it as `UNRECOGNIZED`, which has no number, so it is passed here.
+   */
+  def unrecognizedEnum(descriptor: EnumDescriptor, number: Int): InvalidPlanInput =
+    InvalidPlanInput(
+      "CONNECT_INVALID_PLAN.INVALID_ENUM",
+      Map(
+        "fullName" -> descriptor.getFullName,
+        "name" -> "UNRECOGNIZED",
+        "number" -> number.toString))
 
   def invalidOneOfField(
       enumCase: Enum[_] with EnumLite,

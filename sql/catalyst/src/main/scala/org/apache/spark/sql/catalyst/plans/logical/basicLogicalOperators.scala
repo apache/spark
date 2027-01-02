@@ -2545,6 +2545,20 @@ object SampleMethod {
   case object Bernoulli extends SampleMethod
   /** System-level sampling (SYSTEM). Entire partitions/splits included or skipped. */
   case object System extends SampleMethod
+
+  /** @see [[SampleMethodValidation.SupportedSampleMethods]] */
+  val supported: Seq[String] = SampleMethodValidation.SupportedSampleMethods
+
+  /**
+   * Resolves a sample method from its name in the DataFrame API, e.g.
+   * `Dataset.sample(fraction, sampleMethod)`. Names are case-insensitive.
+   */
+  def apply(method: String): SampleMethod = Option(method).map(_.toLowerCase(Locale.ROOT)) match {
+    case Some(SampleMethodValidation.Bernoulli) => Bernoulli
+    case Some(SampleMethodValidation.System) => System
+    case _ =>
+      throw QueryCompilationErrors.unsupportedSampleMethodError(String.valueOf(method), supported)
+  }
 }
 
 object Sample {
@@ -2617,6 +2631,10 @@ case class Sample(
       fraction >= 0.0 - eps && fraction <= 1.0 + eps,
       s"Sampling fraction ($fraction) must be on interval [0, 1] without replacement")
   }
+  // Like ANSI SQL TABLESAMPLE SYSTEM, block sampling selects each block at most once.
+  require(
+    !(withReplacement && sampleMethod == SampleMethod.System),
+    "SYSTEM sampling does not support sampling with replacement")
 
   // when withReplacement is true, PoissonSampler is applied in SampleExec,
   // which may output more rows than child.
