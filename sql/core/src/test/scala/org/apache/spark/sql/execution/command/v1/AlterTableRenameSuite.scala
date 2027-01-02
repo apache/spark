@@ -18,7 +18,7 @@
 package org.apache.spark.sql.execution.command.v1
 
 import org.apache.spark.SparkRuntimeException
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.errors.QueryErrorsBase
 import org.apache.spark.sql.execution.command
 
@@ -88,4 +88,36 @@ trait AlterTableRenameSuiteBase extends command.AlterTableRenameSuiteBase with Q
  * The class contains tests for the `ALTER TABLE .. RENAME` command to check
  * V1 In-Memory table catalog.
  */
-class AlterTableRenameSuite extends AlterTableRenameSuiteBase with CommandSuiteBase
+class AlterTableRenameSuite extends AlterTableRenameSuiteBase with CommandSuiteBase {
+  test("SPARK-63548: partitions added by CREATE TABLE AS SELECT move with the table") {
+    withNamespaceAndTable("ns", "dst_tbl") { dst =>
+      val src = dst.replace("dst", "src")
+      sql(s"CREATE TABLE $src $defaultUsing PARTITIONED BY (p) AS SELECT 1 AS i, 'a' AS p")
+      sql(s"ALTER TABLE $src RENAME TO ns.dst_tbl")
+      checkAnswer(sql(s"SELECT i, p FROM $dst"), Row(1, "a"))
+    }
+  }
+
+  test("SPARK-63548: partitions with special characters move with the table") {
+    withNamespaceAndTable("ns", "dst_tbl") { dst =>
+      val src = dst.replace("dst", "src")
+      sql(s"CREATE TABLE $src (i INT, p STRING) $defaultUsing PARTITIONED BY (p)")
+      sql(s"INSERT INTO $src VALUES (1, '10:30'), (2, 'a b')")
+      sql(s"ALTER TABLE $src RENAME TO ns.dst_tbl")
+      checkAnswer(sql(s"SELECT i, p FROM $dst"), Seq(Row(1, "10:30"), Row(2, "a b")))
+    }
+  }
+
+  test("SPARK-63548: a partition outside of the table directory keeps its location") {
+    withNamespaceAndTable("ns", "dst_tbl") { dst =>
+      val src = dst.replace("dst", "src")
+      sql(s"CREATE TABLE $src (i INT, p STRING) $defaultUsing PARTITIONED BY (p)")
+      withTableDir(src) { (_, srcDir) =>
+        sql(s"ALTER TABLE $src ADD PARTITION (p = 'a') LOCATION '${srcDir}_other/p=a'")
+      }
+      sql(s"INSERT INTO $src PARTITION (p = 'a') SELECT 1")
+      sql(s"ALTER TABLE $src RENAME TO ns.dst_tbl")
+      checkAnswer(sql(s"SELECT i, p FROM $dst"), Row(1, "a"))
+    }
+  }
+}
