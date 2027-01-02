@@ -2495,6 +2495,11 @@ abstract class ParquetFilterSuite extends ParquetTest with SharedSparkSession {
       assert(parquetFilters.createFilter(sources.EqualTo(name, noon)).isDefined === pushed,
         s"$name, $readSchema")
     }
+    // The attributes of an OBJECT have a read type, as the fields of a STRUCT.
+    Seq(6 -> true, 3 -> false).foreach { case (precision, pushed) =>
+      val obj = SqlObjectType(Array(StructField("t", TimeType(precision))))
+      checkReadSchema(Some(new StructType().add("s", obj)), "s.t", pushed)
+    }
     // The read schema is resolved case-insensitively unless spark.sql.caseSensitive is true.
     checkReadSchema(Some(new StructType().add("T", TimeType(6))), "T", pushed = true)
     checkReadSchema(Some(new StructType().add("T", TimeType(3))), "T", pushed = false)

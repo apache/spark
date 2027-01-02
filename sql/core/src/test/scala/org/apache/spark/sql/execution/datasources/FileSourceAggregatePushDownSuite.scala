@@ -717,7 +717,7 @@ trait FileSourceAggregatePushDownSuite
     }
   }
 
-  private def checkPushedInfo(df: DataFrame, expectedPlanFragment: String): Unit = {
+  protected def checkPushedInfo(df: DataFrame, expectedPlanFragment: String): Unit = {
     df.queryExecution.optimizedPlan.collect {
       case _: DataSourceV2ScanRelation =>
         checkKeywordsExistsInExplain(df, expectedPlanFragment)
@@ -793,6 +793,24 @@ abstract class OrcAggregatePushDownSuite extends OrcTest with FileSourceAggregat
   override def format: String = "orc"
   override protected val aggPushDownEnabledKey: String =
     SQLConf.ORC_AGGREGATE_PUSHDOWN_ENABLED.key
+
+  test("SPARK-63485: the statistics of a column after an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true", aggPushDownEnabledKey -> "true") {
+      withTempPath { dir =>
+        spark.range(5).selectExpr(
+          "object('a', 100 + id, 'b', object('c', 200 + id)) AS o",
+          "array(object('a', 300 + id)) AS l",
+          "map('k', object('a', 400 + id)) AS m",
+          "id",
+          "IF(id < 2, NULL, id) AS n").coalesce(1).write.format(format).save(dir.getCanonicalPath)
+        spark.read.format(format).load(dir.getCanonicalPath).createOrReplaceTempView("v")
+        val df = sql("SELECT min(id), max(id), count(n), max(n), count(o) FROM v")
+        checkPushedInfo(
+          df, "PushedAggregation: [MIN(id), MAX(id), COUNT(n), MAX(n), COUNT(o)]")
+        checkAnswer(df, Row(0, 4, 3, 4, 5))
+      }
+    }
+  }
 }
 
 @SlowSQLTest

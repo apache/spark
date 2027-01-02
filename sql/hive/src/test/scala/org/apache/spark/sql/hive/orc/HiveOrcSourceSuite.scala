@@ -464,6 +464,7 @@ class HiveOrcSourceSuite extends OrcSuite with TestHiveSingleton {
     // `ts = 1970-01-01 00:00:00.123456789` skips the stripe that holds the matching row.
     withSQLConf(
         SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true",
+        SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         SQLConf.ORC_IMPLEMENTATION.key -> "hive",
         SQLConf.ORC_FILTER_PUSHDOWN_ENABLED.key -> "true",
         SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
@@ -473,19 +474,20 @@ class HiveOrcSourceSuite extends OrcSuite with TestHiveSingleton {
       ).foreach { case (tsType, toValue) =>
         foreachNanosPrecision { p =>
           withTempPath { dir =>
-            sql(s"SELECT ts, named_struct('ts', ts) AS s FROM (SELECT CAST(c AS $tsType($p)) " +
-              "AS ts FROM VALUES ('1970-01-01 00:00:00.123456789'), ('1970-01-01 00:00:01'), " +
-              "(NULL) AS t(c))").coalesce(1).write.orc(dir.getCanonicalPath)
-            val df = spark.read.schema(s"ts $tsType($p), s STRUCT<ts: $tsType($p)>")
-              .orc(dir.getCanonicalPath)
+            sql("SELECT ts, named_struct('ts', ts) AS s, object('ts', ts) AS o FROM " +
+              s"(SELECT CAST(c AS $tsType($p)) AS ts FROM VALUES " +
+              "('1970-01-01 00:00:00.123456789'), ('1970-01-01 00:00:01'), (NULL) AS t(c))")
+              .coalesce(1).write.orc(dir.getCanonicalPath)
+            val df = spark.read.schema(s"ts $tsType($p), s STRUCT<ts: $tsType($p)>, " +
+              s"o OBJECT<ts: $tsType($p)>").orc(dir.getCanonicalPath)
             // The stored value, e.g. 00:00:00.1234567 for p = 7.
             val v = "00:00:00." + "123456789".take(p)
             def lit(s: String): String = s"CAST('1970-01-01 $s' AS $tsType($p))"
             def check(condition: String, expected: Seq[String]): Unit = {
               checkAnswer(df.where(condition).select("ts"), expected.map(s => Row(toValue(s))))
             }
-            // Both the top-level column and the nested field.
-            Seq("ts", "s.ts").foreach { c =>
+            // The top-level column, the nested field and the attribute of an OBJECT.
+            Seq("ts", "s.ts", "o.ts").foreach { c =>
               check(s"$c = ${lit(v)}", Seq(v))
               check(s"$c <=> ${lit(v)}", Seq(v))
               check(s"$c != ${lit(v)}", Seq("00:00:01"))

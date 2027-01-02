@@ -3897,7 +3897,7 @@ class XmlSuite
     }
   }
 
-  test("SPARK-63481: read a Dataset of XML strings, but not files, with a schema with OBJECT") {
+  test("SPARK-63481: read a Dataset of XML strings and files with a schema with OBJECT") {
     withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
       val objectType = SqlObjectType(
         Array(StructField("a", IntegerType), StructField("_k", IntegerType)))
@@ -3911,18 +3911,26 @@ class XmlSuite
       assert(df.schema === schema)
       checkAnswer(df, Row(Row(1, 7), Seq(Row(4, null), Row(null, 5)), 3))
 
-      withTempDir { dir =>
-        def checkUnsupported(operation: => Any): Unit = checkError(
-          exception = intercept[AnalysisException](operation),
-          condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
-          parameters = Map(
-            "columnName" -> "`o`",
-            "columnType" -> "\"OBJECT<a: INT, _k: INT>\"",
-            "format" -> "XML"))
-        checkUnsupported(
-          spark.read.schema(schema).option("rowTag", "ROW").xml(dir.getCanonicalPath).collect())
-        checkUnsupported(
-          df.write.option("rowTag", "ROW").xml(new File(dir, "out").getCanonicalPath))
+      // SPARK-63485: XML files can have OBJECT columns, also as a table.
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        df.write.option("rowTag", "ROW").xml(path)
+        val files = spark.read.schema(schema).option("rowTag", "ROW").xml(path)
+        assert(files.schema === schema)
+        checkAnswer(files, df.collect().toSeq)
+        checkAnswer(files.where("o.a = 1").selectExpr("o._k", "l[1]._k"), Row(7, 5))
+        // XML files have no schema, so inference returns a STRUCT.
+        val inferred = spark.read.option("rowTag", "ROW").xml(path)
+        assert(inferred.schema("o").dataType.simpleString === "struct<_k:bigint,a:bigint>")
+      }
+      withTable("t") {
+        // The legacy parser skips an empty row, so the row with the NULL needs another column.
+        sql("CREATE TABLE t (o OBJECT<a: INT, _k: INT>, id INT) USING xml " +
+          "OPTIONS (rowTag 'ROW')")
+        sql("INSERT INTO t VALUES (object('a', 1, '_k', 7), 1), (NULL, 2)")
+        assert(spark.table("t").schema("o").dataType === objectType)
+        checkAnswer(spark.table("t").where("o IS NOT NULL"), Row(Row(1, 7), 1))
+        checkAnswer(spark.table("t").selectExpr("o.a", "id"), Seq(Row(1, 1), Row(null, 2)))
       }
     }
   }
