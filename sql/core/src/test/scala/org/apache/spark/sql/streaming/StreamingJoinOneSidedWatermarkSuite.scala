@@ -231,9 +231,10 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
     }
   }
 
-  // A cast to DOUBLE keeps every digit, so such an input is evicted through it.
+  // A cast to DOUBLE rounds such times by far less than a microsecond, so such an input is evicted
+  // through it.
   for (version <- Seq(2, 4)) {
-    test(s"an input without its own watermark is evicted through an exact cast, V$version") {
+    test(s"an input without its own watermark is evicted through a cast to DOUBLE, V$version") {
       withJoinConf(version) {
         val leftInput = MemoryStream[(Int, Double)]
         val rightInput = MemoryStream[(Int, Double)]
@@ -250,7 +251,7 @@ class StreamingJoinOneSidedWatermarkSuite extends StateStoreMetricsTest {
           StreamProgressLockedActions(Seq(
             AddData(leftInput, (1, 14.2)), AddData(rightInput, (9, 14.2)))),
           CheckNewAnswer(),
-          // The watermark becomes 19.5 s, so the cutoff is 14.5 s.
+          // The watermark becomes 19.5 s, so the cutoff is 1 ms below 14.5 s.
           StreamProgressLockedActions(Seq(
             AddData(leftInput, (8, 20.5)), AddData(rightInput, (9, 20.5)))),
           CheckNewAnswer(),

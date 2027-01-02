@@ -289,7 +289,10 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
     for `CAST(ts AS BIGINT)`; a cast from an integral type adds nothing;
   - between 256 and 512 seconds longer for each cast to FLOAT, and each FLOAT addition or
     subtraction, in a comparison of two times between 2004 and 2038, about 425 seconds for a
-    time in 2026, since FLOAT rounds such a time to a multiple of 128 seconds.
+    time in 2026, since FLOAT rounds such a time to a multiple of 128 seconds;
+  - less than a microsecond longer for each cast to DOUBLE, and each DOUBLE addition or
+    subtraction, in a comparison of two times in 2026, and more for a time further from 1970.
+    Since a cutoff is in whole milliseconds, a row can stay a millisecond longer.
 
   The join keeps more state, emits unmatched outer rows later, and its output watermark, which
   later stateful operators use, can fall further behind, by up to the same amount. A condition

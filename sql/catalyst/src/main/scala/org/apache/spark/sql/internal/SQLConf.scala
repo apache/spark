@@ -5099,9 +5099,10 @@ object SQLConf {
         "with a fractional part, such as a time, to an integral type, or to a DECIMAL with " +
         "fewer fractional digits than its input; and by 2^-23 of a bound on the values " +
         "rounded, about twice the largest of them, for each cast to FLOAT and each FLOAT " +
-        "addition or subtraction. When true, a join also never evicts the state of an input " +
-        "without a watermark of its own, as in Spark 4.4 and earlier. The checkpoint pins the " +
-        "value across restarts. Checkpoints written without this setting restore true.")
+        "addition or subtraction, or 2^-52 of it for DOUBLE. When true, a join also never " +
+        "evicts the state of an input without a watermark of its own, as in Spark 4.4 and " +
+        "earlier. The checkpoint pins the value across restarts. Checkpoints written without " +
+        "this setting restore true.")
       .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf

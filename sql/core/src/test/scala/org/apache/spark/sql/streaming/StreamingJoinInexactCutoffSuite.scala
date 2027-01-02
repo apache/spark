@@ -122,6 +122,35 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
     }
   }
 
+  testWithStateFormats("SPARK-62888: a cast to DOUBLE far from 1970 keeps the match") {
+    val leftInput = MemoryStream[(Int, Long)]
+    val rightInput = MemoryStream[(Int, Long)]
+    val left = leftInput.toDF().toDF("lk", "us")
+      .select($"lk", timestamp_micros($"us").as("lt"))
+      .withWatermark("lt", "0 seconds")
+    val right = rightInput.toDF().toDF("rk", "us")
+      .select($"rk", timestamp_micros($"us").as("rt"))
+      .withWatermark("rt", "0 seconds")
+    val joined = left.join(right,
+        expr("lk = rk AND CAST(rt AS DOUBLE) > CAST(lt AS DOUBLE) - 0.005999"), "right_outer")
+      .select($"lk", unix_micros($"lt"), $"rk", unix_micros($"rt"))
+    // In the year 2831, where DOUBLE rounds seconds to a multiple of about 4 us.
+    val watermark = 27170975960239000L
+    val rightTime = 27170975960232998L
+    testStream(joined)(
+      MultiAddData(
+        (leftInput, Seq((8, watermark))),
+        (rightInput, Seq((1, rightTime), (9, watermark)))),
+      CheckNewAnswer(),
+      // Counting the casts as exact puts the right cutoff at 27170975960233 ms, above the right row
+      // of key 1, which this batch would evict and emit with nulls.
+      AddData(rightInput, (9, watermark + 1)),
+      CheckNewAnswer(),
+      // The exact difference of the times is -6003 us, but -0.0059967 s in DOUBLE.
+      AddData(leftInput, (1, watermark + 1)),
+      CheckNewAnswer(Row(1, watermark + 1, 1, rightTime)))
+  }
+
   private val day = 24L * 60 * 60 * 1000
   // The UTC offsets of America/Los_Angeles span one hour, so each whole-day addition there lowers
   // the cutoff by an hour. A day in UTC is always 24 hours.
@@ -465,7 +494,7 @@ class StreamingJoinInexactCutoffSuite extends StreamTest {
               (leftInput, Seq((1, 10000L), (2, 20000L), (7, 25000L))),
               (rightInput, Seq((9, 25000L)))),
             CheckNewAnswer(),
-            // Watermark is 25 s, so the left cutoff is 15 s (cast), 12 s (unix_seconds without
+            // Watermark is 25 s, so the left cutoff is 14.999 s (cast), 12 s (unix_seconds without
             // ConstantFolding), or 13 s (unix_seconds with the default optimizer, where the
             // folded literal adds no rounding margin). Key 1 at 10 s is evicted and emitted as
             // unmatched; key 2 at 20 s stays in state.

@@ -611,7 +611,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // Whether the comparison `smaller < greater`, with each column once, gives a cutoff.
     def solvesWithEachColumnOnce(smaller: Expression, greater: Expression): Boolean = {
       try {
-        val (terms, inexactMicros, floatRoundings) = collectTerms(Subtract(smaller, greater),
+        val (terms, inexactMicros, roundingError) = collectTerms(Subtract(smaller, greater),
           inexactTermsAsExact = false, seesThroughUnixTimeFunctions)
         val termsByColumn = terms.filter(_.references.nonEmpty).groupBy(_.references)
         val eachColumnOnce = terms.filter { term =>
@@ -621,7 +621,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
           eachColumnOnce.filter(_.references.exists(attributesWithEventWatermark.contains))
         termsByColumn.values.forall(_.map(isNegative).distinct.size == 1) &&
           watermarkTerms.nonEmpty && !watermarkTerms.exists(isNegative) &&
-          solveFromTerms(eachColumnOnce, inexactMicros, floatRoundings,
+          solveFromTerms(eachColumnOnce, inexactMicros, roundingError,
             smaller.exists(isUnixTimeFunction) || greater.exists(isUnixTimeFunction),
             attributesToFindStateWatermarkFor, attributesWithEventWatermark, Some(1000000L),
             seesThroughUnixTimeFunctions, CutoffConjuncts.AnySign).isDefined
@@ -1007,11 +1007,11 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     // Canonicalization step 2: extract commutative terms
     //    rightTime-with-watermark, c1, -leftTime, -c2
     // Equal terms still contribute separately to the arithmetic sum.
-    val (terms, inexactMicros, floatRoundings) =
+    val (terms, inexactMicros, roundingError) =
       collectTerms(allOnLeftExpr, inexactTermsAsExact, seesThroughUnixTimeFunctions)
     logDebug("Terms extracted from join condition:\n\t" + terms.mkString("\n\t"))
 
-    solveFromTerms(terms, inexactMicros, floatRoundings,
+    solveFromTerms(terms, inexactMicros, roundingError,
       leftExpr.exists(isUnixTimeFunction) || rightExpr.exists(isUnixTimeFunction),
       attributesToFindStateWatermarkFor, attributesWithEventWatermark, eventWatermark,
       seesThroughUnixTimeFunctions, cutoffConjuncts)
@@ -1027,7 +1027,7 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   private def solveFromTerms(
       terms: Seq[Expression],
       inexactMicros: Double,
-      floatRoundings: Int,
+      roundingError: Double,
       usesUnixTimeFunction: => Boolean,
       attributesToFindStateWatermarkFor: AttributeSet,
       attributesWithEventWatermark: AttributeSet,
@@ -1114,27 +1114,32 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       log"constraint:\t${MDC(WATERMARK_CONSTRAINT, exprWithWatermarkSubstituted)}")
     def evalMicros(e: Expression): Double = Double2double(e.eval().asInstanceOf[java.lang.Double])
     val constraintValue = evalMicros(exprWithWatermarkSubstituted)
-    val floatMicros = if (floatRoundings == 0) {
+    val roundingMicros = if (roundingError == 0.0) {
       0.0
     } else {
-      // Rounding to FLOAT is monotone, so the worst cases are a row on the cutoff and a row of
-      // the other input at the watermark. Every value rounded then is at most this large.
+      // Rounding is monotone, so the worst cases are a row on the cutoff and a row of the other
+      // input at the watermark. Every value rounded then is at most this large. A fixed fraction
+      // of this bound grows continuously with the watermark, so the cutoff does not fall as the
+      // watermark rises.
       val boundMicros =
         substitutedTerms.map(t => math.abs(evalMicros(t))).sum + math.abs(constraintValue) +
           inexactMicros
-      floatRoundings * floatRoundingMaxErrorMicros(boundMicros)
+      roundingError * boundMicros
     }
-    Some(((constraintValue - inexactMicros - floatMicros) / 1000.0).toLong)
+    Some(((constraintValue - inexactMicros - roundingMicros) / 1000.0).toLong)
   }
 
   /**
-   * The margin, in microseconds, for one rounding to FLOAT of a number whose magnitude is at most
-   * the bound: 2^-23 of the bound, at least twice the most that the rounding can move such a
-   * number. A fixed fraction of the bound grows continuously with the watermark, so
-   * the cutoff does not fall as the watermark rises.
+   * The margin for one rounding to the type, as a fraction of a bound on the numbers rounded:
+   * 2^-23 for FLOAT and 2^-52 for DOUBLE, twice the most that one rounding can move such a number.
+   * A cast of a TIMESTAMP to DOUBLE rounds twice, its microseconds and then the seconds, but the
+   * bound is about twice the largest number, so the margin covers both.
    */
-  private def floatRoundingMaxErrorMicros(boundMicros: Double): Double =
-    boundMicros / (1L << 23).toDouble
+  private def maxRoundingError(dataType: DataType): Double = dataType match {
+    case FloatType => math.pow(2, -23)
+    case DoubleType => math.pow(2, -52)
+    case _ => 0.0
+  }
 
   /** The rules of the time zone, or None when it is missing or cannot be resolved. */
   private def zoneRules(timeZoneId: Option[String]): Option[ZoneRules] = timeZoneId.flatMap { id =>
@@ -1222,8 +1227,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   /**
    * The most, in microseconds, by which a cast to a number can move its input, where a number is
    * in units of `unitMicros`: one unit of the target type when the cast can drop or round a
-   * fraction of that unit, else 0. A cast to DOUBLE counts as exact, and FLOAT is counted
-   * separately.
+   * fraction of that unit, else 0. Casts to FLOAT and DOUBLE are counted separately; see
+   * [[maxRoundingError]].
    */
   private def castMaxErrorMicros(from: DataType, to: DataType, unitMicros: Double): Double = {
     def scale(dataType: DataType): Int = dataType match {
@@ -1246,16 +1251,17 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
    *
    * Unless `inexactTermsAsExact`, also returns how far the sum of the terms can be from the value
    * Spark computes:
-   * - The most in microseconds, other than for FLOAT. Each addition of whole days to a time adds
+   * - The most in microseconds, without roundings. Each addition of whole days to a time adds
    *   the range of UTC offsets of its time zone, since Spark adds them in that zone but the terms
    *   count each day as 24 hours; see [[wholeDaysMaxErrorMicros]]. Each cast of a value with a
    *   fractional part, such as a time, to an integral type, or to a DECIMAL with fewer fractional
    *   digits than its input, adds one unit of that type, since the terms read the cast as its
    *   input. A cast from an integral type, or from a DECIMAL without fractional digits, adds
    *   none.
-   * - The number of operations that round to FLOAT: casts to FLOAT and FLOAT additions and
-   *   subtractions. The terms read each as exact, but FLOAT can round a current time by a
-   *   minute.
+   * - The most that the operations that round to FLOAT or DOUBLE can be off, as a fraction of a
+   *   bound on the numbers rounded: the sum of [[maxRoundingError]] over the casts to these types
+   *   and their additions and subtractions. The terms read each as exact, but FLOAT can round a
+   *   current time by a minute, and DOUBLE a time far from 1970 by microseconds.
    *
    * With `seesThroughUnixTimeFunctions`, the terms see through the unix time functions of a
    * TIMESTAMP; see [[timestampToNumber]]. A number in the expression is in the unit of the
@@ -1267,10 +1273,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
   private def collectTerms(
       exprToCollectFrom: Expression,
       inexactTermsAsExact: Boolean,
-      seesThroughUnixTimeFunctions: Boolean): (Seq[Expression], Double, Int) = {
+      seesThroughUnixTimeFunctions: Boolean): (Seq[Expression], Double, Double) = {
     var invalid = false
     var inexactMicros = 0.0
-    var floatRoundings = 0
+    var roundingError = 0.0
     val secondMicros = MICROS_PER_SECOND.toDouble
 
     // The unit of the numbers outside any cast to TIMESTAMP.
@@ -1295,8 +1301,8 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
       try body finally inTimestampToNumber = outer
     }
 
-    def countFloatRounding(dataType: DataType): Unit = {
-      if (!inexactTermsAsExact && dataType == FloatType) floatRoundings += 1
+    def countRounding(dataType: DataType): Unit = {
+      if (!inexactTermsAsExact) roundingError += maxRoundingError(dataType)
     }
 
     // A TIMESTAMP converted to a number of `unitMicros` in a context whose numbers are in
@@ -1339,10 +1345,10 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
     def collect(expr: Expression, negate: Boolean, unitMicros: Double): Seq[Expression] = {
       expr match {
         case a @ Add(left, right, _) =>
-          countFloatRounding(a.dataType)
+          countRounding(a.dataType)
           collect(left, negate, unitMicros) ++ collect(right, negate, unitMicros)
         case s @ Subtract(left, right, _) =>
-          countFloatRounding(s.dataType)
+          countRounding(s.dataType)
           collect(left, negate, unitMicros) ++ collect(right, !negate, unitMicros)
         case TimestampAddInterval(left, right, timeZoneId, _) =>
           if (!inexactTermsAsExact && addsWholeDays(right)) {
@@ -1369,12 +1375,12 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
           dataType match {
             case _: NumericType if child.dataType == TimestampType &&
                 seesThroughUnixTimeFunctions =>
-              countFloatRounding(dataType)
+              countRounding(dataType)
               convertTimestamp(child, negate, secondMicros, unitMicros,
                 if (inexactTermsAsExact) 0.0
                 else castMaxErrorMicros(child.dataType, dataType, unitMicros))
             case _: NumericType | _: TimestampType =>
-              countFloatRounding(dataType)
+              countRounding(dataType)
               if (!inexactTermsAsExact) {
                 inexactMicros += castMaxErrorMicros(child.dataType, dataType, unitMicros)
               }
@@ -1444,6 +1450,6 @@ object StreamingJoinHelper extends PredicateHelper with Logging {
           collect(right, negate = true, numberUnitMicros)
       case other => collect(other, negate = false, numberUnitMicros)
     }
-    if (!invalid) (terms, inexactMicros, floatRoundings) else (Seq.empty, 0.0, 0)
+    if (!invalid) (terms, inexactMicros, roundingError) else (Seq.empty, 0.0, 0.0)
   }
 }

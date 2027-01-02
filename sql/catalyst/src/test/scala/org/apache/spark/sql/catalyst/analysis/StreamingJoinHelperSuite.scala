@@ -808,12 +808,14 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       // A cast that keeps every fractional digit of its input is exact.
       "CAST(leftTime AS DECIMAL(20, 6)) > CAST(rightTime AS DECIMAL(20, 6)) + 1" ->
         (Some(11000L), Some(11000L)),
-      "CAST(leftTime AS DOUBLE) > CAST(rightTime AS DOUBLE) + 1" -> (Some(11000L), Some(11000L)),
+      // SPARK-62888: each rounding to DOUBLE lowers the cutoff by 2^-52 of the same bound as for
+      // FLOAT, here far below a microsecond, but a cutoff is rounded down to a millisecond.
+      "CAST(leftTime AS DOUBLE) > CAST(rightTime AS DOUBLE) + 1" -> (Some(11000L), Some(10999L)),
       "CAST(CAST(leftTime AS LONG) AS INT) > CAST(rightTime AS LONG)" ->
         (Some(10000L), Some(8000L)),
       // A cast of a DOUBLE to an integral type drops a fraction too.
       "CAST(CAST(leftTime AS DOUBLE) AS LONG) > CAST(rightTime AS LONG)" ->
-        (Some(10000L), Some(8000L)),
+        (Some(10000L), Some(7999L)),
       // Each rounding to FLOAT: 2^-23 of a bound on the values rounded, here a few us.
       "CAST(leftTime AS FLOAT) > CAST(rightTime AS FLOAT)" -> (Some(10000L), Some(9999L)),
       "CAST(leftTime AS DOUBLE) > CAST(rightTime AS FLOAT)" -> (Some(10000L), Some(9999L)),
@@ -871,6 +873,14 @@ class StreamingJoinHelperSuite extends AnalysisTest {
       assert(watermarkFrom(condition, now, inexactTermsAsExact = false) === conservative,
         condition)
     }
+
+    // SPARK-62888: in 2831 a cast to DOUBLE rounds by microseconds. A left row at
+    // 27170975960232998 us still matches a right row 1 us above the watermark, so the cutoff must
+    // be below it: the three roundings lower it by about 36 us.
+    val far = "CAST(rightTime AS DOUBLE) - 0.005999D < CAST(leftTime AS DOUBLE)"
+    assert(watermarkFrom(far, Some(27170975960239L)) === Some(27170975960233L))
+    assert(watermarkFrom(far, Some(27170975960239L), inexactTermsAsExact = false) ===
+      Some(27170975960232L))
   }
 
   test("SPARK-62662: cutoffs through unix time functions") {
@@ -1065,9 +1075,10 @@ class StreamingJoinHelperSuite extends AnalysisTest {
         AttributeSet(Seq(rightTime)), Some(castPlus), Some(10000L),
         inexactTermsAsExact = false, seesThroughUnixTimeFunctions = false, conjuncts) === None)
     }
-    assert(cutoff(castPlus, 10000L) === Some(20000L))
+    // The roundings to DOUBLE lower both cutoffs by less than a microsecond (SPARK-62888).
+    assert(cutoff(castPlus, 10000L) === Some(19999L))
     assert(cutoff(leftTime.cast(DoubleType) > rightTime.cast(DoubleType) -
-      tenSecondsTs.cast(DoubleType), 20000L) === Some(10000L))
+      tenSecondsTs.cast(DoubleType), 20000L) === Some(9999L))
 
     // Each of the three UnixSeconds calls lowers the cutoff by 1 second.
     assert(cutoff(UnixSeconds(leftTime) > UnixSeconds(rightTime) + UnixSeconds(tenSecondsTs),
