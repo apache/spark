@@ -41,6 +41,26 @@ object FileStreamSink extends Logging {
   val metadataDir = "_spark_metadata"
 
   /**
+   * Internal option: a number added to every batch ID before it is checked against, and recorded
+   * in, the sink log. A query that starts from a new checkpoint numbers its batches from 0 again,
+   * so without it the sink would skip them as already committed by the previous checkpoint.
+   */
+  val BATCH_ID_OFFSET_OPTION = "__fileSinkBatchIdOffset"
+
+  /** Returns the latest batch ID in the sink log under `path`, without creating the log. */
+  def latestCommittedBatchId(sparkSession: SparkSession, path: Path): Option[Long] = {
+    val hadoopConf = sparkSession.sessionState.newHadoopConf()
+    val fs = path.getFileSystem(hadoopConf)
+    val logPath = getMetadataLogPath(fs, fs.makeQualified(path), sparkSession.sessionState.conf)
+    if (fs.exists(logPath)) {
+      new FileStreamSinkLog(
+        FileStreamSinkLog.VERSION, sparkSession, logPath.toString).getLatestBatchId()
+    } else {
+      None
+    }
+  }
+
+  /**
    * Returns true if there is a single path that has a metadata log indicating which files should
    * be read.
    */
@@ -171,6 +191,7 @@ class FileStreamSink(
   private val logPath = getMetadataLogPath(basePath.getFileSystem(hadoopConf), basePath,
     sparkSession.sessionState.conf)
   private val retention = options.get("retention").map(Utils.timeStringAsMs)
+  private val batchIdOffset = options.get(BATCH_ID_OFFSET_OPTION).map(_.toLong).getOrElse(0L)
   private val fileLog = new FileStreamSinkLog(FileStreamSinkLog.VERSION, sparkSession,
     logPath.toString, retention)
 
@@ -180,17 +201,18 @@ class FileStreamSink(
   }
 
   override def addBatch(batchId: Long, data: DataFrame): Unit = {
-    if (batchId <= fileLog.getLatestBatchId().getOrElse(-1L)) {
+    val logBatchId = batchId + batchIdOffset
+    if (logBatchId <= fileLog.getLatestBatchId().getOrElse(-1L)) {
       logInfo(log"Skipping already committed batch ${MDC(BATCH_ID, batchId)}")
     } else {
       val committer = FileCommitProtocol.instantiate(
         className = sparkSession.sessionState.conf.streamingFileCommitProtocolClass,
-        jobId = batchId.toString,
+        jobId = logBatchId.toString,
         outputPath = path)
 
       committer match {
         case manifestCommitter: ManifestFileCommitProtocol =>
-          manifestCommitter.setupManifestOptions(fileLog, batchId)
+          manifestCommitter.setupManifestOptions(fileLog, logBatchId)
         case _ =>  // Do nothing
       }
 

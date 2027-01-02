@@ -23,6 +23,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 
+import org.apache.hadoop.fs.Path
+
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.{Dataset, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -309,7 +311,8 @@ class SinkWrite(
       .trigger(trigger)
       .outputMode(OutputMode.Append())
       .format(destination.format)
-      .options(destination.options)
+      .options(destination.options ++
+        FileSinkBatchIdOffset.options(spark, new Path(checkpointPath)))
       .start()
   }
 }
