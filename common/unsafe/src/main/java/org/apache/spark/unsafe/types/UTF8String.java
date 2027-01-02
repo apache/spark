@@ -1811,6 +1811,44 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     }
   }
 
+  /**
+   * Extracts one positive, 1-based field separated by a single ASCII byte.
+   * @throws IllegalArgumentException if the delimiter is not one ASCII byte or part is not positive
+   */
+  public static UTF8String splitPartAscii(UTF8String input, UTF8String delimiter, int part) {
+    if (delimiter.numBytes != 1 || delimiter.getByte(0) < 0 || part <= 0) {
+      throw new IllegalArgumentException("Expected a single ASCII delimiter and a positive index");
+    }
+    byte separator = delimiter.getByte(0);
+    int start = 0;
+    while (part > 1 && start < input.numBytes) {
+      if (input.getByte(start) == separator) {
+        part--;
+      }
+      start++;
+    }
+    if (start == input.numBytes) {
+      return EMPTY_UTF8;
+    }
+
+    int end = start;
+    boolean ascii = true;
+    while (end < input.numBytes) {
+      byte b = input.getByte(end);
+      if (b == separator) {
+        break;
+      }
+      ascii &= b >= 0;
+      end++;
+    }
+    if (start == end) {
+      return EMPTY_UTF8;
+    }
+    UTF8String field = input.copyUTF8String(start, end - 1);
+    // splitSQL decodes malformed UTF-8 with replacement. ASCII is already valid.
+    return ascii ? field : fromString(field.toString());
+  }
+
   private UTF8String[] split(String delimiter, int limit) {
     // Java String's split method supports "ignore empty string" behavior when the limit is 0
     // whereas other languages do not. To avoid this java specific behavior, we fall back to

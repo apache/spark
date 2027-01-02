@@ -1444,6 +1444,40 @@ class StringFunctionsSuite extends SharedSparkSession {
     )
   }
 
+  test("split_part with a literal ASCII delimiter and positive index") {
+    // Exercise multibyte field contents with an ASCII delimiter.
+    // scalastyle:off nonascii
+    val df = Seq("|a|", "a||b", "a|é|b", "a", null).toDF("s")
+    checkAnswer(
+      df.selectExpr("s", "split_part(s, '|', 2)"),
+      Seq(
+        Row("|a|", "a"),
+        Row("a||b", ""),
+        Row("a|é|b", "é"),
+        Row("a", ""),
+        Row(null, null))
+    )
+
+    checkAnswer(
+      Seq("a|b|c", "|b", "a", "é|b|", "a|b|c|d").toDF("s")
+        .selectExpr("split_part(s, '|', 1)", "split_part(s, '|', 3)"),
+      Seq(Row("a", "c"), Row("", ""), Row("a", ""), Row("é", ""), Row("a", "c"))
+    )
+    // scalastyle:on nonascii
+
+    // Put the invalid UTF-8 byte FF between two pipes and check the replacement bytes.
+    checkAnswer(
+      sql("SELECT hex(split_part(CAST(unhex('7CFF7C') AS STRING), '|', 2))"),
+      Row("EFBFBD")
+    )
+  }
+
+  test("split_part uses the input collation for an ASCII literal delimiter") {
+    checkAnswer(
+      sql("SELECT split_part('leftXright' COLLATE UTF8_LCASE, 'x', 2)"),
+      Row("right"))
+  }
+
   test("split_part") {
     val df = Seq(("11.12.13", ".", 3)).toDF("a", "b", "c")
     checkAnswer(

@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{DataTypeMismatch,
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GenerateUnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util.CharsetProvider
@@ -40,6 +41,24 @@ import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
 class StringExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
+
+  test("split_part selects the byte scanner for a literal ASCII delimiter and positive index") {
+    val input = BoundReference(0, StringType, nullable = true)
+    val part = SplitPart(input, Literal("|"), Literal(2)).replacement
+    assert(part.isInstanceOf[StaticInvoke])
+    checkEvaluation(part, "b", create_row("a|b|c"))
+    checkEvaluation(part, null, create_row(null))
+
+    for ((delimiter, index) <- Seq(
+        (Literal("||"), Literal(2)),
+        (Literal(""), Literal(1)),
+        (Literal("|"), Literal(0)),
+        (Literal("|"), Literal(-1)),
+        (BoundReference(1, StringType, nullable = false), Literal(2)),
+        (Literal("|"), BoundReference(1, IntegerType, nullable = false)))) {
+      assert(SplitPart(input, delimiter, index).replacement.isInstanceOf[ElementAt])
+    }
+  }
 
   test("concat") {
     def testConcat(inputs: String*): Unit = {
