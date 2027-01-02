@@ -675,9 +675,9 @@ object IntervalUtils extends SparkIntervalUtils {
    * @throws ArithmeticException if the result overflows any field value
    */
   def negateExact(interval: CalendarInterval): CalendarInterval = {
-    val months = MathUtils.negateExact(interval.months)
-    val days = MathUtils.negateExact(interval.days)
-    val microseconds = MathUtils.negateExact(interval.microseconds)
+    val months = MathUtils.negateExact(interval.months, "try_negative")
+    val days = MathUtils.negateExact(interval.days, "try_negative")
+    val microseconds = MathUtils.negateExact(interval.microseconds, "try_negative")
     new CalendarInterval(months, days, microseconds)
   }
 

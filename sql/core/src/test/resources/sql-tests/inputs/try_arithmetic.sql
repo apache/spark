@@ -136,6 +136,14 @@ SELECT try_abs(c), try_negative(c) FROM VALUES (-9223372036854775808L), (1L) AS 
 SELECT try_abs(2147483647 + 1);
 SELECT try_negative(2147483647 + 1);
 
+-- abs and negative raise an overflow error that suggests try_abs and try_negative
+SELECT abs(-128Y);
+SELECT abs(-32768S);
+SELECT abs(-2147483648);
+SELECT abs(-9223372036854775808L);
+SELECT negative(-2147483648);
+SELECT -(-9223372036854775808L);
+
 -- Absolute value and negation of intervals
 SELECT try_abs(interval -2 year), try_negative(interval 2 second);
 SELECT try_abs(INTERVAL '-178956970-8' YEAR TO MONTH);

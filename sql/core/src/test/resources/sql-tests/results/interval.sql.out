@@ -2569,8 +2569,11 @@ struct<>
 -- !query output
 org.apache.spark.SparkArithmeticException
 {
-  "errorClass" : "INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION",
-  "sqlState" : "22015"
+  "errorClass" : "INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION",
+  "sqlState" : "22015",
+  "messageParameters" : {
+    "functionName" : "`try_negative`"
+  }
 }
 
 

@@ -872,6 +872,54 @@ NULL
 
 
 -- !query
+SELECT abs(-128Y)
+-- !query schema
+struct<abs(-128):tinyint>
+-- !query output
+-128
+
+
+-- !query
+SELECT abs(-32768S)
+-- !query schema
+struct<abs(-32768):smallint>
+-- !query output
+-32768
+
+
+-- !query
+SELECT abs(-2147483648)
+-- !query schema
+struct<abs(-2147483648):int>
+-- !query output
+-2147483648
+
+
+-- !query
+SELECT abs(-9223372036854775808L)
+-- !query schema
+struct<abs(-9223372036854775808):bigint>
+-- !query output
+-9223372036854775808
+
+
+-- !query
+SELECT negative(-2147483648)
+-- !query schema
+struct<negative(-2147483648):int>
+-- !query output
+-2147483648
+
+
+-- !query
+SELECT -(-9223372036854775808L)
+-- !query schema
+struct<(- -9223372036854775808):bigint>
+-- !query output
+-9223372036854775808
+
+
+-- !query
 SELECT try_abs(interval -2 year), try_negative(interval 2 second)
 -- !query schema
 struct<try_abs(INTERVAL '-2' YEAR):interval year,try_negative(INTERVAL '02' SECOND):interval second>
