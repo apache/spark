@@ -104,8 +104,10 @@ private[sql] object AvroUtils extends Logging {
         }
       }
 
+    val inferTimeType = parsedOptions.schema.isDefined || spark.sessionState.conf.isTimeTypeEnabled
     SchemaConverters.toSqlType(
       avroSchema,
+      inferTimeType,
       parsedOptions.useStableIdForUnionType,
       parsedOptions.stableIdPrefixForUnionType,
       parsedOptions.recursiveFieldMaxDepth).dataType match {

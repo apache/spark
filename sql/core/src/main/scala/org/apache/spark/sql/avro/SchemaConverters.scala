@@ -69,8 +69,22 @@ object SchemaConverters extends Logging {
       useStableIdForUnionType: Boolean,
       stableIdPrefixForUnionType: String,
       recursiveFieldMaxDepth: Int = -1): SchemaType = {
+    toSqlType(
+      avroSchema,
+      inferTimeType = true,
+      useStableIdForUnionType = useStableIdForUnionType,
+      stableIdPrefixForUnionType = stableIdPrefixForUnionType,
+      recursiveFieldMaxDepth = recursiveFieldMaxDepth)
+  }
+
+  private[avro] def toSqlType(
+      avroSchema: Schema,
+      inferTimeType: Boolean,
+      useStableIdForUnionType: Boolean,
+      stableIdPrefixForUnionType: String,
+      recursiveFieldMaxDepth: Int): SchemaType = {
     val schema = toSqlTypeHelper(avroSchema, Map.empty, useStableIdForUnionType,
-      stableIdPrefixForUnionType, recursiveFieldMaxDepth)
+      stableIdPrefixForUnionType, recursiveFieldMaxDepth, inferTimeType)
     // the top level record should never return null
     assert(schema != null)
     schema
@@ -154,7 +168,8 @@ object SchemaConverters extends Logging {
       existingRecordNames: Map[String, Int],
       useStableIdForUnionType: Boolean,
       stableIdPrefixForUnionType: String,
-      recursiveFieldMaxDepth: Int): SchemaType = {
+      recursiveFieldMaxDepth: Int,
+      inferTimeType: Boolean): SchemaType = {
     avroSchema.getType match {
       case INT => avroSchema.getLogicalType match {
         case _: Date => SchemaType(DateType, nullable = false)
@@ -212,15 +227,15 @@ object SchemaConverters extends Logging {
           }
           SchemaType(nanosType, nullable = false)
         case _: LogicalTypes.TimeMicros =>
-          // Falls back to default precision for backward compatibility with
-          // Avro files written by external tools.
           val catalystTypeAttrValue = avroSchema.getProp(CATALYST_TYPE_PROP_NAME)
-          val timeType = if (catalystTypeAttrValue == null) {
+          val catalystType = if (catalystTypeAttrValue != null) {
+            parseCatalystType(catalystTypeAttrValue).asInstanceOf[TimeType]
+          } else if (inferTimeType) {
             TimeType(TimeType.MICROS_PRECISION)
           } else {
-            parseCatalystType(catalystTypeAttrValue).asInstanceOf[TimeType]
+            LongType
           }
-          SchemaType(timeType, nullable = false)
+          SchemaType(catalystType, nullable = false)
         case _ =>
           val catalystTypeAttrValue = avroSchema.getProp(CATALYST_TYPE_PROP_NAME)
           val catalystType = if (catalystTypeAttrValue == null) {
@@ -260,7 +275,8 @@ object SchemaConverters extends Logging {
               newRecordNames,
               useStableIdForUnionType,
               stableIdPrefixForUnionType,
-              recursiveFieldMaxDepth)
+              recursiveFieldMaxDepth,
+              inferTimeType)
             if (schemaType == null) {
               null
             }
@@ -283,7 +299,8 @@ object SchemaConverters extends Logging {
           existingRecordNames,
           useStableIdForUnionType,
           stableIdPrefixForUnionType,
-          recursiveFieldMaxDepth)
+          recursiveFieldMaxDepth,
+          inferTimeType)
         if (schemaType == null) {
           logInfo(
             log"Dropping ${MDC(FIELD_NAME, avroSchema.getFullName)} of type " +
@@ -300,7 +317,7 @@ object SchemaConverters extends Logging {
       case MAP =>
         val schemaType = toSqlTypeHelper(avroSchema.getValueType,
           existingRecordNames, useStableIdForUnionType, stableIdPrefixForUnionType,
-          recursiveFieldMaxDepth)
+          recursiveFieldMaxDepth, inferTimeType)
         if (schemaType == null) {
           logInfo(
             log"Dropping ${MDC(FIELD_NAME, avroSchema.getFullName)} of type " +
@@ -335,7 +352,8 @@ object SchemaConverters extends Logging {
             existingRecordNames,
             useStableIdForUnionType,
             stableIdPrefixForUnionType,
-            recursiveFieldMaxDepth)
+            recursiveFieldMaxDepth,
+            inferTimeType)
 
           if (schemaType == null) {
             logInfo(
@@ -351,7 +369,7 @@ object SchemaConverters extends Logging {
           case Seq(t1) =>
             toSqlTypeHelper(avroSchema.getTypes.get(0),
               existingRecordNames, useStableIdForUnionType, stableIdPrefixForUnionType,
-              recursiveFieldMaxDepth)
+              recursiveFieldMaxDepth, inferTimeType)
           case Seq(t1, t2) if Set(t1, t2) == Set(INT, LONG) =>
             SchemaType(LongType, nullable = false)
           case Seq(t1, t2) if Set(t1, t2) == Set(FLOAT, DOUBLE) =>
@@ -370,7 +388,8 @@ object SchemaConverters extends Logging {
                   existingRecordNames,
                   useStableIdForUnionType,
                   stableIdPrefixForUnionType,
-                  recursiveFieldMaxDepth)
+                  recursiveFieldMaxDepth,
+                  inferTimeType)
                 if (schemaType == null) {
                   null
                 } else {
