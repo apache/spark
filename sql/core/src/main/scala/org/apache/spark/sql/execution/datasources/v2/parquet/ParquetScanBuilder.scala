@@ -84,8 +84,9 @@ case class ParquetScanBuilder(
         pushDownStringPredicate,
         pushDownInFilterThreshold,
         isCaseSensitive,
-        // The rebase mode doesn't matter here because the filters are used to determine
-        // whether they is convertible.
+        // The rebase mode is known only per file. The LEGACY mode can make a filter on some ancient
+        // days not convertible, and the reader decides that for each file. Here it doesn't matter
+        // because Spark evaluates all the filters again after the scan.
         RebaseSpec(LegacyBehaviorPolicy.CORRECTED),
         readSchema = Some(readSchema))
       parquetFilters.convertibleFilters(dataFilters.toImmutableArraySeq).toArray
