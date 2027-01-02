@@ -259,6 +259,13 @@ class GroupByTestsMixin:
         assert is_multi_agg_with_relabel(a="max") is False
         assert is_multi_agg_with_relabel(a_min=("a", "max"), a_max=("a", "min")) is True
 
+    def test_string_all_any(self):
+        pdf = pd.DataFrame({"A": [1, 1, 2, 2, 3], "B": ["0.5", None, "", "0", "false"]})
+        pdf["B"] = pdf["B"].astype(object)
+        psdf = ps.from_pandas(pdf)
+        self.assert_eq(psdf.groupby("A").any().sort_index(), pdf.groupby("A").any().sort_index())
+        self.assert_eq(psdf.groupby("A").all().sort_index(), pdf.groupby("A").all().sort_index())
+
     def test_all_any(self):
         pdf = pd.DataFrame(
             {

@@ -23,6 +23,15 @@ from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
 class SeriesAllAnyMixin:
+    def test_string_all_any(self):
+        for values in [["false", "0", " "], ["1970-01-01", None], ["", None]]:
+            with self.subTest(values=values):
+                pser = pd.Series(values, dtype=object)
+                psser = ps.from_pandas(pser)
+                self.assert_eq(psser.all(), pser.all())
+                self.assert_eq(psser.all(skipna=False), pser.all(skipna=False))
+                self.assert_eq(psser.any(), pser.any())
+
     def test_all(self):
         for pser in [
             pd.Series([True, True], name="x"),

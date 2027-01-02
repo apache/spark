@@ -78,6 +78,7 @@ from pyspark.pandas.series import Series, first_series
 from pyspark.pandas.spark.utils import as_nullable_spark_type, force_decimal_precision_scale
 from pyspark.pandas.typedef import DataFrameType, ScalarType, SeriesType, infer_return_type
 from pyspark.pandas.utils import (
+    _boolean_for_reduction,
     align_diff_frames,
     ansi_mode_context,
     is_name_like_tuple,
@@ -1362,18 +1363,20 @@ class GroupBy(Generic[FrameLike], metaclass=ABCMeta):
         4  False
         5  False
         """
+        return self._reduce_boolean(is_all=True, skipna=skipna)
+
+    def _reduce_boolean(self, *, is_all: bool, skipna: bool = True) -> FrameLike:
         groupkey_names = [SPARK_INDEX_NAME_FORMAT(i) for i in range(len(self._groupkeys))]
         internal, _, sdf = self._prepare_reduce(groupkey_names)
         psdf: DataFrame = DataFrame(internal)
 
         def sfun(scol: Column, scol_type: DataType) -> Column:
-            if isinstance(scol_type, NumericType) or skipna:
-                # np.nan takes no effect to the result; None takes no effect if `skipna`
-                all_col = F.min(F.coalesce(scol.cast("boolean"), F.lit(True)))
-            else:
-                # Take None as False when not `skipna`
-                all_col = F.min(F.when(scol.isNull(), F.lit(False)).otherwise(scol.cast("boolean")))
-            return all_col
+            value = _boolean_for_reduction(scol, scol_type)
+            if not is_all:
+                return F.max(F.coalesce(value, F.lit(False)))
+            # Ignore missing numeric values even when skipna is false.
+            default = isinstance(scol_type, NumericType) or skipna
+            return F.min(F.coalesce(value, F.lit(default)))
 
         if len(psdf._internal.column_labels) > 0:
             stat_exprs = []
@@ -1435,9 +1438,7 @@ class GroupBy(Generic[FrameLike], metaclass=ABCMeta):
         4   True
         5  False
         """
-        return self._reduce_for_stat_function(
-            lambda col: F.max(F.coalesce(col.cast("boolean"), F.lit(False)))
-        )
+        return self._reduce_boolean(is_all=False)
 
     # TODO: groupby multiply columns should be implemented.
     def size(self) -> Series:

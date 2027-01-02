@@ -57,7 +57,7 @@ from pyspark.pandas.typedef.typehints import as_spark_type
 from pyspark.sql import Column, SparkSession
 from pyspark.sql import DataFrame as PySparkDataFrame
 from pyspark.sql import functions as F
-from pyspark.sql.types import DoubleType
+from pyspark.sql.types import DataType, DoubleType, StringType
 from pyspark.sql.utils import is_remote
 
 if TYPE_CHECKING:
@@ -617,6 +617,13 @@ def lazy_property(fn: Callable[[Any], Any]) -> property:
             delattr(self, attr_name)
 
     return wrapped_lazy_property.deleter(deleter)
+
+
+def _boolean_for_reduction(scol: Column, data_type: DataType) -> Column:
+    # A nonempty string is truthy even if it spells "false". Keep nulls for skipna.
+    if isinstance(data_type, StringType):
+        return F.length(scol) > 0
+    return scol.cast("boolean")
 
 
 def scol_for(sdf: PySparkDataFrame, column_name: str) -> Column:

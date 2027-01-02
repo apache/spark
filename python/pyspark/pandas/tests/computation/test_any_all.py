@@ -23,6 +23,15 @@ from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
 class FrameAnyAllMixin:
+    def test_string_all_any(self):
+        pdf = pd.DataFrame({"a": ["0", "false", ""], "b": ["", "x", ""]}, dtype=object)
+        pdf["n"] = [0, 1, 0]
+        psdf = ps.from_pandas(pdf)
+        for axis in [0, 1]:
+            with self.subTest(axis=axis):
+                self.assert_eq(psdf.all(axis=axis), pdf.all(axis=axis))
+                self.assert_eq(psdf.any(axis=axis), pdf.any(axis=axis))
+
     def test_all(self):
         pdf = pd.DataFrame(
             {
