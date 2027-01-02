@@ -170,6 +170,10 @@ class RunPrmergeTestsTests(unittest.TestCase):
             with self.subTest(name):
                 passed, errors = self._run(tests)
                 self.assertFalse(passed)
-                self.assertIn("If dev/prmerge/ is behind master", errors)
+                self.assertIn(
+                    f"git fetch {merge_spark_pr.PUSH_REMOTE_NAME} master"
+                    " && git checkout --detach FETCH_HEAD",
+                    errors,
+                )
         self.assertEqual(self._run(passing), (True, ""))
         self.assertEqual(self._run(passing, symlink=True), (True, ""))
