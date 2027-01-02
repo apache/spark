@@ -242,6 +242,41 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     }
   }
 
+  test("SPARK-61337: CHECK violations list only values from the row") {
+    def check(columns: String, condition: String, row: String, expected: String): Unit = {
+      withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
+        sql(s"CREATE TABLE $t ($columns, CONSTRAINT c1 CHECK ($condition)) $defaultUsing")
+        assert(getCheckConstraint(loadTable(nonPartitionCatalog, "ns", "tbl")).predicate() == null)
+        checkError(
+          exception = intercept[SparkRuntimeException] {
+            sql(s"INSERT INTO $t VALUES ($row)")
+          },
+          condition = "CHECK_CONSTRAINT_VIOLATION",
+          sqlState = "23001",
+          parameters = Map(
+            "constraintName" -> "c1",
+            "expression" -> condition,
+            "values" -> expected))
+      }
+    }
+
+    withSessionVariable("v", "w") {
+      sql("DECLARE VARIABLE v STRING DEFAULT 'x'")
+      sql("DECLARE VARIABLE w STRING DEFAULT 'y'")
+      Seq(false, true).foreach { legacy =>
+        withSQLConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_CHECK_CONSTRAINT.key -> legacy.toString) {
+          check("owner STRING", "owner <> current_user AND owner <> v", "'x'", " - owner : x")
+          // The column names shadow the function and variable. Keep w to force the SQL text path.
+          check("owner STRING, current_user STRING, v STRING",
+            "owner = current_user OR owner = v OR owner = w", "'a', 'b', 'c'",
+            " - current_user : b\n - owner : a\n - v : c")
+          check("a ARRAY<STRING>", "a[0] <> v", "array('x')", " - a[0] : x")
+          check("id INT", "v = w", "1", "")
+        }
+      }
+    }
+  }
+
   test("SPARK-62678: CREATE TABLE stores the predicate of a row value comparison by its fields") {
     // As for the comparisons of the fields written out, so that a write checks the predicate.
     withSQLConf(SQLConf.LEGACY_ROW_VALUE_COMPARISON_AS_STRUCT.key -> "false") {
