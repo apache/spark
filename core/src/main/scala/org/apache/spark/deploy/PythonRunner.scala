@@ -56,9 +56,10 @@ object PythonRunner {
     val apiMode = sparkConf.get(SPARK_API_MODE).toLowerCase(Locale.ROOT)
     val isAPIModeClassic = apiMode == "classic"
     val isAPIModeConnect = apiMode == "connect"
+    val remote = sparkConf.getOption("spark.remote")
 
     var gatewayServer: Option[Py4JServer] = None
-    if (sparkConf.getOption("spark.remote").isEmpty || isAPIModeClassic) {
+    if (remote.isEmpty || isAPIModeClassic) {
       gatewayServer = Some(new Py4JServer(sparkConf))
 
       val thread = new Thread(() => Utils.logUncaughtExceptions { gatewayServer.get.start() })
@@ -84,7 +85,7 @@ object PythonRunner {
     // Launch Python process
     val builder = new ProcessBuilder((Seq(pythonExec, formattedPythonFile) ++ otherArgs).asJava)
     val env = builder.environment()
-    if (sparkConf.getOption("spark.remote").nonEmpty || isAPIModeConnect) {
+    if (remote.nonEmpty || isAPIModeConnect) {
       // For non-local remote, pass configurations to environment variables so
       // Spark Connect client sets them. For local remotes, they will be set
       // via Py4J.
@@ -94,10 +95,10 @@ object PythonRunner {
         env.put(s"PYSPARK_REMOTE_INIT_CONF_$idx", compact(render(group)))
       }
     }
-    if (isAPIModeClassic) {
+    if (remote.isEmpty && isAPIModeClassic) {
       sparkConf.getOption("spark.master").foreach(url => env.put("MASTER", url))
     } else {
-      sparkConf.getOption("spark.remote").foreach(url => env.put("SPARK_REMOTE", url))
+      remote.foreach(url => env.put("SPARK_REMOTE", url))
     }
     env.put("PYTHONPATH", pythonPath)
     // This is equivalent to setting the -u flag; we use it because ipython doesn't support -u:

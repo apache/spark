@@ -1978,6 +1978,18 @@ class SparkSubmitSuite
     }
   }
 
+  test("SPARK-60365: --remote reaches a Python application in the default API mode") {
+    val remote = "sc://localhost:15002"
+    val pyFile = File.createTempFile("remote_env_test", ".py")
+    try {
+      Files.writeString(pyFile.toPath,
+        "import os, sys\nassert os.environ.get('SPARK_REMOTE') == sys.argv[1]\n")
+      runSparkSubmit(Seq("--remote", remote, pyFile.getAbsolutePath, remote))
+    } finally {
+      Files.deleteIfExists(pyFile.toPath)
+    }
+  }
+
   // Requires Python dependencies for Spark Connect. Should be enabled by default.
   ignore("Spark Connect application submission (Python)") {
     val pyFile = File.createTempFile("remote_test", ".py")
