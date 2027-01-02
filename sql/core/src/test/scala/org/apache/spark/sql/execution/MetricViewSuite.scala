@@ -813,4 +813,12 @@ abstract class MetricViewSuite extends QueryTest {
         queryContext = Array(ExpectedContext(fragment = "measure(region)", start = 7, stop = 21)))
     }
   }
+
+  test("SPARK-63183: DELETE from a metric view fails analysis") {
+    val metricView = MetricView("0.1", AssetSource(testTableName), None, testMetricViewColumns)
+    withMetricView(testMetricViewName, metricView) {
+      val e = intercept[AnalysisException](sql(s"DELETE FROM $testMetricViewName"))
+      assert(e.getCondition == "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE")
+    }
+  }
 }
