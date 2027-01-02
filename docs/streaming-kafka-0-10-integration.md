@@ -332,7 +332,7 @@ For Scala and Java applications, if you are using SBT or Maven for project manag
 
 ### Security
 
-See [Structured Streaming Security](structured-streaming-kafka-integration.html#security).
+See [Structured Streaming Security](streaming/structured-streaming-kafka-integration.html#security).
 
 ##### Additional Caveats
 
