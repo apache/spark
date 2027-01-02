@@ -407,6 +407,10 @@ object RewriteWithExpression extends Rule[LogicalPlan] {
       case inPlace: RowValueReadInPlace => inlineWithsThatGainNothing(inPlace)
       // The `With`s under this marker stay where they are, as the marker documents.
       case inPlace: KeepWithInPlace => inlineWithsThatGainNothing(inPlace)
+      // The first condition of a CASE is always evaluated, but a project would read its copy of a
+      // nondeterministic operand apart from the copies in the other conditions.
+      case _ if !e.deterministic && e.containsTag(CaseWhen.SIMPLE_CASE_OPERAND) =>
+        inlineWithsThatGainNothing(e)
       // Do not handle nested With in one pass. Leave it to the next rule executor batch.
       case w: With if !isNestedWith =>
         // Rewrite nested With expressions first

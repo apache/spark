@@ -567,16 +567,18 @@ object CaseWhen {
   }
 
   /**
-   * The id of the simple CASE whose operand this is, which transforms carry to each copy of the
-   * operand. See `MemoizeSimpleCaseOperand`.
+   * Marks the operand of a simple CASE, and each part of it that is nondeterministic on its own.
+   * The first number is the id of the CASE, and the second one tells the operand itself (0) from
+   * its parts. Transforms carry the mark to each copy. See `MarkSimpleCaseOperandParts` and
+   * `MemoizeSimpleCaseOperand`.
    */
-  val SIMPLE_CASE_OPERAND = TreeNodeTag[Long]("simple_case_operand")
+  val SIMPLE_CASE_OPERAND = TreeNodeTag[(Long, Int)]("simple_case_operand")
 
   private val nextSimpleCaseId = new AtomicLong()
 
   def markSimpleCaseOperand(operand: Expression): Unit = operand match {
     case _: Literal =>
-    case _ => operand.setTagValue(SIMPLE_CASE_OPERAND, nextSimpleCaseId.getAndIncrement())
+    case _ => operand.setTagValue(SIMPLE_CASE_OPERAND, (nextSimpleCaseId.getAndIncrement(), 0))
   }
 }
 
