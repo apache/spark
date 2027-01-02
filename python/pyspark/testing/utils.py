@@ -39,10 +39,17 @@ from typing import (
 from pyspark import SparkConf
 from pyspark.errors import PySparkAssertionError, PySparkException, PySparkTypeError
 from pyspark.errors.exceptions.base import QueryContextType
-from pyspark.sql import Row
+from pyspark.sql import Column, Row
 from pyspark.sql.dataframe import DataFrame
 from pyspark.sql.functions import col, when
-from pyspark.sql.types import StructField, StructType, VariantVal
+from pyspark.sql.types import (
+    BooleanType,
+    DataType,
+    NumericType,
+    StructField,
+    StructType,
+    VariantVal,
+)
 
 __all__ = ["assertDataFrameEqual", "assertSchemaEqual"]
 
@@ -849,7 +856,9 @@ def assertDataFrameEqual(
         When set to `False` (default), column data types are checked and the function fails if they
         are different.
         When set to `True`, the schema equality check will succeed even if column data types are
-        different and the function will attempt to compare rows.
+        different and the function will attempt to compare rows. Columns that have the same data
+        type in both DataFrames are compared as usual. Columns that have different data types are
+        compared by their string representation, in which whole numbers have no fractional part.
 
         .. versionadded:: 4.0.0
     maxErrors : bool, optional
@@ -1120,23 +1129,35 @@ def assertDataFrameEqual(
         actual = rename_dataframe_columns(actual)
         expected = rename_dataframe_columns(expected)
 
-    def cast_columns_to_string(df: DataFrame) -> DataFrame:
-        """Cast all DataFrame columns to string for comparison"""
-        for col_name in df.columns:
-            # Add logic to remove trailing .0 for float columns that are whole numbers
-            df = df.withColumn(
-                col_name,
-                when(
-                    (col(col_name).cast("float").isNotNull())
-                    & (col(col_name).cast("float") == col(col_name).cast("int")),
-                    col(col_name).cast("int").cast("string"),
-                ).otherwise(col(col_name).cast("string")),
-            )
-        return df
+    def cast_different_columns_to_string(df1: DataFrame, df2: DataFrame):
+        """
+        Cast the columns that have different types in the two DataFrames to string for comparison.
+        Columns that have the same type are left alone: their values can be compared directly, while
+        a cast can fail or make different values equal.
+        """
 
-    if ignoreColumnType:
-        actual = cast_columns_to_string(actual)
-        expected = cast_columns_to_string(expected)
+        def to_string(name: str, data_type: DataType, other_type: DataType) -> Column:
+            column = col(name)
+            if isinstance(data_type, BooleanType) and isinstance(other_type, NumericType):
+                column = column.cast("int")
+            string = column.cast("string")
+            # Remove the fractional part of whole numbers, so that 1, 1.0 and "1.0" are equal.
+            # Use decimals, as they are exact, and try_cast, as the string may not be a number.
+            number = string.try_cast("decimal(38, 18)")
+            whole_number = number.try_cast("decimal(20, 0)")
+            return when(number == whole_number, whole_number.cast("string")).otherwise(string)
+
+        for field1, field2 in zip(df1.schema, df2.schema):
+            type1, type2 = field1.dataType, field2.dataType
+            # simpleString does not contain the nullability of nested fields.
+            if type1.simpleString() != type2.simpleString():
+                df1 = df1.withColumn(field1.name, to_string(field1.name, type1, type2))
+                df2 = df2.withColumn(field2.name, to_string(field2.name, type2, type1))
+        return df1, df2
+
+    # A list of Rows has no schema, so there are no column types to ignore.
+    if ignoreColumnType and not isinstance(actual, list) and not isinstance(expected, list):
+        actual, expected = cast_different_columns_to_string(actual, expected)
 
     def compare_rows(r1: Row, r2: Row):
         def compare_vals(val1, val2):
