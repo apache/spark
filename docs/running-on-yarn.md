@@ -407,6 +407,23 @@ To use a custom metrics.properties for the application master and executors, upd
   <td>1.2.0</td>
 </tr>
 <tr>
+  <td><code>spark.yarn.executor.registrationTimeout</code></td>
+  <td>(none)</td>
+  <td>
+    How long to wait for an executor to register with the driver once a launcher thread starts
+    the launch. This includes the NodeManager start request and resource localization. It excludes
+    time waiting for YARN allocation or for a launcher thread. If set, the ApplicationMaster
+    periodically checks with the driver, releases containers for executors that have not registered
+    and requests replacements as needed. A timeout that requires a replacement follows the
+    executor failure policy. If <code>spark.yarn.executor.launch.excludeOnFailure.enabled</code>
+    is enabled, it also counts towards the node's failure threshold. YARN can allocate another
+    container on the same node before it is excluded. Choose a positive duration that allows for
+    slow launches. Recovery requires an available launcher thread and a responsive driver.
+    By default there is no registration deadline.
+  </td>
+  <td>4.5.0</td>
+</tr>
+<tr>
   <td><code>spark.yarn.am.defaultJavaOptions</code></td>
   <td>(none)</td>
   <td>

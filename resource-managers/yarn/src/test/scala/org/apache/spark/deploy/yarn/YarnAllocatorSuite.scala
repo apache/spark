@@ -22,6 +22,8 @@ import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable
+import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.net.{Node, NodeBase}
@@ -35,6 +37,7 @@ import org.mockito.Mockito._
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import org.scalatest.PrivateMethodTester
+import org.scalatest.concurrent.Eventually
 import org.scalatest.matchers.must.Matchers
 import org.scalatest.matchers.should.Matchers._
 
@@ -46,9 +49,10 @@ import org.apache.spark.internal.config._
 import org.apache.spark.resource.{ExecutorResourceRequests, ResourceProfile, TaskResourceRequests}
 import org.apache.spark.resource.ResourceUtils.{AMOUNT, GPU}
 import org.apache.spark.resource.TestResourceIDs._
-import org.apache.spark.rpc.RpcEndpointRef
+import org.apache.spark.rpc.{RpcCallContext, RpcEndpointRef}
 import org.apache.spark.scheduler.SplitInfo
 import org.apache.spark.scheduler.cluster.CoarseGrainedClusterMessages.DecommissionExecutorsOnHost
+import org.apache.spark.scheduler.cluster.YarnSchedulerBackend.{ExpireUnregisteredExecutors, ReserveExecutorIds}
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.ManualClock
 
@@ -124,6 +128,7 @@ class YarnAllocatorSuite extends SparkFunSuite
       "--class", "SomeClass")
     val sparkConfClone = sparkConf.clone()
     sparkConfClone
+      .remove(EXECUTOR_REGISTRATION_TIMEOUT)
       .set(EXECUTOR_INSTANCES, maxExecutors)
       .set(EXECUTOR_CORES, 5)
       .set(EXECUTOR_MEMORY, 2048L)
@@ -173,6 +178,265 @@ class YarnAllocatorSuite extends SparkFunSuite
     ContainerStatus.newInstance(containerId, containerState, diagnostics, exitStatus)
   }
 
+  private val registrationTimeout = Map(EXECUTOR_REGISTRATION_TIMEOUT.key -> "10s")
+
+  private def expiration(ids: String*): ExpireUnregisteredExecutors = {
+    ExpireUnregisteredExecutors(appAttemptId.getAttemptId, ids)
+  }
+
+  test("SPARK-55974: registration timeouts are disabled by default") {
+    val (handler, _) = createAllocator(1)
+    handler.updateResourceRequests()
+    handler.handleAllocatedContainers(Seq(createContainer("host1")))
+    clock.advance(24 * 60 * 60 * 1000L)
+    handler.updateResourceRequests()
+    verify(rpcEndPoint, never()).ask[Int](ReserveExecutorIds(appAttemptId.getAttemptId, 1))
+    verify(rpcEndPoint, never()).ask[Seq[String]](expiration("1"))
+    handler.getNumExecutorsRunning should be (1)
+    handler.getNumReleasedContainers should be (0)
+  }
+
+  for (enabled <- Seq(false, true)) {
+    test(s"SPARK-55974: replace stalled launches with node exclusion enabled=$enabled") {
+      val client = spy[AMRMClient[ContainerRequest]](rmClient)
+      val (handler, _) = createAllocator(1, client, registrationTimeout ++ Map(
+        YARN_EXECUTOR_LAUNCH_EXCLUDE_ON_FAILURE_ENABLED.key -> enabled.toString,
+        MAX_FAILED_EXEC_PER_NODE.key -> "1"))
+      handler.updateResourceRequests()
+      clock.advance(60000) // Time spent waiting for the RM must not count.
+      val stuck = Seq(createContainer("host1"), createContainer("host1"))
+      for ((container, id) <- stuck.zip(Seq("1", "2"))) {
+        val check = expiration(id)
+        when(rpcEndPoint.ask[Seq[String]](check)).thenReturn(Future.successful(Seq(id)))
+        handler.handleAllocatedContainers(Seq(container))
+        clock.advance(9999)
+        handler.updateResourceRequests()
+        verify(rpcEndPoint, never()).ask[Seq[String]](check)
+        handler.getNumContainersPendingAllocate should be (0)
+        clock.advance(1)
+        handler.updateResourceRequests()
+        handler.updateResourceRequests()
+        verify(rpcEndPoint).ask[Seq[String]](check)
+        verify(client).releaseAssignedContainer(container.getId)
+        handler.getNumContainersPendingAllocate should be (1)
+        handler.getNumExecutorsRunning should be (0)
+        handler.executorIdToContainer should be (empty)
+        handler.allocatedContainerToHostMap should be (empty)
+        handler.allocatedHostToContainersMapPerRPId(defaultRPId) should be (empty)
+        val failures = if (enabled) id.toInt else 0
+        handler.failureTracker.numFailuresOnHost("host1") should be (failures)
+        verify(client, times(if (failures > 1) 1 else 0))
+          .updateBlacklist(Seq("host1").asJava, Collections.emptyList())
+      }
+      handler.getNumReleasedContainers should be (2)
+      handler.handleAllocatedContainers(Seq(createContainer("host2")))
+      handler.processCompletedContainers(stuck.reverse.map(c =>
+        createContainerStatus(c.getId, ContainerExitStatus.ABORTED)))
+      handler.updateResourceRequests()
+      handler.getNumExecutorsRunning should be (1)
+      handler.getNumContainersPendingAllocate should be (0)
+      handler.getNumExecutorsFailed should be (2)
+      handler.getNumUnexpectedContainerRelease should be (0)
+    }
+  }
+
+  test("SPARK-55974: keep heartbeating and retry the same batch as more executors become due") {
+    val client = spy[AMRMClient[ContainerRequest]](rmClient)
+    doReturn(mock(classOf[AllocateResponse])).when(client)
+      .allocate(org.mockito.ArgumentMatchers.anyFloat())
+    val (handler, _) = createAllocator(2, client, registrationTimeout)
+    val reply = Promise[Seq[String]]()
+    when(rpcEndPoint.ask[Seq[String]](expiration("1")))
+      .thenReturn(Future.failed(new java.util.concurrent.TimeoutException()))
+      .thenReturn(reply.future)
+    when(rpcEndPoint.ask[Seq[String]](expiration("2"))).thenReturn(Future.successful(Seq("2")))
+    handler.updateResourceRequests()
+    handler.handleAllocatedContainers(Seq(createContainer("host1")))
+    clock.advance(9000)
+    handler.handleAllocatedContainers(Seq(createContainer("host2")))
+    clock.advance(1000)
+    handler.allocateResources()
+    clock.advance(9000)
+    handler.allocateResources()
+    handler.allocateResources()
+    verify(client, times(3)).allocate(org.mockito.ArgumentMatchers.anyFloat())
+    verify(rpcEndPoint, times(2)).ask[Seq[String]](expiration("1"))
+    verify(rpcEndPoint, never()).ask[Seq[String]](expiration("2"))
+    handler.getNumReleasedContainers should be (0)
+    handler.getNumExecutorsFailed should be (0)
+    reply.success(Seq.empty)
+    handler.updateResourceRequests()
+    handler.updateResourceRequests()
+    verify(rpcEndPoint).ask[Seq[String]](expiration("2"))
+    handler.executorIdToContainer.keySet should be (Set("1"))
+    handler.getNumContainersPendingAllocate should be (1)
+  }
+
+  test("SPARK-55974: replace only missing executors in the affected resource profile") {
+    val (handler, _) = createAllocator(1, additionalConfigs = registrationTimeout)
+    val profile = new ResourceProfile(new ExecutorResourceRequests().cores(1).requests,
+      new TaskResourceRequests().requests)
+    handler.requestTotalExecutorsWithPreferredLocalities(
+      Map(defaultRP -> 1, profile -> 1), Map.empty, Map.empty, Set.empty)
+    when(rpcEndPoint.ask[Seq[String]](expiration("1", "2")))
+      .thenReturn(Future.successful(Seq("2")))
+    handler.updateResourceRequests()
+    handler.handleAllocatedContainers(Seq(createContainer("host1")))
+    handler.handleAllocatedContainers(Seq(
+      createContainer("host2", priority = Priority.newInstance(profile.id))))
+    clock.advance(10000)
+    handler.updateResourceRequests()
+    handler.updateResourceRequests()
+    handler.getPendingAllocate(defaultRPId) should be (empty)
+    handler.getPendingAllocate(profile.id).size should be (1)
+    handler.executorIdToContainer.keySet should be (Set("1"))
+    handler.getNumExecutorsFailed should be (1)
+  }
+
+  test("SPARK-55974: scale-down suppresses redundant replacements and failure accounting") {
+    for (target <- Seq(0, 1)) {
+      val (handler, _) = createAllocator(target + 1, additionalConfigs =
+        registrationTimeout + (YARN_EXECUTOR_LAUNCH_EXCLUDE_ON_FAILURE_ENABLED.key -> "true"))
+      when(rpcEndPoint.ask[Seq[String]](expiration("1"))).thenReturn(Future.successful(Seq("1")))
+      handler.updateResourceRequests()
+      handler.handleAllocatedContainers(Seq(createContainer("host1")))
+      clock.advance(10000)
+      handler.updateResourceRequests()
+      handler.requestTotalExecutorsWithPreferredLocalities(
+        Map(defaultRP -> target), Map.empty, Map.empty, Set.empty)
+      handler.updateResourceRequests()
+      handler.getNumReleasedContainers should be (1)
+      handler.getNumExecutorsFailed should be (0)
+      handler.failureTracker.numFailuresOnHost("host1") should be (0)
+      handler.getNumContainersPendingAllocate should be (target)
+    }
+  }
+
+  test("SPARK-55974: completion, kill and loss queries take precedence over a late reply") {
+    val (handler, _) = createAllocator(3, additionalConfigs = registrationTimeout)
+    val containers = Seq("host1", "host2", "host3").map(host => createContainer(host))
+    val check = expiration("1", "2", "3")
+    val reply = Promise[Seq[String]]()
+    when(rpcEndPoint.ask[Seq[String]](check)).thenReturn(reply.future)
+    handler.updateResourceRequests()
+    handler.handleAllocatedContainers(containers)
+    clock.advance(10000)
+    handler.updateResourceRequests()
+    handler.processCompletedContainers(Seq(
+      createContainerStatus(containers.head.getId, ContainerExitStatus.PREEMPTED)))
+    handler.killExecutor("2")
+    handler.enqueueGetLossReasonRequest("3", mock(classOf[RpcCallContext]))
+    handler.getNumPendingLossReasonRequests should be (1)
+    reply.success(Seq("1", "2", "3"))
+    handler.updateResourceRequests()
+    handler.getNumReleasedContainers should be (1)
+    handler.getNumContainersPendingAllocate should be (2)
+    handler.processCompletedContainers(Seq(
+      createContainerStatus(containers.last.getId, ContainerExitStatus.PREEMPTED)))
+    handler.getNumExecutorsFailed should be (0)
+    handler.getNumPendingLossReasonRequests should be (0)
+  }
+
+  test("SPARK-55974: exclude the launcher queue and ignore late launch callbacks") {
+    val (handler, _) = createAllocator(2, additionalConfigs = Map(
+      "spark.yarn.launchContainers" -> "true",
+      EXECUTOR_REGISTRATION_TIMEOUT.key -> "10s"))
+    val reservation = Promise[Int]()
+    val request = ReserveExecutorIds(appAttemptId.getAttemptId, 2)
+    when(rpcEndPoint.ask[Int](request)).thenReturn(reservation.future)
+    val queued = createContainer("host1")
+    val launched = createContainer("host2")
+    val check = expiration("1", "2")
+    when(rpcEndPoint.ask[Seq[String]](check)).thenReturn(Future.successful(Seq("2")))
+    try {
+      handler.updateResourceRequests()
+      handler.handleAllocatedContainers(Seq(queued, launched))
+      verify(rpcEndPoint).ask[Int](request)
+      // Hold both real launchers at the reservation and simulate their callbacks out of order.
+      val begin = PrivateMethod[Boolean](Symbol("beginLaunch"))
+      assert(handler.invokePrivate(begin("2", launched.getId)))
+      clock.advance(10000)
+      handler.updateResourceRequests()
+      assert(handler.invokePrivate(begin("1", queued.getId)))
+      clock.advance(9999)
+      handler.updateResourceRequests()
+      verify(rpcEndPoint, never()).ask[Seq[String]](check)
+      handler.getNumExecutorsFailed should be (0)
+      clock.advance(1)
+      handler.updateResourceRequests()
+      handler.updateResourceRequests()
+      verify(rpcEndPoint).ask[Seq[String]](check)
+      handler.getNumExecutorsStarting should be (1)
+      handler.getNumReleasedContainers should be (1)
+      handler.getNumContainersPendingAllocate should be (1)
+
+      val update = PrivateMethod[Unit](Symbol("updateInternalState"))
+      handler.invokePrivate(update(defaultRPId, "2", launched))
+      handler.getNumExecutorsStarting should be (1)
+      handler.getNumExecutorsRunning should be (0)
+      handler.getNumExecutorsFailed should be (1)
+      handler.processCompletedContainers(Seq(
+        createContainerStatus(queued.getId, ContainerExitStatus.PREEMPTED)))
+      assert(!handler.invokePrivate(begin("1", queued.getId)))
+      handler.getNumExecutorsStarting should be (0)
+    } finally {
+      reservation.failure(new java.util.concurrent.TimeoutException())
+      handler.stop()
+    }
+  }
+
+  test("SPARK-55974: a failed ID reservation releases the batch before any launch") {
+    val client = spy[AMRMClient[ContainerRequest]](rmClient)
+    val (handler, _) = createAllocator(1, client,
+      registrationTimeout + ("spark.yarn.launchContainers" -> "true"))
+    val grant = createContainer("host1")
+    val request = ReserveExecutorIds(appAttemptId.getAttemptId, 1)
+    when(rpcEndPoint.ask[Int](request)).thenReturn(Future.failed(
+      new java.util.concurrent.TimeoutException()))
+    when(rpcEndPoint.ask[Seq[String]](expiration("1"))).thenReturn(Future.successful(Seq("1")))
+    try {
+      handler.updateResourceRequests()
+      handler.handleAllocatedContainers(Seq(grant))
+      Eventually.eventually(Eventually.timeout(10.seconds)) {
+        verify(client).releaseAssignedContainer(grant.getId)
+      }
+      handler.updateResourceRequests()
+      handler.updateResourceRequests()
+      verify(client).releaseAssignedContainer(grant.getId)
+      handler.getNumExecutorsStarting should be (0)
+      handler.getNumExecutorsRunning should be (0)
+      handler.getNumExecutorsFailed should be (0)
+      handler.getNumContainersPendingAllocate should be (1)
+      handler.getNumReleasedContainers should be (1)
+      handler.processCompletedContainers(Seq(
+        createContainerStatus(grant.getId, ContainerExitStatus.ABORTED)))
+      handler.getNumReleasedContainers should be (0)
+      handler.getNumUnexpectedContainerRelease should be (0)
+      handler.getNumExecutorsFailed should be (0)
+    } finally {
+      handler.stop()
+    }
+  }
+
+  test("SPARK-55974: retired launches clear driver tracking without a second release") {
+    val (handler, _) = createAllocator(2, additionalConfigs = registrationTimeout)
+    val check = expiration("1", "2")
+    when(rpcEndPoint.ask[Seq[String]](check)).thenReturn(Future.successful(Seq("1", "2")))
+    handler.updateResourceRequests()
+    val completed = createContainer("host1")
+    handler.handleAllocatedContainers(Seq(completed, createContainer("host2")))
+    handler.processCompletedContainers(Seq(
+      createContainerStatus(completed.getId, ContainerExitStatus.PREEMPTED)))
+    handler.killExecutor("2")
+    handler.updateResourceRequests()
+    handler.updateResourceRequests()
+    clock.advance(10000)
+    handler.updateResourceRequests()
+    verify(rpcEndPoint).ask[Seq[String]](check)
+    handler.getNumReleasedContainers should be (1)
+    handler.getNumExecutorsFailed should be (0)
+    handler.getNumContainersPendingAllocate should be (2)
+  }
 
   test("single container allocated") {
     // request a single container and receive it

@@ -277,6 +277,17 @@ package object config extends Logging {
       .intConf
       .createWithDefault(25)
 
+  private[spark] val EXECUTOR_REGISTRATION_TIMEOUT =
+    ConfigBuilder("spark.yarn.executor.registrationTimeout")
+      .doc("Maximum time to wait for an executor to register with the driver " +
+        "after its launch starts. If the executor fails to register in time, " +
+        "the ApplicationMaster releases its container and requests a replacement " +
+        "if needed. Disabled by default.")
+      .version("4.5.0")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .checkValue(_ > 0, "The executor registration timeout must be positive.")
+      .createOptional
+
   private[spark] val MAX_REPORTER_THREAD_FAILURES =
     ConfigBuilder("spark.yarn.scheduler.reporterThread.maxFailures")
       .version("1.2.0")
