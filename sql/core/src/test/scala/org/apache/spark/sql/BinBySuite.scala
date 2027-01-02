@@ -193,6 +193,99 @@ class BinBySuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  // Runs `f` with the fixed-point analyzer, and then with the single-pass analyzer.
+  private def withEachAnalyzer(f: Boolean => Unit): Unit = {
+    Seq(false, true).foreach { singlePass =>
+      withSQLConf(
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+        f(singlePass)
+      }
+    }
+  }
+
+  test("BIN BY keeps the letter case of each input column") {
+    withEachAnalyzer { singlePass =>
+      withSQLConf(
+          SQLConf.BIN_BY_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        // The input repeats the DISTRIBUTE column, or the clause spells it in another letter case.
+        Seq(Seq("value", "VALUE") -> "value", Seq("value") -> "VALUE").foreach {
+          case (values, distribute) =>
+            val df = spark.sql(
+              s"""SELECT * FROM (SELECT ts_start, ts_end, ${values.mkString(", ")} FROM VALUES
+                 |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:10:00', 100.0D)
+                 |  AS metrics(ts_start, ts_end, value))
+                 |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+                 |  DISTRIBUTE UNIFORM ($distribute))""".stripMargin)
+            val hint = s"singlePass=$singlePass, values=$values, distribute=$distribute"
+            val expected = Seq("ts_start", "ts_end") ++ values ++
+              Seq("bin_start", "bin_end", "bin_distribute_ratio")
+            assert(df.columns.toSeq == expected, hint)
+            val plan = df.queryExecution.executedPlan
+            val binByExec = plan.collectFirst { case b: BinByExec => b }
+              .getOrElse(fail(s"No BinByExec in plan:\n$plan"))
+            assert(binByExec.output.map(_.name) == expected, hint)
+            // Read the rows by position, because `collect` reads both copies from the first one.
+            val rows = plan.executeCollectPublic()
+            assert(rows.length == 2, hint)
+            rows.foreach { row =>
+              assert(values.indices.forall(copy => row.getDouble(2 + copy) == 50.0), s"$hint: $row")
+            }
+        }
+      }
+    }
+  }
+
+  test("ORDER BY and HAVING on a DISTRIBUTE column that is repeated in another letter case") {
+    withEachAnalyzer { singlePass =>
+      withSQLConf(
+          SQLConf.BIN_BY_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        // The first bin has the value 50.0 and the second one 30.0.
+        val from =
+          """FROM (SELECT ts_start, ts_end, value, VALUE FROM VALUES
+            |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:08:00', 80.0D)
+            |  AS metrics(ts_start, ts_end, value))
+            |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+            |  DISTRIBUTE UNIFORM (value))""".stripMargin
+        // `checkAnswer` needs an operator that the single-pass analyzer does not support.
+        def rows(query: String): Seq[Row] = spark.sql(query).collect().toSeq
+        withClue(s"singlePass=$singlePass: ") {
+          val firstBin = Row(tsAt("2024-01-01 00:00:00"))
+          val secondBin = Row(tsAt("2024-01-01 00:05:00"))
+          assert(rows(s"SELECT bin_start $from ORDER BY value") == Seq(secondBin, firstBin))
+          assert(rows(s"SELECT bin_start $from GROUP BY bin_start HAVING sum(value) = 50") ==
+            Seq(firstBin))
+          // `value` in HAVING is the grouping column, not the alias, whose value is 1.
+          assert(rows(s"SELECT count(*) AS value $from GROUP BY value HAVING value > 10") ==
+            Seq(Row(1), Row(1)))
+        }
+      }
+    }
+  }
+
+  test("na.replace finds a DISTRIBUTE column in every letter case") {
+    withSQLConf(
+        SQLConf.BIN_BY_ENABLED.key -> "true",
+        SQLConf.CASE_SENSITIVE.key -> "false",
+        SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      // The first bin has the value 50.0 and the second one 30.0.
+      val df = spark.sql(
+        """SELECT * EXCEPT (ts_start, ts_end, bin_start, bin_end, bin_distribute_ratio)
+          |FROM (SELECT ts_start, ts_end, value, VALUE FROM VALUES
+          |  (TIMESTAMP '2024-01-01 00:00:00', TIMESTAMP '2024-01-01 00:08:00', 80.0D)
+          |  AS metrics(ts_start, ts_end, value))
+          |BIN BY (RANGE ts_start TO ts_end BIN WIDTH INTERVAL '5' MINUTE
+          |  DISTRIBUTE UNIFORM (value))""".stripMargin)
+      checkAnswer(df.na.replace("VALUE", Map(50.0 -> 1.0)), Seq(Row(1.0, 1.0), Row(30.0, 30.0)))
+    }
+  }
+
   test("BIN BY passes a single-bin range through with ratio 1.0") {
     withSQLConf(
         SQLConf.BIN_BY_ENABLED.key -> "true",

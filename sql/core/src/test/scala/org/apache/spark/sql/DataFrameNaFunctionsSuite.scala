@@ -378,6 +378,33 @@ class DataFrameNaFunctionsSuite extends SharedSparkSession {
     assert(out1(5) === Row(null, null, null))
   }
 
+  test("SPARK-63413: replace finds a column by the case sensitivity of the session") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val df = Seq(1.0, 2.0).toDF("value")
+      checkAnswer(df.na.replace("VALUE", Map(1.0 -> 9.0)), Seq(Row(9.0), Row(2.0)))
+      // Both columns are the same column of `df`, so each call replaces both.
+      val repeated = df.selectExpr("value", "VALUE")
+      val replacedBoth = Seq(Row(9.0, 9.0), Row(2.0, 2.0))
+      checkAnswer(repeated.na.replace("value", Map(1.0 -> 9.0)), replacedBoth)
+      checkAnswer(repeated.na.replace("*", Map(1.0 -> 9.0)), replacedBoth)
+      checkAnswer(repeated.na.replace(Seq("VALUE"), Map(1.0 -> 9.0)), replacedBoth)
+      checkAnswer(repeated.na.replace(Seq("value", "VALUE"), Map(1.0 -> 9.0)), replacedBoth)
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      val df = Seq((1.0, 1.0)).toDF("value", "VALUE")
+      checkAnswer(df.na.replace("value", Map(1.0 -> 9.0)), Row(9.0, 1.0))
+      checkAnswer(df.na.replace("VALUE", Map(1.0 -> 9.0)), Row(1.0, 9.0))
+    }
+  }
+
+  test("SPARK-63413: replace keeps a column of the same name from the other side of a join") {
+    val left = Seq((1, 1.0)).toDF("id", "value").as("x")
+    val right = Seq((1, 1.0)).toDF("id", "value").as("y")
+    checkAnswer(
+      left.join(right, $"x.id" === $"y.id").na.replace("x.value", Map(1.0 -> 9.0)),
+      Row(1, 9.0, 1, 1.0))
+  }
+
   test("replace with null") {
     val input = Seq[(String, java.lang.Double, java.lang.Boolean)](
       ("Bob", 176.5, true),

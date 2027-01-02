@@ -118,8 +118,10 @@ final class DataFrameNaFunctions private[sql](df: DataFrame)
     }
 
     val output = df.resolvedPlan.output
+    // A lookup by id, so a copy of a column in another letter case is replaced too.
+    val attrSet = AttributeSet(attrs)
     val projections = output.map { attr =>
-      if (attrs.contains(attr) && (attr.dataType == targetColumnType ||
+      if (attrSet.contains(attr) && (attr.dataType == targetColumnType ||
         (attr.dataType.isInstanceOf[NumericType] && targetColumnType == DoubleType))) {
         replaceCol(attr, replacementMap)
       } else {

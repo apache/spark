@@ -64,7 +64,7 @@ case class BinByExec(
     s"BinBy appends exactly 3 columns (bin_start, bin_end, bin_distribute_ratio), got $numAppended")
 
   override def output: Seq[Attribute] =
-    child.output.map(a => distributeReplacements.getOrElse(a, a)) ++ appendedAttributes
+    BinBy.replaceDistributeColumns(child.output, distributeReplacements) ++ appendedAttributes
 
   override def producedAttributes: AttributeSet =
     AttributeSet(scaledDistributeColumns ++ appendedAttributes)

@@ -20,7 +20,7 @@ package org.apache.spark.sql.analysis.resolver
 import java.util.{HashMap, HashSet}
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.analysis.UnresolvedStar
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedStar}
 import org.apache.spark.sql.catalyst.analysis.resolver.{
   GroupingModifier,
   NameResolutionParameters,
@@ -48,6 +48,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.util._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 
@@ -668,6 +669,39 @@ class NameScopeSuite extends SharedSparkSession {
         output = Seq(col1Integer, col2Integer)
       )
     )
+  }
+
+  test("A column that is repeated in another letter case counts once") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val col3InUpperCase = col3Boolean.withName("COL3")
+      val stack = newNameScopeStack()
+
+      stack.overwriteCurrent(
+        output = Some(Seq(col1Integer)),
+        hiddenOutput = Some(Seq(col1Integer, col3Boolean, col3InUpperCase))
+      )
+
+      stack.current.markScopeForHiddenOutputResolution()
+      assert(
+        stack.resolveMultipartName(Seq("col3")) == NameTarget(
+          candidates = Seq(col3Boolean),
+          output = Seq(col1Integer)
+        )
+      )
+
+      // Two different columns with the same name are still ambiguous.
+      val col3BooleanOther = AttributeReference(name = "col3", dataType = BooleanType)()
+      stack.overwriteCurrent(output = Some(Seq(col3Boolean, col3InUpperCase, col3BooleanOther)))
+      val nameTarget = stack.resolveMultipartName(Seq("col3"))
+      assert(nameTarget.candidates == Seq(col3Boolean, col3BooleanOther))
+      checkError(
+        exception = intercept[AnalysisException](
+          nameTarget.pickCandidate(UnresolvedAttribute("col3"))
+        ),
+        condition = "AMBIGUOUS_REFERENCE",
+        parameters = Map("name" -> "`col3`", "referenceNames" -> "[`col3`, `col3`]")
+      )
+    }
   }
 
   test("Hidden output gets properly propagated in a stack") {
