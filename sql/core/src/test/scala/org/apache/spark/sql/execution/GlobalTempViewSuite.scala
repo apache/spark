@@ -116,6 +116,19 @@ class GlobalTempViewSuite extends SharedSparkSession {
     }
   }
 
+  test("CREATE GLOBAL TEMP VIEW USING with a qualified view name") {
+    withTempPath { path =>
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"CREATE GLOBAL TEMP VIEW $globalTempDB.src USING parquet " +
+            s"OPTIONS (PATH '${path.toURI}')")
+        },
+        condition = "TEMP_VIEW_NAME_TOO_MANY_NAME_PARTS",
+        sqlState = "428EK",
+        parameters = Map("actualName" -> s"`$globalTempDB`.`src`"))
+    }
+  }
+
   test("CREATE TABLE LIKE should work for global temp view") {
     withTable("cloned") {
       withGlobalTempView("src") {

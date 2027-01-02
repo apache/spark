@@ -17,9 +17,9 @@
 
 package org.apache.spark.sql.execution.command.v1
 
-import java.io.File
+import java.io.{File, IOException}
 
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{Path, RawLocalFileSystem}
 import org.apache.hadoop.fs.permission.{AclEntry, AclEntryScope, AclEntryType, FsAction, FsPermission}
 
 import org.apache.spark.sql.{AnalysisException, Row}
@@ -39,8 +39,7 @@ import org.apache.spark.sql.internal.SQLConf
  */
 trait TruncateTableSuiteBase extends command.TruncateTableSuiteBase {
 
-  override val invalidPartColumnError =
-    "TRUNCATE TABLE ... PARTITION is not supported for tables that are not partitioned"
+  override val invalidPartColumnError = "because it is not a partitioned table"
 
   test("SPARK-30312: truncate table - keep acl/permission") {
     Seq(true, false).foreach { ignore =>
@@ -110,6 +109,30 @@ trait TruncateTableSuiteBase extends command.TruncateTableSuiteBase {
           }
         }
       }
+    }
+  }
+
+  test("truncate table - fail to remove the data of the table") {
+    withNamespaceAndTable("ns", "tbl") { t =>
+      sql(s"CREATE TABLE $t (col INT) $defaultUsing")
+      sql(s"INSERT INTO $t SELECT 1")
+      val location = spark.sessionState.catalog
+        .getTableMetadata(TableIdentifier("tbl", Some("ns")))
+        .location
+      withSQLConf(
+          "fs.file.impl" -> classOf[DeleteFailingLocalFileSystem].getName,
+          "fs.file.impl.disable.cache" -> "true") {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"TRUNCATE TABLE $t")
+          },
+          condition = "FAILED_TO_TRUNCATE_TABLE",
+          sqlState = "58030",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`ns`.`tbl`",
+            "path" -> s"'${new Path(location)}'"))
+      }
+      checkAnswer(spark.table(t), Row(1))
     }
   }
 
@@ -206,5 +229,12 @@ class TruncateTableSuite extends TruncateTableSuiteBase with CommandSuiteBase {
         )
       }
     }
+  }
+}
+
+/** A local file system that cannot delete files, to test a TRUNCATE TABLE that fails. */
+class DeleteFailingLocalFileSystem extends RawLocalFileSystem {
+  override def delete(f: Path, recursive: Boolean): Boolean = {
+    throw new IOException(s"Cannot delete $f")
   }
 }

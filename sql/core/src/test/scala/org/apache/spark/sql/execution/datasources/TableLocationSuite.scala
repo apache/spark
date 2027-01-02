@@ -20,22 +20,30 @@ package org.apache.spark.sql.execution.datasources
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
 class TableLocationSuite extends SharedSparkSession {
 
+  private def tableLocation(tableName: String): String =
+    spark.sessionState.catalog.getTableMetadata(TableIdentifier(tableName)).location.toString
+
   test("SPARK-44185: relative LOCATION in CTAS should be qualified with warehouse") {
     withSQLConf(SQLConf.ALLOW_NON_EMPTY_LOCATION_IN_CTAS.key -> "false") {
       withTable("ctas1", "ctas2") {
         sql("CREATE TABLE ctas1 USING parquet AS SELECT 1 AS ID")
-        val m = intercept[AnalysisException] {
-          // 'ctas1' should be qualified with warehouse path for the checker as same as
-          // table creation in catalog. Otherwise, the data could be polluted accidentally.
-          sql("CREATE TABLE ctas2 USING parquet LOCATION 'ctas1' AS SELECT 1 AS ID")
-        }.getMessage
-        assert(m.contains("CREATE-TABLE-AS-SELECT cannot create table with location to a " +
-          "non-empty directory"))
+        checkError(
+          exception = intercept[AnalysisException] {
+            // 'ctas1' should be qualified with warehouse path for the checker as same as
+            // table creation in catalog. Otherwise, the data could be polluted accidentally.
+            sql("CREATE TABLE ctas2 USING parquet LOCATION 'ctas1' AS SELECT 1 AS ID")
+          },
+          condition = "CREATE_TABLE_AS_SELECT_WITH_NON_EMPTY_LOCATION",
+          sqlState = "42K04",
+          parameters = Map(
+            "location" -> s"'${tableLocation("ctas1")}'",
+            "config" -> "\"spark.sql.legacy.allowNonEmptyLocationInCTAS\""))
       }
     }
   }
@@ -86,12 +94,16 @@ class TableLocationSuite extends SharedSparkSession {
             "AS SELECT 1 AS ID")
           // Table ctas2 does not exist in the catalog, so IF NOT EXISTS must not skip the
           // non-empty location check and overwrite the data of table ctas1.
-          val m = intercept[AnalysisException] {
-            sql(s"CREATE TABLE IF NOT EXISTS ctas2 USING parquet LOCATION '$tempLocation/ctas1' " +
-              "AS SELECT 2 AS ID")
-          }.getMessage
-          assert(m.contains("CREATE-TABLE-AS-SELECT cannot create table with location to a " +
-            "non-empty directory"))
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql(s"CREATE TABLE IF NOT EXISTS ctas2 USING parquet " +
+                s"LOCATION '$tempLocation/ctas1' AS SELECT 2 AS ID")
+            },
+            condition = "CREATE_TABLE_AS_SELECT_WITH_NON_EMPTY_LOCATION",
+            sqlState = "42K04",
+            parameters = Map(
+              "location" -> s"'${tableLocation("ctas1")}'",
+              "config" -> "\"spark.sql.legacy.allowNonEmptyLocationInCTAS\""))
           checkAnswer(spark.table("ctas1"), Row(1))
         }
       }

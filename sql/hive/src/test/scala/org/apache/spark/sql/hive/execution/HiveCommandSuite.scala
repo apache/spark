@@ -166,10 +166,15 @@ class HiveCommandSuite extends QueryTest with TestHiveSingleton {
         """.stripMargin)
 
       // LOAD DATA INTO non-partitioned table can't specify partition
-      intercept[AnalysisException] {
-        sql(
-          s"""$loadQuery INPATH "${testData.toURI}" INTO TABLE non_part_table PARTITION(ds="1")""")
-      }
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"""$loadQuery INPATH "${testData.toURI}" """ +
+            """INTO TABLE non_part_table PARTITION(ds="1")""")
+        },
+        condition = "PARTITIONS_NOT_FOUND",
+        parameters = Map(
+          "partitionList" -> "`ds`",
+          "tableName" -> "`spark_catalog`.`default`.`non_part_table`"))
 
       withInputFile { path =>
         sql(s"""$loadQuery INPATH "${path.toURI}" INTO TABLE non_part_table""")
@@ -225,19 +230,33 @@ class HiveCommandSuite extends QueryTest with TestHiveSingleton {
       // LOAD DATA INTO partitioned table must specify partition
       withInputFile { f =>
         val path = f.toURI
-        intercept[AnalysisException] {
-          sql(s"""$loadQuery INPATH "$path" INTO TABLE part_table""")
-        }
+        val partTableName = "`spark_catalog`.`default`.`part_table`"
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"""$loadQuery INPATH "$path" INTO TABLE part_table""")
+          },
+          condition = "INVALID_PARTITION_SPEC",
+          sqlState = "42601",
+          parameters = Map("details" -> (s"LOAD DATA into the partitioned table $partTableName " +
+            "must specify a value for each of its partition columns (c, d)")))
 
-        intercept[AnalysisException] {
-          sql(s"""$loadQuery INPATH "$path" INTO TABLE part_table PARTITION(c="1")""")
+        Seq("c", "d").foreach { column =>
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql(s"""$loadQuery INPATH "$path" INTO TABLE part_table PARTITION($column="1")""")
+            },
+            condition = "INVALID_PARTITION_SPEC",
+            sqlState = "42601",
+            parameters = Map("details" -> (s"LOAD DATA into the partitioned table " +
+              s"$partTableName must specify a value for each of its partition columns (c, d), " +
+              s"but the spec has the columns ($column)")))
         }
-        intercept[AnalysisException] {
-          sql(s"""$loadQuery INPATH "$path" INTO TABLE part_table PARTITION(d="1")""")
-        }
-        intercept[AnalysisException] {
-          sql(s"""$loadQuery INPATH "$path" INTO TABLE part_table PARTITION(c="1", k="2")""")
-        }
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"""$loadQuery INPATH "$path" INTO TABLE part_table PARTITION(c="1", k="2")""")
+          },
+          condition = "PARTITIONS_NOT_FOUND",
+          parameters = Map("partitionList" -> "`k`", "tableName" -> partTableName))
       }
 
       withInputFile { f =>

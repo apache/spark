@@ -649,9 +649,13 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
     }
 
     runAndVerifyRecordsWritten(0) {
-      intercept[AnalysisException] {
-        df2.write.mode(SaveMode.ErrorIfExists).jdbc(url, "TEST.BASICCREATETEST", new Properties())
-      }
+      checkError(
+        exception = intercept[AnalysisException] {
+          df2.write.mode(SaveMode.ErrorIfExists).jdbc(url, "TEST.BASICCREATETEST", new Properties())
+        },
+        condition = "TABLE_OR_VIEW_ALREADY_EXISTS",
+        sqlState = "42P07",
+        parameters = Map("relationName" -> "`TEST`.`BASICCREATETEST`"))
     }
 
     runAndVerifyRecordsWritten(0) {

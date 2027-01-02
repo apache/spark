@@ -134,12 +134,12 @@ trait TruncateTableSuiteBase extends QueryTest with DDLCommandTestUtils {
         "`test_catalog`.`ns`.`tbl`"
       }
       val expectedCondition = if (commandVersion == DDLCommandTestUtils.V1_COMMAND_VERSION) {
-        "_LEGACY_ERROR_TEMP_1267"
+        "NOT_A_PARTITIONED_TABLE"
       } else {
         "PARTITIONS_NOT_FOUND"
       }
       val expectedParameters = if (commandVersion == DDLCommandTestUtils.V1_COMMAND_VERSION) {
-        Map("tableIdentWithDB" -> expectedTableName)
+        Map("operation" -> "TRUNCATE TABLE ... PARTITION", "tableIdentWithDB" -> expectedTableName)
       } else {
         Map("partitionList" -> "`c0`", "tableName" -> expectedTableName)
       }

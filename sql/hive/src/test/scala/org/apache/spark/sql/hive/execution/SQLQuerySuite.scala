@@ -578,12 +578,16 @@ abstract class SQLQuerySuiteBase extends QueryTest with TestHiveSingleton {
             val tempLocation = dir.toURI.toString
             withTable("ctas1", "ctas_with_existing_location") {
               if (allowNonEmptyDirFlag == false) {
-                val m = intercept[AnalysisException] {
-                  // should not overwrite table location of table ctas1
-                  executeCTASWithNonEmptyLocation(tempLocation)
-                }.getMessage
-                assert(m.contains("CREATE-TABLE-AS-SELECT cannot create " +
-                  "table with location to a non-empty directory"))
+                checkError(
+                  exception = intercept[AnalysisException] {
+                    // should not overwrite table location of table ctas1
+                    executeCTASWithNonEmptyLocation(tempLocation)
+                  },
+                  condition = "CREATE_TABLE_AS_SELECT_WITH_NON_EMPTY_LOCATION",
+                  sqlState = "42K04",
+                  parameters = Map(
+                    "location" -> s"'${tempLocation.stripSuffix("/")}'",
+                    "config" -> "\"spark.sql.legacy.allowNonEmptyLocationInCTAS\""))
               } else {
                 executeCTASWithNonEmptyLocation(tempLocation)
               }
@@ -604,13 +608,17 @@ abstract class SQLQuerySuiteBase extends QueryTest with TestHiveSingleton {
           sql("INSERT INTO TABLE ctas1 SELECT 'A' ")
           // The target table does not exist in the catalog, so IF NOT EXISTS must not skip the
           // non-empty location check and overwrite the data of table ctas1.
-          val m = intercept[AnalysisException] {
-            sql(s"""CREATE TABLE IF NOT EXISTS ctas_with_existing_location stored as rcfile
-                 |LOCATION '$tempLocation'
-                 |AS SELECT key k, value FROM src ORDER BY k, value""".stripMargin)
-          }.getMessage
-          assert(m.contains("CREATE-TABLE-AS-SELECT cannot create " +
-            "table with location to a non-empty directory"))
+          checkError(
+            exception = intercept[AnalysisException] {
+              sql(s"""CREATE TABLE IF NOT EXISTS ctas_with_existing_location stored as rcfile
+                   |LOCATION '$tempLocation'
+                   |AS SELECT key k, value FROM src ORDER BY k, value""".stripMargin)
+            },
+            condition = "CREATE_TABLE_AS_SELECT_WITH_NON_EMPTY_LOCATION",
+            sqlState = "42K04",
+            parameters = Map(
+              "location" -> s"'${tempLocation.stripSuffix("/")}'",
+              "config" -> "\"spark.sql.legacy.allowNonEmptyLocationInCTAS\""))
           checkAnswer(spark.table("ctas1"), Row("A"))
         }
       }
