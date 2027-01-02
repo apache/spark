@@ -1385,6 +1385,60 @@ abstract class AppStatusListenerSuite extends SparkFunSuite with BeforeAndAfter 
     assert(appStore.asOption(appStore.lastStageAttempt(3)) === None)
   }
 
+  test("SPARK-60536: preserve and sort task errors containing NUL") {
+    val listener = new AppStatusListener(store, conf, true)
+    val appStore = new AppStatusStore(store)
+    listener.onExecutorAdded(createExecutorAddedEvent(1))
+    listener.onStageSubmitted(createStageSubmittedEvent(1))
+
+    // TaskKilled lets us supply the exact error text without a stack trace.
+    val errors = Seq("a\u0001", "a\u0000z", "a", "a\u0002", "a\u0000\u0000", "a\u0000")
+    createTasks(errors.size, Array("1")).zip(errors).foreach { case (task, error) =>
+      listener.onTaskStart(SparkListenerTaskStart(1, 0, task))
+      time += 1
+      task.markFinished(TaskState.KILLED, time)
+      listener.onTaskEnd(SparkListenerTaskEnd(
+        1, 0, "taskType", TaskKilled(error), task, new ExecutorMetrics, null))
+    }
+
+    assert(appStore.executorSummary("1").activeTasks == 0)
+    def sortedErrors(ascending: Boolean): Seq[String] = {
+      appStore.taskList(1, 0, 0, errors.size, Some(TaskIndexNames.ERROR), ascending)
+        .flatMap(_.errorMessage)
+    }
+    assert(sortedErrors(ascending = true) == errors.sorted)
+    assert(sortedErrors(ascending = false) == errors.sorted.reverse)
+  }
+
+  test("SPARK-60536: preserve and sort task accumulators containing NUL") {
+    val listener = new AppStatusListener(store, conf, true)
+    val appStore = new AppStatusStore(store)
+    listener.onExecutorAdded(createExecutorAddedEvent(1))
+    listener.onStageSubmitted(createStageSubmittedEvent(1))
+
+    val values = Seq("a\u0001", "a\u0000z", "a", "a\u0002", "a\u0000\u0000", "a\u0000")
+    createTasks(values.size, Array("1")).zip(values).foreach { case (task, value) =>
+      listener.onTaskStart(SparkListenerTaskStart(1, 0, task))
+      time += 1
+      task.setAccumulables(Seq(new AccumulableInfo(
+        1L, Some("x\u0000"), None, Some(value), false, false, None)))
+      task.markFinished(TaskState.FINISHED, time)
+      listener.onTaskEnd(SparkListenerTaskEnd(
+        1, 0, "taskType", Success, task, new ExecutorMetrics, null))
+    }
+
+    def sortedValues(ascending: Boolean): Seq[String] = {
+      appStore.taskList(1, 0, 0, values.size, Some(TaskIndexNames.ACCUMULATORS), ascending)
+        .map { task =>
+          val accumulator = task.accumulatorUpdates.head
+          assert(accumulator.name == "x\u0000")
+          accumulator.value
+        }
+    }
+    assert(sortedValues(ascending = true) == values.sorted)
+    assert(sortedValues(ascending = false) == values.sorted.reverse)
+  }
+
   test("disk spill write time is aggregated across heartbeats and task completion") {
     val listener = new AppStatusListener(store, conf, true)
     val stage = new StageInfo(0, 0, "stage", 3, Nil, Nil, "details",

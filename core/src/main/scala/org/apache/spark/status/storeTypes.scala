@@ -398,7 +398,7 @@ private[spark] class TaskDataWrapper(
   private def accumulators: String = {
     if (accumulatorUpdates.nonEmpty) {
       val acc = accumulatorUpdates.head
-      s"${acc.name}:${acc.value}"
+      escapeTaskSortKey(s"${acc.name}:${acc.value}")
     } else {
       ""
     }
@@ -423,7 +423,15 @@ private[spark] class TaskDataWrapper(
   }
 
   @JsonIgnore @KVIndex(value = TaskIndexNames.ERROR, parent = TaskIndexNames.STAGE)
-  private def error: String = if (errorMessage.isDefined) errorMessage.get else ""
+  private def errorSortKey: String = escapeTaskSortKey(errorMessage.getOrElse(""))
+
+  private def escapeTaskSortKey(value: String): String = {
+    // Disk stores reserve NUL as a key separator. Escape SOH first so that the two
+    // encodings remain distinct and sort in the same order as NUL and SOH.
+    value
+      .replace("\u0001", "\u0001\u0002")
+      .replace("\u0000", "\u0001\u0001")
+  }
 
   @JsonIgnore @KVIndex(value = TaskIndexNames.COMPLETION_TIME, parent = TaskIndexNames.STAGE)
   private def completionTime: Long = launchTime + duration
