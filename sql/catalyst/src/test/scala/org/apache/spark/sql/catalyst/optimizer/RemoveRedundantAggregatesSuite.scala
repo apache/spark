@@ -21,9 +21,10 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, PythonUDAF}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
-import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi, PlanTest}
-import org.apache.spark.sql.catalyst.plans.logical.{Distinct, LocalRelation, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftSemi, PlanTest}
+import org.apache.spark.sql.catalyst.plans.logical.{Distinct, LocalRelation, LogicalPlan, RebalancePartitions}
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{IntegerType, StringType}
 
 class RemoveRedundantAggregatesSuite extends PlanTest {
@@ -370,5 +371,52 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
       .analyze
     val optimized = OptimizeNonRemovedRedundantAgg.execute(query)
     comparePlans(optimized, expected)
+  }
+
+  test("SPARK-63328: a streaming group only Aggregate is kept over distinct keys") {
+    val streaming = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
+    // A new plan for each run, as the optimizer skips a rule on a plan it did not change before.
+    def query(r: LocalRelation): LogicalPlan = r.limit(1).groupBy($"a")($"a").analyze
+    def replaced(r: LocalRelation): LogicalPlan = r.limit(1).select($"a").analyze
+
+    comparePlans(Optimize.execute(query(streaming)), query(streaming))
+    comparePlans(Optimize.execute(query(relation)), replaced(relation))
+    withSQLConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT.key -> "true") {
+      comparePlans(Optimize.execute(query(streaming)), replaced(streaming))
+    }
+  }
+
+  test("SPARK-63328: a streaming group only Aggregate over another Aggregate is replaced") {
+    // Such a query only runs in Append mode, so a Project returns correct rows.
+    val streaming = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
+    val lower = streaming.groupBy($"a")($"a", count($"b").as("c"))
+    val static = LocalRelation($"x".int, $"y".int)
+    Seq(
+      lower,
+      lower.where($"c" > 1).select($"c", $"a"),
+      lower.repartition(2),
+      lower.distribute($"a")(2),
+      RebalancePartitions(Seq($"a"), lower),
+      lower.join(static, LeftAnti, Some($"a" === $"x")),
+      lower.join(static.groupBy($"x")($"x"), Inner, Some($"a" === $"x")),
+      lower.limit(1)
+    ).foreach { child =>
+      comparePlans(
+        Optimize.execute(child.groupBy($"a", $"c")($"a", $"c").analyze),
+        Optimize.execute(child.select($"a", $"c").analyze))
+    }
+    // A streaming limit does not keep the group, also under a join with a batch Aggregate.
+    val overLimit = streaming.limit(1)
+      .join(static.groupBy($"x")($"x"), Inner, Some($"a" === $"x")).groupBy($"x")($"x").analyze
+    comparePlans(Optimize.execute(overLimit), overLimit)
+  }
+
+  test("SPARK-63328: a redundant lower streaming Aggregate is still removed") {
+    // The upper Aggregate keeps its groups in the state, so the lower one is not needed.
+    val streaming = LocalRelation(Seq($"a".int, $"b".int), isStreaming = true)
+    comparePlans(
+      Optimize.execute(
+        streaming.groupBy($"a", $"b")($"a", $"b").groupBy($"a")($"a", max($"b")).analyze),
+      streaming.groupBy($"a")($"a", max($"b")).analyze)
   }
 }

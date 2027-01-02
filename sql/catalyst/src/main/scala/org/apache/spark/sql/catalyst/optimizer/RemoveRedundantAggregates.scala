@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.AGGREGATE
+import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Remove redundant aggregates from a query plan. A redundant aggregate is an aggregate whose
@@ -33,10 +34,35 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     case upper @ Aggregate(_, _, lower: Aggregate, _) if isLowerRedundant(upper, lower) =>
       val projectList = lower.aggregateExpressions.filter(upper.references.contains(_))
       upper.copy(child = Project(projectList, lower.child))
+    // In the case above, the upper Aggregate keeps the groups of a streaming plan in the state, so
+    // the lower one can always be removed. In this case, see canReplaceWithProject.
     case agg @ Aggregate(groupingExps, _, child, _)
-        if agg.groupOnly && child.distinctKeys.exists(_.subsetOf(ExpressionSet(groupingExps))) &&
+        if agg.groupOnly && canReplaceWithProject(agg) &&
+          child.distinctKeys.exists(_.subsetOf(ExpressionSet(groupingExps))) &&
           !NormalizeFloatingNumbers.readsNormalizedKeys(agg, agg.aggregateExpressions) =>
       Project(agg.aggregateExpressions, child)
+  }
+
+  /**
+   * Whether an Aggregate that only groups can become a Project when its child, or a limit over it,
+   * makes it redundant. This is always the case in a batch plan.
+   *
+   * A streaming Aggregate keeps its groups in the state, and Complete mode outputs all of them in
+   * each micro-batch. A Project only sees the rows of one micro-batch, so it can not replace the
+   * Aggregate. An optimizer rule does not know the output mode, so the Aggregate stays in Append
+   * mode too, where a Project returns correct rows.
+   *
+   * An Aggregate over another streaming Aggregate, whatever is between the two, only runs in
+   * Append mode, see UnsupportedOperationChecker.checkStreamingQueryGlobalWatermarkLimit. So a
+   * Project can replace it.
+   */
+  private[optimizer] def canReplaceWithProject(agg: Aggregate): Boolean = {
+    !agg.isStreaming ||
+      agg.child.exists {
+        case lower: Aggregate => lower.isStreaming
+        case _ => false
+      } ||
+      conf.getConf(SQLConf.CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT)
   }
 
   private def isLowerRedundant(upper: Aggregate, lower: Aggregate): Boolean = {

@@ -1064,6 +1064,10 @@ object LimitPushDown extends Rule[LogicalPlan] {
     }
   }
 
+  private def canReplaceGroupOnlyAggregate(agg: Aggregate): Boolean = {
+    agg.groupOnly && RemoveRedundantAggregates.canReplaceWithProject(agg)
+  }
+
   private def pushLocalLimitThroughJoin(limitExpr: Expression, join: Join): Join = {
     join.joinType match {
       case RightOuter if join.condition.nonEmpty =>
@@ -1117,9 +1121,10 @@ object LimitPushDown extends Rule[LogicalPlan] {
     case LocalLimit(exp, project @ Project(_, join: Join)) =>
       LocalLimit(exp, project.copy(child = pushLocalLimitThroughJoin(exp, join)))
     // Push down limit 1 through Aggregate and turn Aggregate into Project if it is group only.
-    case Limit(le @ IntegerLiteral(1), a: Aggregate) if a.groupOnly =>
+    case Limit(le @ IntegerLiteral(1), a: Aggregate) if canReplaceGroupOnlyAggregate(a) =>
       Limit(le, pushLimitOneThroughGroupOnlyAggregate(le, a))
-    case Limit(le @ IntegerLiteral(1), p @ Project(_, a: Aggregate)) if a.groupOnly =>
+    case Limit(le @ IntegerLiteral(1), p @ Project(_, a: Aggregate))
+        if canReplaceGroupOnlyAggregate(a) =>
       Limit(le, p.copy(child = pushLimitOneThroughGroupOnlyAggregate(le, a)))
     // Merge offset value and limit value into LocalLimit and pushes down LocalLimit through Offset.
     case LocalLimit(le, Offset(oe, grandChild)) =>

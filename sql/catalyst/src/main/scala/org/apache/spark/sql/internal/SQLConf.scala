@@ -8262,6 +8262,22 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val CAN_REPLACE_STREAMING_AGGREGATE_WITH_PROJECT =
+    buildConf("spark.sql.optimizer.canReplaceStreamingAggregateWithProject")
+      .internal()
+      .doc("Allow LimitPushDown and RemoveRedundantAggregates to replace a streaming Aggregate " +
+        "that only groups with a Project, when it is under a LIMIT 1 or when its child has " +
+        "distinct grouping keys, for example because the child is a LIMIT 1. The groups of " +
+        "earlier micro-batches are then not kept in the state, so they are missing from the " +
+        "result table in Complete output mode. This flag restores the prior behavior: a " +
+        "streaming query restarted from a checkpoint written before this flag existed reads it " +
+        "as true. An Aggregate over another streaming Aggregate, which only runs in Append " +
+        "output mode, is replaced in either case.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val PROPAGATE_EMPTY_RELATION_CAN_PRUNE_STREAMING_UNION_CHILDREN =
     buildConf("spark.sql.optimizer.propagateEmptyRelationCanPruneStreamingUnionChildren")
       .internal()

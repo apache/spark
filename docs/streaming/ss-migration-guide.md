@@ -261,6 +261,26 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   return fewer rows when the query has more than one limit. To get the fix, start the query with a
   new checkpoint location.
 
+- Since Spark 4.5, in a new streaming query, the optimizer no longer replaces a streaming
+  aggregation that only groups, such as a SQL `SELECT DISTINCT` or a `GROUP BY` without aggregate
+  functions, with a projection when it is under a `LIMIT 1` or when its input has distinct
+  grouping keys, for example when its input is a `LIMIT 1`. It still does so when the aggregation
+  reads the output of another streaming aggregation. Earlier, such a query did not keep the groups
+  of the aggregation in its state, so in Complete output mode the result table lost the groups of
+  earlier micro-batches: `SELECT DISTINCT value FROM t LIMIT 1` returned no row in any micro-batch
+  after the first one that returned a row. In Append output mode, the results were correct, but
+  the query could emit a group before the watermark passed it. Now such a query runs one more
+  stateful aggregation, and in Append output mode it emits the group after the watermark passes
+  it, as other aggregations do. The checks for stateful aggregations also apply to it, so a new
+  query that ran before can now fail in its first micro-batch, for example with
+  `STATE_STORE_UNSUPPORTED_OPERATION_BINARY_INEQUALITY` when it groups by a string with a
+  non-binary collation, such as `UTF8_LCASE`, or by an array or a struct with such a string. In
+  Append output mode, it can also fail with `MULTIPLE_EVENT_TIME_COLUMNS` when it groups by more
+  than one event-time column, or with `STREAM_STREAM_JOIN_OUTPUT_WATERMARK_NO_CUTOFF` when the
+  aggregation is over a stream-stream join, as the same aggregation without the `LIMIT 1` does.
+  Queries restarted from existing checkpoints keep the earlier behavior. To get the fix, start
+  the query with a new checkpoint location.
+
 - Since Spark 4.5, a stream-stream join no longer matches rows whose equality key is NULL, as in
   batch joins: an inner or left semi join drops such a row, and an outer join outputs it at once,
   padded with NULLs, when it comes from a side the join preserves, and drops it otherwise. This
