@@ -408,6 +408,38 @@ class CsvFunctionsSuite extends SharedSparkSession {
       Row(Row(1, "haa")) :: Nil)
   }
 
+  test("SPARK-63236: to_csv handles a field ending in a prefix of the delimiter") {
+    val df = Seq(("a#|", "b")).toDF("x", "y")
+    val options = Map("sep" -> "#|#")
+    val encoded = df.select(to_csv(struct($"x", $"y"), options.asJava).as("csv"))
+    checkAnswer(encoded, Row("\"a#|\"#|#b"))
+    checkAnswer(encoded.select(from_csv($"csv", df.schema, options)), Row(Row("a#|", "b")))
+
+    // A delimiter whose first character cannot overlap needs no additional quoting.
+    val simple = Map("sep" -> "|~").asJava
+    checkAnswer(df.select(to_csv(struct($"x", $"y"), simple)), Row("a#||~b"))
+
+    val sep = Char.MaxValue.toString * 2
+    val maxChar = Map("sep" -> sep, "treatNullAsEmptyString" -> "false")
+    val row = struct(lit("a" + Char.MaxValue), lit(null).cast(StringType))
+    val csv = to_csv(row, maxChar.asJava)
+    checkAnswer(df.select(csv), Row("\"a" + Char.MaxValue + "\"" + sep))
+    checkAnswer(df.select(from_csv(csv, df.schema, maxChar)), Row(Row("a" + Char.MaxValue, null)))
+  }
+
+  test("SPARK-63236: respect CSV quote and escape options with overlapping delimiters") {
+    val df = Seq(("a|", "a|b")).toDF("x", "y")
+    val row = struct($"x", $"y")
+    val options = Map("sep" -> "||")
+    // An empty quote option must not introduce NUL characters.
+    val disabled = options + ("quote" -> "")
+    checkAnswer(df.select(to_csv(row, disabled.asJava)), Row("a|||a|b"))
+
+    val custom = options ++ Map("quote" -> "'", "escape" -> "!", "escapeQuotes" -> "false")
+    val encoded = to_csv(struct(lit("a'b|"), $"y"), custom.asJava)
+    checkAnswer(df.select(from_csv(encoded, df.schema, custom)), Row(Row("a'b|", "a|b")))
+  }
+
   test("roundtrip to_csv -> from_csv") {
     val df = Seq(Tuple1(Tuple1(1)), Tuple1(null)).toDF("struct")
     val schema = df.schema(0).dataType.asInstanceOf[StructType]

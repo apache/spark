@@ -222,6 +222,22 @@ abstract class CSVSuite
     verifyCars(cars, numFields = 6, withHeader = true, checkHeader = false)
   }
 
+  test("SPARK-63236: round-trip a delimiter prefix before a numeric field") {
+    withTempPath { path =>
+      val df = Seq(("a|", 42), ("a||", 7), (null, 8), ("", 9)).toDF("s", "n")
+      val options = Map("sep" -> "||", "nullValue" -> "NA|")
+      df.write.options(options).csv(path.getCanonicalPath)
+      Seq(false, true).foreach { multiLine =>
+        val readBack = spark.read
+          .schema(df.schema)
+          .options(options)
+          .option("multiLine", multiLine)
+          .csv(path.getCanonicalPath)
+        checkAnswer(readBack, df)
+      }
+    }
+  }
+
   test("SPARK-24540: test with multiple character delimiter (comma space)") {
     val cars = spark.read
         .options(Map("quote" -> "\'", "delimiter" -> ", ", "header" -> "true"))
