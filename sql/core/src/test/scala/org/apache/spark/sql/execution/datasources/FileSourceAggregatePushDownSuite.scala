@@ -20,8 +20,12 @@ package org.apache.spark.sql.execution.datasources
 import java.sql.{Date, Timestamp}
 import java.time.LocalTime
 
+import org.apache.hadoop.fs.Path
+import org.apache.parquet.hadoop.ParquetOutputFormat
+
 import org.apache.spark.{SparkConf, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{DataFrame, ExplainSuiteHelper, Row}
+import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils.DEFAULT_PARTITION_NAME
 import org.apache.spark.sql.catalyst.optimizer.CollapseGroupedSumOfCount
 import org.apache.spark.sql.catalyst.plans.logical.Aggregate
 import org.apache.spark.sql.execution.datasources.orc.OrcTest
@@ -118,6 +122,90 @@ trait FileSourceAggregatePushDownSuite
             val count = sql("SELECT COUNT(p) FROM tmp")
             checkPushedInfo(count, "PushedAggregation: [COUNT(p)]")
             checkAnswer(count, Seq(Row(10)))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-59607: COUNT on a null partition column is not overcounted with push down") {
+    withTempPath { dir =>
+      // Three partitions a / __HIVE_DEFAULT_PARTITION__ / b, one row each. The null
+      // partition value is written to the __HIVE_DEFAULT_PARTITION__ directory and read
+      // back as SQL NULL, which COUNT(p) must not count.
+      Seq((1, "a"), (2, null), (3, "b")).toDF("v", "p")
+        .write.partitionBy("p").format(format).save(dir.getCanonicalPath)
+      withTempView("tmp") {
+        spark.read.format(format).load(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+        val query = "SELECT COUNT(*), COUNT(v), COUNT(p) FROM tmp"
+        Seq("false", "true").foreach { enableVectorizedReader =>
+          withSQLConf(vectorizedReaderEnabledKey -> enableVectorizedReader) {
+            // Without push down, COUNT(p) skips the NULL-partition row: (3, 3, 2).
+            withSQLConf(aggPushDownEnabledKey -> "false") {
+              checkAnswer(sql(query), Seq(Row(3, 3, 2)))
+            }
+            // With push down the result must be identical; before the fix COUNT(p)
+            // wrongly returned 3 by counting the __HIVE_DEFAULT_PARTITION__ rows.
+            withSQLConf(aggPushDownEnabledKey -> "true") {
+              val df = sql(query)
+              checkPushedInfo(df, "PushedAggregation: [COUNT(*), COUNT(v), COUNT(p)]")
+              checkAnswer(df, Seq(Row(3, 3, 2)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-59607: GROUP BY a null partition column is not overcounted with push down") {
+    withTempPath { dir =>
+      // Partition a (1 row) / __HIVE_DEFAULT_PARTITION__ (2 rows) / b (1 row). Grouping on p
+      // routes a NULL group key through the JoinedRow (group key + footer aggregate) path;
+      // COUNT(p) in the null group must be 0, not the group's row count.
+      Seq((1, "a"), (2, null), (3, null), (4, "b")).toDF("v", "p")
+        .write.partitionBy("p").format(format).save(dir.getCanonicalPath)
+      withTempView("tmp") {
+        spark.read.format(format).load(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+        val query = "SELECT p, COUNT(*), COUNT(p) FROM tmp GROUP BY p"
+        val expected = Seq(Row("a", 1, 1), Row(null, 2, 0), Row("b", 1, 1))
+        Seq("false", "true").foreach { enableVectorizedReader =>
+          withSQLConf(vectorizedReaderEnabledKey -> enableVectorizedReader) {
+            withSQLConf(aggPushDownEnabledKey -> "false") {
+              checkAnswer(sql(query), expected)
+            }
+            withSQLConf(aggPushDownEnabledKey -> "true") {
+              val df = sql(query)
+              checkPushedInfo(df,
+                "PushedAggregation: [COUNT(*), COUNT(p)], PushedFilters: [], PushedGroupBy: [p]")
+              checkAnswer(df, expected)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-59607: COUNT on multiple partition columns uses the correct partition index") {
+    withTempPath { dir =>
+      // Two partition columns; p1 is null in one partition, p2 in another, so the non-null
+      // counts differ (p1 = 3, p2 = 2). isNullAt must use each column's own partitionSchema
+      // index; a wrong index would read the other column's null-ness and change a count.
+      Seq((1, "x", "y"), (2, null, "y"), (3, "x", null), (4, "x", null)).toDF("v", "p1", "p2")
+        .write.partitionBy("p1", "p2").format(format).save(dir.getCanonicalPath)
+      withTempView("tmp") {
+        spark.read.format(format).load(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+        val query = "SELECT COUNT(*), COUNT(p1), COUNT(p2) FROM tmp"
+        val expected = Seq(Row(4, 3, 2))
+        Seq("false", "true").foreach { enableVectorizedReader =>
+          withSQLConf(vectorizedReaderEnabledKey -> enableVectorizedReader) {
+            withSQLConf(aggPushDownEnabledKey -> "false") {
+              checkAnswer(sql(query), expected)
+            }
+            withSQLConf(aggPushDownEnabledKey -> "true") {
+              val df = sql(query)
+              checkPushedInfo(df, "PushedAggregation: [COUNT(*), COUNT(p1), COUNT(p2)]")
+              checkAnswer(df, expected)
+            }
           }
         }
       }
@@ -768,6 +856,53 @@ class ParquetV2AggregatePushDownSuite extends ParquetAggregatePushDownSuite {
               exception = interceptAggPushDownError("SELECT count(i) FROM t"),
               condition = "PARQUET_AGGREGATE_PUSH_DOWN_UNSUPPORTED.NO_NUM_NULLS",
               parameters = Map("filePath" -> ".*", "config" -> aggPushDownEnabledKey))
+          }
+        }
+      }
+    }
+  }
+
+  // Aggregate push-down only happens with the DSv2 file source, and the row-group loop is
+  // Parquet-specific, so this test lives in the Parquet V2 suite.
+  test("SPARK-59607: aggregate push down over Parquet files with several row groups") {
+    import testImplicits._
+    withTempPath { dir =>
+      // One file per partition, 100 rows each, written in order as 5 row groups of 20 rows.
+      // Each partition puts its MIN(v) and MAX(v) in the middle row group, and has null v
+      // values in every row group, so each row group's null count must be subtracted.
+      val conf = spark.sessionState.newHadoopConf()
+      Seq("k0", "k1", DEFAULT_PARTITION_NAME).zipWithIndex.foreach { case (p, n) =>
+        val path = s"${dir.getCanonicalPath}/p=$p"
+        (1 to 100).map {
+          case i if i % 7 == 0 => None
+          case 50 => Some(-1 - n)
+          case 51 => Some(1000 + n)
+          case i => Some(i + n)
+        }.toDF("v").coalesce(1).write
+          .option(ParquetOutputFormat.BLOCK_ROW_COUNT_LIMIT, "20")
+          .parquet(path)
+        val blocks = readAllFootersWithoutSummaryFiles(new Path(path), conf)
+          .map(_.getParquetMetadata.getBlocks)
+        assert(blocks.map(_.size) == Seq(5), s"$path must have one file with 5 row groups")
+        val middle = blocks.head.get(2).getColumns.get(0)
+        assert(middle.getStatistics.minAsString == s"${-1 - n}")
+        assert(middle.getStatistics.maxAsString == s"${1000 + n}")
+      }
+      withTempView("tmp") {
+        spark.read.parquet(dir.getCanonicalPath).createOrReplaceTempView("tmp")
+        val query = "SELECT MIN(v), MAX(v), COUNT(v), COUNT(*), COUNT(p) FROM tmp"
+        val expected = Seq(Row(-3, 1002, 258, 300, 200))
+        Seq("false", "true").foreach { enableVectorizedReader =>
+          withSQLConf(vectorizedReaderEnabledKey -> enableVectorizedReader) {
+            withSQLConf(aggPushDownEnabledKey -> "false") {
+              checkAnswer(sql(query), expected)
+            }
+            withSQLConf(aggPushDownEnabledKey -> "true") {
+              val df = sql(query)
+              checkKeywordsExistsInExplain(df,
+                "PushedAggregation: [MIN(v), MAX(v), COUNT(v), COUNT(*), COUNT(p)]")
+              checkAnswer(df, expected)
+            }
           }
         }
       }
