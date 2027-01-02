@@ -115,10 +115,10 @@ object CollationTypeCoercion extends SQLConfHelper {
   }
 
   /**
-   * Returns true if the given data type has any StringType in it.
+   * Returns true if the given data type contains a string, with or without collation context.
    */
   private def hasStringType(dt: DataType): Boolean = dt.existsRecursively {
-    case _: StringType => true
+    case _: StringType | _: StringTypeWithContext => true
     case _ => false
   }
 
@@ -255,15 +255,17 @@ object CollationTypeCoercion extends SQLConfHelper {
   }
 
   /**
-   * Merges two data types structurally according to the given base case.
+   * Merges two data types structurally according to the given base case. `allowNonString` enables
+   * the fallback, and `keepNonString` limits it to fields and map components. Arrays inherit their
+   * enclosing position, so a root array does not independently enable the fallback.
    */
   private def mergeStructurally(
       leftType: DataType,
-      rightType: DataType)
+      rightType: DataType,
+      allowNonString: Boolean = true,
+      keepNonString: Boolean = false)
       (baseCase: PartialFunction[(DataType, DataType), DataType]): Option[DataType] = {
     (leftType, rightType) match {
-
-      // handle the base cases first
       case _ if baseCase.isDefinedAt((leftType, rightType)) =>
         Option(baseCase(leftType, rightType))
 
@@ -271,40 +273,53 @@ object CollationTypeCoercion extends SQLConfHelper {
         Some(leftType)
 
       case (ArrayType(leftElemType, nullable), ArrayType(rightElemType, _)) =>
-        mergeStructurally(leftElemType, rightElemType)(baseCase).map(ArrayType(_, nullable))
+        mergeStructurally(leftElemType, rightElemType, allowNonString, keepNonString)(baseCase)
+          .map(ArrayType(_, nullable))
 
       case (MapType(leftKey, leftValue, nullable), MapType(rightKey, rightValue, _)) =>
         for {
-          newKeyType <- mergeStructurally(leftKey, rightKey)(baseCase)
-          newValueType <- mergeStructurally(leftValue, rightValue)(baseCase)
+          newKeyType <-
+            mergeStructurally(leftKey, rightKey, allowNonString, allowNonString)(baseCase)
+          newValueType <-
+            mergeStructurally(leftValue, rightValue, allowNonString, allowNonString)(baseCase)
         } yield MapType(newKeyType, newValueType, nullable)
 
       case (ArrayType(elementType, nullable), right) =>
-        mergeStructurally(elementType, right)(baseCase).map(ArrayType(_, nullable))
+        mergeStructurally(elementType, right, allowNonString, keepNonString)(baseCase)
+          .map(ArrayType(_, nullable))
 
       case (left, ArrayType(elementType, _)) =>
-        mergeStructurally(left, elementType)(baseCase)
+        mergeStructurally(left, elementType, allowNonString, keepNonString)(baseCase)
 
       case (StructType(leftFields), StructType(rightFields)) =>
-        mergeStructFields(leftFields, rightFields)(baseCase).map(StructType(_))
+        mergeStructFields(leftFields, rightFields, allowNonString)(baseCase).map(StructType(_))
 
       case (SqlObjectType(leftFields), SqlObjectType(rightFields)) =>
-        mergeStructFields(leftFields, rightFields)(baseCase).map(SqlObjectType(_))
+        mergeStructFields(leftFields, rightFields, allowNonString)(baseCase).map(SqlObjectType(_))
 
+      // Collation coercion only resolves string types. Keep non-string field, key and value types
+      // as they are and leave their type coercion to the rules for the containing expression.
+      // TODO: Merge field, key or value pairs in which only one side holds a string, such as STRING
+      // against INT or NULL. Until then, operands with such a pair get no common collation and are
+      // left as they are to the type coercion of the containing expression.
+      case _ if keepNonString && !hasStringType(leftType) && !hasStringType(rightType) =>
+        Some(leftType)
       case _ => None
     }
   }
 
   private def mergeStructFields(
       leftFields: Array[StructField],
-      rightFields: Array[StructField])(
+      rightFields: Array[StructField],
+      allowNonString: Boolean)(
       baseCase: PartialFunction[(DataType, DataType), DataType]): Option[Array[StructField]] = {
     if (leftFields.length != rightFields.length) {
       return None
     }
     val newFields = leftFields.zip(rightFields).map {
       case (leftField, rightField) =>
-        val newType = mergeStructurally(leftField.dataType, rightField.dataType)(baseCase)
+        val newType = mergeStructurally(
+          leftField.dataType, rightField.dataType, allowNonString, allowNonString)(baseCase)
         if (newType.isEmpty) {
           return None
         }
@@ -344,14 +359,47 @@ object CollationTypeCoercion extends SQLConfHelper {
       return None
     }
 
-    val collationContextWinner = expressions.foldLeft(findCollationContext(expressions.head)) {
-      case (Some(left), right) =>
-        findCollationContext(right).flatMap { ctx =>
-          mergeWinner(left, ctx)
-        }
-      case (None, _) => None
+    def findWinner(allowNonString: Boolean): Option[DataType] = {
+      expressions.foldLeft(findCollationContext(expressions.head)) {
+        case (Some(left), right) =>
+          findCollationContext(right).flatMap(mergeWinner(left, _, allowNonString))
+        case (None, _) => None
+      }
     }
-    collationContextWinner
+
+    findWinner(allowNonString = false).orElse {
+      findWinner(allowNonString = true).filter { target =>
+        // If no collation would change, let ordinary type coercion widen with one cast.
+        !expressions.forall(expr => sameCollations(expr.dataType, target))
+      }
+    }
+  }
+
+  /** Checks the string positions that mergeTypes would retarget, without rebuilding the type. */
+  private def sameCollations(
+      left: DataType,
+      right: DataType,
+      keepNonString: Boolean = false): Boolean = (left, right) match {
+    case (l: StringType, r: StringTypeWithContext) => l.collationId == r.stringType.collationId
+    case _ if left == right => true
+    case (ArrayType(l, _), ArrayType(r, _)) => sameCollations(l, r, keepNonString)
+    case (MapType(lk, lv, _), MapType(rk, rv, _)) =>
+      sameCollations(lk, rk, true) && sameCollations(lv, rv, true)
+    case (ArrayType(l, _), r) => sameCollations(l, r, keepNonString)
+    case (l, ArrayType(r, _)) => sameCollations(l, r, keepNonString)
+    case (StructType(l), StructType(r)) => sameFieldCollations(l, r)
+    case (SqlObjectType(l), SqlObjectType(r)) => sameFieldCollations(l, r)
+    case _ => keepNonString && !hasStringType(left) && !hasStringType(right)
+  }
+
+  private def sameFieldCollations(left: Array[StructField], right: Array[StructField]): Boolean = {
+    if (left.length != right.length) return false
+    var i = 0
+    while (i < left.length) {
+      if (!sameCollations(left(i).dataType, right(i).dataType, true)) return false
+      i += 1
+    }
+    true
   }
 
   /**
@@ -460,13 +508,18 @@ object CollationTypeCoercion extends SQLConfHelper {
       Some(addContextToStringType(collate.dataType, Explicit))
 
     case cast: Cast =>
-      val castStrength = if (hasStringType(cast.child.dataType)) {
-        Implicit
+      val userCast = cast.containsTag(Cast.USER_SPECIFIED_CAST) ||
+        cast.containsTag(Cast.RECOLORED_USER_CAST) || cast.containsTag(Cast.FUNCTION_CAST)
+      val castStrength = if (hasStringType(cast.child.dataType)) Implicit else Default
+      val preservedContext = if (!userCast) {
+        // Preserve the strength of each unchanged string, even if another field changed.
+        findCollationContext(cast.child).map { childContext =>
+          castCollationContext(cast.dataType, cast.child.dataType, childContext, castStrength)
+        }
       } else {
-        Default
+        None
       }
-
-      Some(addContextToStringType(cast.dataType, castStrength))
+      preservedContext.orElse(Some(addContextToStringType(cast.dataType, castStrength)))
 
     // An explicitly collated target or RETURNING type (even UTF8_BINARY), not the arguments,
     // decides the collation, like a column of that type.
@@ -487,6 +540,38 @@ object CollationTypeCoercion extends SQLConfHelper {
     // then the collation context strength is default
     case expr if !expr.children.exists(_.dataType.existsRecursively(_.isInstanceOf[StringType])) =>
       Some(addContextToStringType(expr.dataType, Default))
+  }
+
+  /** Retains child strength at unchanged string positions in an analyzer-added cast. */
+  private def castCollationContext(
+      target: DataType,
+      source: DataType,
+      context: DataType,
+      strength: CollationStrength): DataType = (target, source, context) match {
+    case (t: StringType, s: StringType, c: StringTypeWithContext) if t == s => c
+    case (ArrayType(t, nullable), ArrayType(s, _), ArrayType(c, _)) =>
+      ArrayType(castCollationContext(t, s, c, strength), nullable)
+    case (MapType(tk, tv, nullable), MapType(sk, sv, _), MapType(ck, cv, _)) =>
+      MapType(castCollationContext(tk, sk, ck, strength),
+        castCollationContext(tv, sv, cv, strength), nullable)
+    case (StructType(tf), StructType(sf), StructType(cf))
+        if tf.length == sf.length && tf.length == cf.length =>
+      StructType(castFieldContexts(tf, sf, cf, strength))
+    case (SqlObjectType(tf), SqlObjectType(sf), SqlObjectType(cf))
+        if tf.length == sf.length && tf.length == cf.length =>
+      SqlObjectType(castFieldContexts(tf, sf, cf, strength))
+    case _ => addContextToStringType(target, strength)
+  }
+
+  private def castFieldContexts(
+      target: Array[StructField],
+      source: Array[StructField],
+      context: Array[StructField],
+      strength: CollationStrength): Array[StructField] = {
+    target.indices.map { i =>
+      target(i).copy(dataType = castCollationContext(
+        target(i).dataType, source(i).dataType, context(i).dataType, strength))
+    }.toArray
   }
 
   /**
@@ -516,8 +601,11 @@ object CollationTypeCoercion extends SQLConfHelper {
   /**
    * Merges two data types structurally according to strength of the collations.
    */
-  private def mergeWinner(left: DataType, right: DataType): Option[DataType] = {
-    mergeStructurally(left, right) {
+  private def mergeWinner(
+      left: DataType,
+      right: DataType,
+      allowNonString: Boolean = true): Option[DataType] = {
+    mergeStructurally(left, right, allowNonString) {
       case (left: StringTypeWithContext, right: StringTypeWithContext) =>
         getWinningStringType(left, right)
 
