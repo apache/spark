@@ -1125,8 +1125,10 @@ private[spark] class BlockManager(
    * Cleanup code run in response to a failed local read.
    * Must be called while holding a read lock on the block.
    */
-  private def handleLocalReadFailure(blockId: BlockId): Nothing = {
-    releaseLock(blockId)
+  private def handleLocalReadFailure(blockId: BlockId, releaseReadLock: Boolean): Nothing = {
+    if (releaseReadLock) {
+      releaseLock(blockId)
+    }
     // Remove the missing block so that its unavailability is reported to the driver
     removeBlock(blockId)
     throw SparkCoreErrors.localBlockDataNotFoundError(blockId)
@@ -1246,7 +1248,7 @@ private[spark] class BlockManager(
               throw t
           }
         } else {
-          handleLocalReadFailure(blockId)
+          handleLocalReadFailure(blockId, releaseReadLock = true)
         }
     }
   }
@@ -1278,7 +1280,8 @@ private[spark] class BlockManager(
    * Get block from the local block manager as serialized bytes.
    *
    * Must be called while holding a read lock on the block.
-   * Releases the read lock upon exception; keeps the read lock upon successful return.
+   * Releases the read lock upon exception if requested through `releaseLockOnFailure`; keeps the
+   * read lock upon successful return.
    *
    * This is the serialized-bytes path, distinct from the value path `getLocalValues`. Its callers
    * are block replication (`doPutIterator`, `replicateBlock`) and serving a block to a remote peer
@@ -1288,37 +1291,49 @@ private[spark] class BlockManager(
    * other block reached here (broadcast, artifact, shuffle) is never sealed. A read that must
    * observe the seal must use `getLocalValues`.
    */
-  private def doGetLocalBytes(blockId: BlockId, info: BlockInfo): BlockData = {
+  private def doGetLocalBytes(
+      blockId: BlockId,
+      info: BlockInfo,
+      releaseLockOnFailure: Boolean = true): BlockData = {
     val level = info.level
     logDebug(s"Level for block $blockId is $level")
-    // In order, try to read the serialized bytes from memory, then from disk, then fall back to
-    // serializing in-memory objects, and, finally, throw an exception if the block does not exist.
-    if (level.deserialized) {
-      // Try to avoid expensive serialization by reading a pre-serialized copy from disk:
-      if (level.useDisk && diskStore.contains(blockId)) {
-        // Note: we purposely do not try to put the block back into memory here. Since this branch
-        // handles deserialized blocks, this block may only be cached in memory as objects, not
-        // serialized bytes. Because the caller only requested bytes, it doesn't make sense to
-        // cache the block's deserialized objects since that caching may not have a payoff.
-        diskStore.getBytes(blockId)
-      } else if (level.useMemory && memoryStore.contains(blockId)) {
-        // The block was not found on disk, so serialize an in-memory copy:
-        new ByteBufferBlockData(serializerManager.dataSerializeWithExplicitClassTag(
-          blockId, memoryStore.getValues(blockId).get, info.classTag), true)
-      } else {
-        handleLocalReadFailure(blockId)
+    var notFoundFailure = false
+    try {
+      // In order, try to read the serialized bytes from memory, then from disk, then fall back to
+      // serializing in-memory objects, and, finally, throw an exception if the block does not exist
+      if (level.deserialized) {
+        // Try to avoid expensive serialization by reading a pre-serialized copy from disk:
+        if (level.useDisk && diskStore.contains(blockId)) {
+          // Note: we purposely do not try to put the block back into memory here. Since this branch
+          // handles deserialized blocks, this block may only be cached in memory as objects, not
+          // serialized bytes. Because the caller only requested bytes, it doesn't make sense to
+          // cache the block's deserialized objects since that caching may not have a payoff.
+          diskStore.getBytes(blockId)
+        } else if (level.useMemory && memoryStore.contains(blockId)) {
+          // The block was not found on disk, so serialize an in-memory copy:
+          new ByteBufferBlockData(serializerManager.dataSerializeWithExplicitClassTag(
+            blockId, memoryStore.getValues(blockId).get, info.classTag), true)
+        } else {
+          notFoundFailure = true
+          handleLocalReadFailure(blockId, releaseLockOnFailure)
+        }
+      } else { // storage level is serialized
+        if (level.useMemory && memoryStore.contains(blockId)) {
+          new ByteBufferBlockData(memoryStore.getBytes(blockId).get, false)
+        } else if (level.useDisk && diskStore.contains(blockId)) {
+          val diskData = diskStore.getBytes(blockId)
+          maybeCacheDiskBytesInMemory(info, blockId, level, diskData)
+            .map(new ByteBufferBlockData(_, false))
+            .getOrElse(diskData)
+        } else {
+          notFoundFailure = true
+          handleLocalReadFailure(blockId, releaseLockOnFailure)
+        }
       }
-    } else {  // storage level is serialized
-      if (level.useMemory && memoryStore.contains(blockId)) {
-        new ByteBufferBlockData(memoryStore.getBytes(blockId).get, false)
-      } else if (level.useDisk && diskStore.contains(blockId)) {
-        val diskData = diskStore.getBytes(blockId)
-        maybeCacheDiskBytesInMemory(info, blockId, level, diskData)
-          .map(new ByteBufferBlockData(_, false))
-          .getOrElse(diskData)
-      } else {
-        handleLocalReadFailure(blockId)
-      }
+    } catch {
+      case t: Throwable if releaseLockOnFailure && !notFoundFailure =>
+        releaseLock(blockId)
+        throw t
     }
   }
 
@@ -1976,7 +1991,8 @@ private[spark] class BlockManager(
         logDebug(s"Put block $blockId locally took ${Utils.getUsedTimeNs(startTimeNs)}")
         if (level.replication > 1) {
           val remoteStartTimeNs = System.nanoTime()
-          val bytesToReplicate = doGetLocalBytes(blockId, info)
+          // doPut will release the lock on exception.
+          val bytesToReplicate = doGetLocalBytes(blockId, info, releaseLockOnFailure = false)
           try {
             replicate(blockId, bytesToReplicate, level, classTag,
               sourceChecksum = info.checksum,
