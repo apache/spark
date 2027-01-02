@@ -84,16 +84,10 @@
             <relocation>
               <pattern>com.google.common</pattern>
               <shadedPattern>${spark.shade.packageName}.connect.guava</shadedPattern>
-              <includes>
-                <include>com.google.common.**</include>
-              </includes>
             </relocation>
             <relocation>
               <pattern>io.grpc</pattern>
               <shadedPattern>${spark.shade.packageName}.io.grpc</shadedPattern>
-              <includes>
-                <include>io.grpc.**</include>
-              </includes>
             </relocation>
             <relocation>
               <pattern>com.google</pattern>
