@@ -631,6 +631,51 @@ org.apache.spark.SparkArithmeticException
 
 
 -- !query
+select TIMESTAMP_SECONDS(1.7e18d)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DATETIME_OVERFLOW",
+  "sqlState" : "22008",
+  "messageParameters" : {
+    "operation" : "create a TIMESTAMP from 1.7E18D seconds since the epoch"
+  }
+}
+
+
+-- !query
+select TIMESTAMP_SECONDS(-1.7e18d)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DATETIME_OVERFLOW",
+  "sqlState" : "22008",
+  "messageParameters" : {
+    "operation" : "create a TIMESTAMP from -1.7E18D seconds since the epoch"
+  }
+}
+
+
+-- !query
+select TIMESTAMP_SECONDS(FLOAT(1e13))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DATETIME_OVERFLOW",
+  "sqlState" : "22008",
+  "messageParameters" : {
+    "operation" : "create a TIMESTAMP from 1.0E13 seconds since the epoch"
+  }
+}
+
+
+-- !query
 select TIMESTAMP_MILLIS(92233720368547758)
 -- !query schema
 struct<>

@@ -966,10 +966,21 @@ case class SecondsToTimestamp(child: Expression) extends UnaryExpression
       decimalToMicros(input.asInstanceOf[Decimal])
     case _: FloatType => input =>
       val f = input.asInstanceOf[Float]
-      if (f.isNaN || f.isInfinite) null else (f.toDouble * MICROS_PER_SECOND).toLong
+      if (f.isNaN || f.isInfinite) null else fractionalSecondsToMicros(input, f.toDouble)
     case _: DoubleType => input =>
       val d = input.asInstanceOf[Double]
-      if (d.isNaN || d.isInfinite) null else (d * MICROS_PER_SECOND).toLong
+      if (d.isNaN || d.isInfinite) null else fractionalSecondsToMicros(input, d)
+  }
+
+  // `toLong` saturates out of range, so check the range first like the integral and decimal
+  // inputs do. Long.MaxValue.toDouble rounds up to 2^63, so the upper limit is exclusive.
+  private def fractionalSecondsToMicros(input: Any, seconds: Double): Long = {
+    val micros = seconds * MICROS_PER_SECOND
+    if (micros >= Long.MaxValue.toDouble || micros < Long.MinValue.toDouble) {
+      throw QueryExecutionErrors.timestampConstructorOverflowError(
+        input, child.dataType, "seconds")
+    }
+    micros.toLong
   }
 
   private def withOverflowError(input: Any)(f: => Long): Long = {
@@ -1032,13 +1043,20 @@ case class SecondsToTimestamp(child: Expression) extends UnaryExpression
       })
     case other =>
       val castToDouble = if (other.isInstanceOf[FloatType]) "(double)" else ""
+      val dataType = ctx.addReferenceObj("dataType", other, classOf[DataType].getName)
+      val errors = QueryExecutionErrors.getClass.getName.stripSuffix("$")
       nullSafeCodeGen(ctx, ev, c => {
         val typeStr = CodeGenerator.boxedType(other)
+        val micros = ctx.freshName("micros")
         s"""
            |if ($typeStr.isNaN($c) || $typeStr.isInfinite($c)) {
            |  ${ev.isNull} = true;
            |} else {
-           |  ${ev.value} = (long)($castToDouble$c * $MICROS_PER_SECOND);
+           |  double $micros = $castToDouble$c * $MICROS_PER_SECOND;
+           |  if ($micros >= (double) Long.MAX_VALUE || $micros < (double) Long.MIN_VALUE) {
+           |    throw $errors.timestampConstructorOverflowError($c, $dataType, "seconds");
+           |  }
+           |  ${ev.value} = (long) $micros;
            |}
            |""".stripMargin
       })

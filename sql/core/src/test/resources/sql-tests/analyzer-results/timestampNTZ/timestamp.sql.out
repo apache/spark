@@ -531,6 +531,27 @@ Project [timestamp_seconds(-1230219000123123) AS timestamp_seconds(-123021900012
 
 
 -- !query
+select TIMESTAMP_SECONDS(1.7e18d)
+-- !query analysis
+Project [timestamp_seconds(1.7E18) AS timestamp_seconds(1.7E18)#x]
++- OneRowRelation
+
+
+-- !query
+select TIMESTAMP_SECONDS(-1.7e18d)
+-- !query analysis
+Project [timestamp_seconds(-1.7E18) AS timestamp_seconds(-1.7E18)#x]
++- OneRowRelation
+
+
+-- !query
+select TIMESTAMP_SECONDS(FLOAT(1e13))
+-- !query analysis
+Project [timestamp_seconds(cast(1.0E13 as float)) AS timestamp_seconds(1.0E13)#x]
++- OneRowRelation
+
+
+-- !query
 select TIMESTAMP_MILLIS(92233720368547758)
 -- !query analysis
 Project [timestamp_millis(92233720368547758) AS timestamp_millis(92233720368547758)#x]
