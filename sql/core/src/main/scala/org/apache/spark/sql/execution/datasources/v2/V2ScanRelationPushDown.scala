@@ -31,7 +31,6 @@ import org.apache.spark.sql.catalyst.planning.{PhysicalOperation, ScanOperation}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LeafNode, Limit, LimitAndOffset, LocalLimit, LocalRelation, LogicalPlan, Offset, OffsetAndLimit, Project, Sample, SampleMethod, Sort, Subquery}
 import org.apache.spark.sql.catalyst.plans.logical.PlanHelper
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.CharVarcharReadMode
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.{ReadSidePadding, ReadSidePaddingOrCheck}
@@ -875,51 +874,39 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
         // Aggregate [c2#10], [min(min(c1)#21) AS min(c1)#17, max(max(c1)#22) AS max(c1)#18]
         // +- RelationV2[c2#10, min(c1)#21, max(c1)#22] ...
         // scalastyle:on
-        def rewrite(expr: Expression): Expression = expr match {
-          case agg: AggregateExpression =>
+        val aggExprs = finalResultExprs.map(_.transform {
+          // `transform` also visits the nodes built here, so the guard skips the re-aggregation
+          // that the SUM case nests in `CheckOverflow`.
+          case agg: AggregateExpression if aggExprToOutputOrdinal.contains(agg.canonicalized) =>
             val ordinal = aggExprToOutputOrdinal(agg.canonicalized)
             val aggAttribute = aggOutput(ordinal)
-            CurrentOrigin.withOrigin(agg.origin) {
-              agg.aggregateFunction match {
-                case max: aggregate.Max =>
-                  agg.copy(aggregateFunction = max.copy(child = aggAttribute))
-                case min: aggregate.Min =>
-                  agg.copy(aggregateFunction = min.copy(child = aggAttribute))
-                case sum: aggregate.Sum =>
-                  // For a SUM over a decimal of precision 27 or less, `aggAttribute` already has
-                  // the widened `sum.dataType`, so the re-aggregation `Sum` over it re-derives a
-                  // type up to 10 digits wider still, and `CheckOverflow` narrows the total back
-                  // to `sum.dataType`; every other SUM re-derives `sum.dataType` and passes
-                  // through unchanged.
-                  // TODO(SPARK-62455): for `sum.dataType` of at most `Decimal.MAX_LONG_DIGITS`
-                  // (i.e. the original column's precision is 8 or less), re-aggregating on
-                  // unscaled Longs via `DecimalAggregates`'s fast path would be cheaper than this
-                  // decimal re-sum, at the cost of a Long-range false overflow mid-accumulation
-                  // that the exact decimal re-sum cannot hit.
-                  val newSum = agg.copy(aggregateFunction = sum.copy(child = aggAttribute))
-                  sum.dataType match {
-                    case decType: DecimalType if newSum.dataType != decType =>
-                      CheckOverflow(newSum, decType, sum.evalContext.evalMode != EvalMode.ANSI)
-                    case _ => newSum
-                  }
-                case _: aggregate.Count =>
-                  agg.copy(aggregateFunction = aggregate.Sum(aggAttribute))
-                case other =>
-                  agg.copy(aggregateFunction = other)
-              }
+            agg.aggregateFunction match {
+              case max: aggregate.Max =>
+                agg.copy(aggregateFunction = max.copy(child = aggAttribute))
+              case min: aggregate.Min =>
+                agg.copy(aggregateFunction = min.copy(child = aggAttribute))
+              case sum: aggregate.Sum =>
+                // Re-sum the partial sums as is: casting them back to the column type can
+                // overflow. For decimals this widens the type again (see `Sum.resultType`), so
+                // narrow only the total back to `sum.dataType`, with SUM's own overflow behavior.
+                val newSum = agg.copy(aggregateFunction = sum.copy(child = aggAttribute))
+                sum.dataType match {
+                  case dt: DecimalType if newSum.dataType != dt =>
+                    CheckOverflow(newSum, dt, sum.evalContext.evalMode != EvalMode.ANSI)
+                  case _ => newSum
+                }
+              case _: aggregate.Count =>
+                agg.copy(aggregateFunction = aggregate.Sum(aggAttribute))
+              case other =>
+                agg.copy(aggregateFunction = other)
             }
-          case e if groupByExprToOutputOrdinal.contains(e.canonicalized) =>
-            val ordinal = groupByExprToOutputOrdinal(e.canonicalized)
-            CurrentOrigin.withOrigin(e.origin) {
-              e match {
-                case ne: NamedExpression => Alias(groupOutput(ordinal), ne.name)(ne.exprId)
-                case _ => groupOutput(ordinal)
-              }
+          case expr if groupByExprToOutputOrdinal.contains(expr.canonicalized) =>
+            val ordinal = groupByExprToOutputOrdinal(expr.canonicalized)
+            expr match {
+              case ne: NamedExpression => Alias(groupOutput(ordinal), ne.name)(ne.exprId)
+              case _ => groupOutput(ordinal)
             }
-          case other =>
-            other.mapChildren(rewrite)
-        }
-        val aggExprs = finalResultExprs.map(rewrite).asInstanceOf[Seq[NamedExpression]]
+        }).asInstanceOf[Seq[NamedExpression]]
         Aggregate(groupOutput, aggExprs, holder)
       }
 
