@@ -266,35 +266,36 @@ object AssignmentTargetResolution extends SQLConfHelper {
    *
    * @param assignments the resolved assignments of one action.
    * @param rawType returns the type of a column with CHAR and VARCHAR.
-   * @param cast casts a value to a column, which stands for a part, and reports errors.
+   * @param currentValue returns the value that a query reads from a column.
+   * @param cast casts a value to a column, which stands for a part, and reports errors. The column
+   *             is nullable, because [[AssignPaths]] does the checks for NULL.
    */
   def assignToColumns(
       assignments: Seq[Assignment],
       rawType: Attribute => DataType,
+      currentValue: Attribute => Expression,
       cast: (Expression, Attribute, Seq[String], String => Unit) => Expression)
     : Seq[Assignment] = {
     if (!enabled || !assignments.exists(assignment => isPart(assignment.key))) {
       return assignments
     }
     val errors = mutable.ArrayBuffer.empty[String]
-    def castTo(
-        value: Expression, dataType: DataType, nullable: Boolean, path: Seq[String]): Expression =
-      cast(value, AttributeReference(path.last, dataType, nullable)(), path, errors += _)
+    def castTo(value: Expression, dataType: DataType, path: Seq[String]): Expression =
+      cast(value, AttributeReference(path.last, dataType)(), path, errors += _)
     def checkErrors(): Unit = if (errors.nonEmpty) {
       throw QueryCompilationErrors.invalidRowLevelOperationAssignments(assignments, errors.toSeq)
     }
 
     // The same targets over columns with their raw types.
     val rawKeys = assignments.map { assignment =>
-      assignment.key.transformUp {
-        case column: AttributeReference if column.semanticEquals(
-            AssignedPath.root(assignment.key)) => column.withDataType(rawType(column))
+      AssignedPath.mapRoot(assignment.key) {
+        case column: Attribute => column.withDataType(rawType(column))
+        case other => other
       }
     }
     val paths = AssignedPath.resolve(rawKeys.zip(assignments.map(written))) {
       (key, keyType, mapPath) =>
-        // `AssignPaths` checks that the key is not NULL.
-        val newKey = castTo(key, keyType, nullable = true, mapPath :+ "key")
+        val newKey = castTo(key, keyType, mapPath :+ "key")
         checkErrors()
         newKey
     }
@@ -303,13 +304,7 @@ object AssignmentTargetResolution extends SQLConfHelper {
         val value = if (path.isRemoved) {
           assignment.value
         } else {
-          castTo(assignment.value, rawKey.dataType, rawKey match {
-            case field: GetStructField => field.childSchema(field.ordinal).nullable
-            case value: AssignedMapValue =>
-              value.child.dataType.asInstanceOf[MapType].valueContainsNull
-            case element: AssignedArrayElement =>
-              element.child.dataType.asInstanceOf[ArrayType].containsNull
-          }, AssignedPath.names(rawKey))
+          castTo(assignment.value, rawKey.dataType, AssignedPath.names(rawKey))
         }
         (AssignedPath.root(assignment.key), path, value)
     }
@@ -319,16 +314,22 @@ object AssignmentTargetResolution extends SQLConfHelper {
       val columnParts = parts.collect {
         case (c, path, value) if c.semanticEquals(column) => path -> value
       }
-      Assignment(column, assignPaths(column, columnParts))
+      val container = column match {
+        case attribute: Attribute => currentValue(attribute)
+        case other => other
+      }
+      Assignment(column, assignPaths(container, AssignedPath.names(column), columnParts))
     }
   }
 
   private def assignPaths(
-      container: Expression, parts: Seq[(AssignedPath, Expression)]): AssignPaths = {
+      container: Expression,
+      names: Seq[String],
+      parts: Seq[(AssignedPath, Expression)]): AssignPaths = {
     AssignPaths(
       container,
       parts.map { case (path, value) => path.steps -> Option.when(!path.isRemoved)(value) },
-      AssignedPath.names(container))
+      names)
   }
 
   // Other rules resolve the names in lambda functions, so this would not be called again.
@@ -510,7 +511,8 @@ object AssignmentTargetResolution extends SQLConfHelper {
         case Seq((path, value)) if path.steps.isEmpty => value
         case parts =>
           // This reads the current value, so it can be folded, unlike the target itself.
-          newAlias(assignPaths(v.copy(canFold = true), parts), v.identifier.name)
+          newAlias(
+            assignPaths(v.copy(canFold = true), AssignedPath.names(v), parts), v.identifier.name)
       }
     }
     (variables, Project(newColumns, nonEmptySource), newColumns.map(_.toAttribute))

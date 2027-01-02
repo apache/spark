@@ -502,7 +502,7 @@ org.apache.spark.sql.AnalysisException
     "inputType" : "\"DECIMAL(2,1)\"",
     "paramIndex" : "second",
     "requiredType" : "\"INTEGRAL\"",
-    "sqlExpr" : "\"variablereference(system.session.arr=org.apache.spark.sql.catalyst.expressions.UnsafeArrayData@27fbf80b)[1.0]\""
+    "sqlExpr" : "\"`arr`[1.0]\""
   },
   "queryContext" : [ {
     "objectType" : "",

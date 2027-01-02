@@ -2336,17 +2336,21 @@ class Analyzer(
             resolveMergeExpr(c, Project(Nil, mergeInto.targetTable), throws)
           case o => o
         }
+        val resolvePlan = valueScope(mergeInto, resolvePolicy)
+        val resolvedExpr = if (assign.value.resolved) {
+          assign.value
+        } else {
+          resolveExprInAssignment(assign.value, resolvePlan)
+        }
+        if (areKeysChecked && AssignmentTargetResolution.isFound(resolvedKey)) {
+          AssignmentTargetResolution.checkAssignedKeyword(
+            assign,
+            resolvedExpr,
+            QueryCompilationErrors
+              .defaultReferencesNotAllowedInComplexExpressionsInMergeInsertsOrUpdates())
+        }
         val resolvedValue = assign.value match {
           case c if !c.resolved =>
-            val resolvePlan = valueScope(mergeInto, resolvePolicy)
-            val resolvedExpr = resolveExprInAssignment(c, resolvePlan)
-            if (areKeysChecked && AssignmentTargetResolution.isFound(resolvedKey)) {
-              AssignmentTargetResolution.checkAssignedKeyword(
-                assign,
-                resolvedExpr,
-                QueryCompilationErrors
-                  .defaultReferencesNotAllowedInComplexExpressionsInMergeInsertsOrUpdates())
-            }
             val withDefaultResolved = if (conf.enableDefaultColumns) {
               resolveColumnDefaultInAssignmentValue(
                 resolvedKey,
@@ -2360,15 +2364,7 @@ class Analyzer(
               checkResolvedMergeExpr(withDefaultResolved, resolvePlan)
             }
             withDefaultResolved
-          case o =>
-            if (areKeysChecked && AssignmentTargetResolution.isFound(resolvedKey)) {
-              AssignmentTargetResolution.checkAssignedKeyword(
-                assign,
-                o,
-                QueryCompilationErrors
-                  .defaultReferencesNotAllowedInComplexExpressionsInMergeInsertsOrUpdates())
-            }
-            o
+          case o => o
         }
         val resolved = Assignment(resolvedKey, resolvedValue)
         resolved.copyTagsFrom(assign)

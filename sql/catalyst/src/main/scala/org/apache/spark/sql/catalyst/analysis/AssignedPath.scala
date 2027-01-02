@@ -17,14 +17,13 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.{AssignPaths, Attribute, Cast, EvalHelper, Expression, GetStructField, Literal, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.{AssignPaths, Attribute, Cast, EvalHelper, Expression, GetArrayItem, GetMapValue, GetStructField, Literal, VariableReference}
 import org.apache.spark.sql.catalyst.expressions.AssignPaths.{FieldStep, IndexStep, KeyStep, Step}
 import org.apache.spark.sql.catalyst.expressions.Cast.{ordinalNumber, toSQLExpr, toSQLType}
 import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
-import org.apache.spark.sql.catalyst.util.{ArrayData, MapData, TypeUtils}
+import org.apache.spark.sql.catalyst.util.{ArrayData, TypeUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.types._
 
@@ -98,6 +97,14 @@ object AssignedPath extends SQLConfHelper with EvalHelper {
     case _ => false
   }
 
+  /** Applies `f` to the column or variable of a target, and not to its subscripts. */
+  def mapRoot(target: Expression)(f: Expression => Expression): Expression = target match {
+    case field: GetStructField => field.copy(child = mapRoot(field.child)(f))
+    case part: AssignedSubscript =>
+      part.withNewChildren(Seq(mapRoot(part.child)(f), part.subscript))
+    case root => f(root)
+  }
+
   /** Applies `f` to the subscripts of a target. */
   def mapSubscripts(target: Expression)(f: Expression => Expression): Expression = {
     val newTarget = target match {
@@ -138,7 +145,12 @@ object AssignedPath extends SQLConfHelper with EvalHelper {
                 "inputSql" -> toSQLExpr(element.subscript),
                 "inputType" -> toSQLType(other))))
         }
-      case _ =>
+      case value: AssignedMapValue =>
+        val MapType(keyType, _, _) = value.child.dataType: @unchecked
+        TypeUtils.checkForOrderingExpr(keyType, "assignment") match {
+          case mismatch: DataTypeMismatch => value.dataTypeMismatch(value, mismatch)
+          case _ =>
+        }
     }
     subscripts.foreach { part =>
       val subscript = part.subscript
@@ -148,22 +160,25 @@ object AssignedPath extends SQLConfHelper with EvalHelper {
       }
     }
     if (root.isInstanceOf[VariableReference]) {
-      subscripts.find(!_.subscript.foldable).foreach { part =>
+      subscripts.find(part => !isConstant(part.subscript)).foreach { part =>
         throw QueryCompilationErrors.assignmentSubscriptNotConstantError(
           part.text, written, part.subscript.origin)
       }
     }
   }
 
+  // Functions such as `nvl` are only foldable after they are replaced.
+  private def isConstant(subscript: Expression): Boolean = prepareForEval(subscript).foldable
+
   private def foldSubscript(subscript: Expression, cast: Expression): Expression = {
-    if (subscript.foldable) Literal(prepareForEval(cast).eval(), cast.dataType) else cast
+    if (isConstant(subscript)) Literal(prepareForEval(cast).eval(), cast.dataType) else cast
   }
 
   /**
    * Reports the first pair of targets (i, j), i < j, of which one is, or contains, the other. Two
    * subscripts of one container can be equal if one of them is not constant.
    */
-  def checkOverlaps(paths: Seq[AssignedPath]): Unit = {
+  private def checkOverlaps(paths: Seq[AssignedPath]): Unit = {
     val entries = paths.zipWithIndex.map { case (path, position) =>
       val rootId = path.root match {
         case a: Attribute => a.exprId
@@ -223,65 +238,29 @@ object AssignedPath extends SQLConfHelper with EvalHelper {
 
   /** Raises the errors of constant subscripts, which do not depend on the rows of a table. */
   private def checkConstantSubscripts(path: AssignedPath): Unit = {
-    // The value of the container if it is known, which can be NULL. Only variables have one.
-    var current: Option[Any] = path.root match {
-      case v: VariableReference if path.steps.exists(_.isInstanceOf[IndexStep]) =>
-        Some(v.copy(canFold = true).eval())
-      case _ => None
+    path.steps.zipWithIndex.foreach {
+      case (KeyStep(Literal(null, _)), _) =>
+        throw QueryExecutionErrors.nullAsMapKeyNotAllowedError()
+      case (IndexStep(Literal(index: Long, _), _), i) if index < 0 =>
+        throw path.root match {
+          case variable: VariableReference =>
+            val size = arraySize(variable, path.steps.take(i))
+            QueryExecutionErrors.invalidArrayIndexError(index, size, context = null)
+          case _ => QueryExecutionErrors.invalidArrayIndexOfUnknownSizeError(index)
+        }
+      case (IndexStep(Literal(index, _), array), _) =>
+        // The size is only used for negative indexes.
+        AssignPaths.checkIndex(index, arraySize = 0, array, assignsValue = !path.isRemoved)
+      case _ =>
     }
-    var dataType = path.root.dataType
+  }
 
-    def moveTo(partType: DataType)(read: Any => Any): Unit = {
-      current = current.map(container => if (container == null) null else read(container))
-      dataType = partType
-    }
-
-    path.steps.foreach { step =>
-      (step, dataType) match {
-        case (FieldStep(ordinal), StructType(fields)) =>
-          val fieldType = fields(ordinal).dataType
-          moveTo(fieldType) { struct =>
-            InternalRow.getAccessor(fieldType)(struct.asInstanceOf[InternalRow], ordinal)
-          }
-        case (KeyStep(key), MapType(keyType, valueType, _)) =>
-          key match {
-            case Literal(null, _) => throw QueryExecutionErrors.nullAsMapKeyNotAllowedError()
-            case Literal(value, _) =>
-              val ordering = TypeUtils.getInterpretedOrdering(keyType)
-              moveTo(valueType) { container =>
-                val map = container.asInstanceOf[MapData]
-                val keys = map.keyArray()
-                val getKey = InternalRow.getAccessor(keyType)
-                (0 until map.numElements()).find(i => ordering.equiv(getKey(keys, i), value))
-                  .map(i => InternalRow.getAccessor(valueType)(map.valueArray(), i)).orNull
-              }
-            case _ =>
-              current = None
-              dataType = valueType
-          }
-        case (IndexStep(index, array), ArrayType(elementType, _)) =>
-          index match {
-            case Literal(value, _) =>
-              if (current.isEmpty && value != null && value.asInstanceOf[Long] < 0) {
-                throw QueryExecutionErrors.invalidArrayIndexOfUnknownSizeError(
-                  value.asInstanceOf[Long])
-              }
-              val size = current.filter(_ != null)
-                .map(_.asInstanceOf[ArrayData].numElements()).getOrElse(0)
-              val i = AssignPaths.checkIndex(value, size, array, assignsValue = !path.isRemoved)
-              moveTo(elementType) { container =>
-                if (i < size) {
-                  InternalRow.getAccessor(elementType)(container.asInstanceOf[ArrayData], i.toInt)
-                } else {
-                  null
-                }
-              }
-            case _ =>
-              current = None
-              dataType = elementType
-          }
-        case _ =>
-      }
-    }
+  private def arraySize(variable: VariableReference, steps: Seq[Step]): Int = {
+    val array = steps.foldLeft[Expression](variable.copy(canFold = true)) {
+      case (struct, FieldStep(ordinal)) => GetStructField(struct, ordinal)
+      case (map, KeyStep(key)) => GetMapValue(map, key)
+      case (array, IndexStep(index, _)) => GetArrayItem(array, index, failOnError = false)
+    }.eval()
+    if (array == null) 0 else array.asInstanceOf[ArrayData].numElements()
   }
 }

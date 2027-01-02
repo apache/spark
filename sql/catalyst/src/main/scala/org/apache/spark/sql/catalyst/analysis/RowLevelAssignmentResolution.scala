@@ -44,6 +44,7 @@ private[sql] object RowLevelAssignmentResolution {
     AssignmentTargetResolution.assignToColumns(
       assignments,
       rawType = column => CharVarcharUtils.getRawType(column.metadata).getOrElse(column.dataType),
+      currentValue = identity,
       cast = (value, part, path, addError) => TableOutputResolver.resolveUpdate(
         "", value, part, SQLConf.get, addError, path, DefaultValueFillMode.NONE,
         AnsiStoreAssignmentCastCheck.DEFAULT)

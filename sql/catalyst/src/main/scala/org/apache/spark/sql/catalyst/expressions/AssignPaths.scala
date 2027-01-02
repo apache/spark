@@ -23,10 +23,8 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, CodeGenerator, ExprCode, FalseLiteral}
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.optimizer.NormalizeFloatingNumbers
-import org.apache.spark.sql.catalyst.util.{quoteIdentifier, ArrayBasedMapData, ArrayData, GenericArrayData, MapData, TypeUtils}
+import org.apache.spark.sql.catalyst.util.{quoteIdentifier, ArrayBasedMapBuilder, ArrayBasedMapData, ArrayData, GenericArrayData, MapData, TypeUtils}
 import org.apache.spark.sql.errors.QueryExecutionErrors
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.array.ByteArrayMethods
 
@@ -198,18 +196,24 @@ object AssignPaths {
       case other => OperandSubscript(addOperand(other))
     }
 
-    // The first component identifies the part, and is the same for two targets below one part.
+    // The first component identifies the part.
     type BoundStep = (Any, Step)
     def toNode(targets: Seq[(List[BoundStep], Node)]): Node = targets match {
       case Seq((Nil, leaf)) => leaf
       case _ =>
+        val firstStep = targets.head._1.head._2
+        val partId = firstStep match {
+          case KeyStep(key) => firstEqualKey(key.dataType)
+          case _ => identity[Any] _
+        }
         val parts = mutable.LinkedHashMap
           .empty[Any, mutable.ArrayBuffer[(List[BoundStep], Node)]]
         targets.foreach { case (steps, leaf) =>
-          parts.getOrElseUpdate(steps.head._1, mutable.ArrayBuffer.empty) += steps.tail -> leaf
+          parts.getOrElseUpdate(
+            partId(steps.head._1), mutable.ArrayBuffer.empty) += steps.tail -> leaf
         }
         val nodes = parts.toSeq.map { case (id, below) => id -> toNode(below.toSeq) }
-        targets.head._1.head._2 match {
+        firstStep match {
           case _: FieldStep =>
             AssignedFields(nodes.map { case (id, node) => id.asInstanceOf[Int] -> node })
           case _: KeyStep =>
@@ -229,6 +233,20 @@ object AssignPaths {
       boundSteps -> value.map(v => AssignedValue(addOperand(v))).getOrElse(RemovedKey)
     })
     AssignPaths(container, operands.toSeq, root, path)
+  }
+
+  /**
+   * Returns a function that maps a constant key to the first equal one of the calls before. Equal
+   * keys can have different values, for example 'a' and 'A' with a collation.
+   */
+  private def firstEqualKey(keyType: DataType): Any => Any = {
+    val keys = mutable.TreeMap.empty[Any, Any](TypeUtils.getInterpretedOrdering(keyType))
+
+    {
+      case key @ ConstantSubscript(Literal(value, _)) if value != null =>
+        keys.getOrElseUpdate(value, key)
+      case other => other
+    }
   }
 
   private def unexpectedNode(node: Node, dataType: DataType): Throwable =
@@ -317,13 +335,8 @@ object AssignPaths {
       val getKey = InternalRow.getAccessor(keyType)
       val getValue = InternalRow.getAccessor(valueType)
       val ordering = TypeUtils.getInterpretedOrdering(keyType)
-      // The same normalization as in `ArrayBasedMapBuilder`.
-      val normalizeKey: Any => Any = keyType match {
-        case _ if SQLConf.get.getConf(SQLConf.DISABLE_MAP_KEY_NORMALIZATION) => identity
-        case FloatType => NormalizeFloatingNumbers.FLOAT_NORMALIZER
-        case DoubleType => NormalizeFloatingNumbers.DOUBLE_NORMALIZER
-        case _ => identity
-      }
+      val normalizeKey =
+        ArrayBasedMapBuilder.keyNormalizerOpt(keyType).getOrElse[Any => Any](identity)
       val evalKeys = entries.map { case (key, _) => evalSubscript(key) }.toArray
       val nodes = entries.map(_._2).toArray
       val assigns = nodes.map {

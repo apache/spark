@@ -131,6 +131,7 @@ case class AssignedArrayElement(
     text: String,
     array: String) extends AssignedSubscript {
   override def dataType: DataType = child.dataType.asInstanceOf[ArrayType].elementType
+  override def sql: String = s"$array[$text]"
   override protected def withNewChildrenInternal(
       newLeft: Expression, newRight: Expression): AssignedArrayElement =
     copy(child = newLeft, subscript = newRight)

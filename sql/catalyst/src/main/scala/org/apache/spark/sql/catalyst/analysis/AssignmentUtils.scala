@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.analysis.TableOutputResolver.DefaultValueFi
 import org.apache.spark.sql.catalyst.expressions.{And, AssignPaths, Attribute, CreateNamedStruct, Expression, GetStructField, If, IsNull, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.Assignment
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getDefaultValueExprOrNullLit
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -76,6 +76,13 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
     val columnAssignments = AssignmentTargetResolution.assignToColumns(
       assignments,
       rawType = column => restoreActualType(column).dataType,
+      // The relation is not padded, but the keys of a map can only be compared after the padding.
+      currentValue = column =>
+        if (CharVarcharReadMode.fromConf(conf).isDefined) {
+          CharVarcharUtils.addPaddingForScan(column)
+        } else {
+          column
+        },
       cast = (value, part, path, addError) => TableOutputResolver.resolveUpdate(
         "", value, part, conf, addError, path, coerceMode, ansiStoreAssignmentCastCheck))
 

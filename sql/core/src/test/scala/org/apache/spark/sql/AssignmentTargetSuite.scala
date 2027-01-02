@@ -407,6 +407,11 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     sql("SET VAR d['A'] = UNSET")
     checkVariable("d", Map.empty)
 
+    // Equal keys name one part, which is created once.
+    declare("d MAP<STRING COLLATE UTF8_LCASE, STRUCT<f: INT NOT NULL, g: INT NOT NULL>>")
+    sql("SET VAR d['a'].f = 1, d['b'].g = 4, d['A'].g = 2, d['B'].f = 3")
+    checkVariable("d", Map("a" -> Row(1, 2), "b" -> Row(3, 4)))
+
     declare("x MAP<DOUBLE, INT> DEFAULT map(0D, 1)")
     sql("SET VAR x[-0.0D] = 2, x[double('NaN')] = 3")
     sql("SET VAR x[double('NaN')] = 4")
@@ -528,6 +533,22 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     checkCondition("SET VAR (arr[id]) = (SELECT id FROM range(1))",
       "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION")
     checkVariable("arr", Seq(1, 2))
+  }
+
+  testSet("SET VAR with functions in subscripts") {
+    sql("SET VAR i = NULL, m[left('bcd', 1)] = 2, m[ifnull(NULL, 'c')] = 3, arr[nvl(i, 1)] = 7")
+    checkVariable("m", Map("a" -> 1, "b" -> 2, "c" -> 3))
+    // The subscript reads the value that `i` has before the statement, which is 0.
+    checkVariable("arr", Seq(7, 2))
+    checkDuplicate("SET VAR arr[0] = 1, arr[try_add(-1, 1)] = 2", "`arr`[0], `arr`[try_add(-1, 1)]")
+    checkTargetError("SET VAR arr[size(filter(arr, x -> x > 1))] = 1",
+      "ASSIGNMENT_SUBSCRIPT_NOT_CONSTANT",
+      Map("target" -> "`arr`[size(filter(arr, x -> x > 1))]"))
+    checkTargetError("SET VAR arr['1'] = 1", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+      Map("sqlExpr" -> "\"`arr`['1']\""))
+    declare("x MAP<INTERVAL, INT>")
+    checkCondition("SET VAR x[make_interval(1)] = 1", "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE")
+    checkCondition("SET VAR x[make_interval(1)] = UNSET", "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE")
   }
 
   testSet("the subscripts of SET VAR do not depend on the context") {
@@ -899,6 +920,7 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
         check("arr", Row(Seq(9, 2, 7)))
         checkOverlap(update("arr[udf_id(0)] = 1, arr[1] = 2"), "`arr`[udf_id(0)]", "`arr`[1]")
       }
+      checkDuplicate(update("m[nvl(NULL, 'x')] = 1, m.x = 2"), "`m`[nvl(NULL, 'x')], `m`.`x`")
       checkCondition(
         update("m[current_user()] = 1"), "INVALID_NON_DETERMINISTIC_EXPRESSIONS")
       checkCondition(update("arr[id + hour(current_timestamp()) * 0] = 1"),
@@ -992,6 +1014,41 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
       Seq("id = 'abc'", "d[0].f = 'abc'", "c[array(1)] = 'x'").foreach { assignment =>
         checkCondition(s"UPDATE cat.t SET $assignment",
           "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST")
+      }
+    }
+  }
+
+  test("UPDATE and MERGE of columns that contain CHAR and VARCHAR") {
+    Seq("", "TBLPROPERTIES ('supports-deltas' = 'true')").foreach { properties =>
+      withTable("cat.t") {
+        sql("CREATE TABLE cat.t (pk INT NOT NULL, id INT, c MAP<CHAR(3), VARCHAR(3)>, " +
+          s"a ARRAY<CHAR(3)>, s STRUCT<l: ARRAY<VARCHAR(3)>, x: CHAR(2)>) $properties")
+        sql("INSERT INTO cat.t VALUES (1, 1, map('a', 'x'), array('b'), " +
+          "named_struct('l', array('y'), 'x', 'z'))")
+        // The subscripts read the columns that are assigned.
+        sql(update("c[coalesce(c['zz'], 'x')] = 'z', a[size(a)] = 'c', s.l[length(s.x) - 1] = 'w'"))
+        sql(update("c[map_keys(c)[0]] = a[1]"))
+        sql(merge("c[if(t.id = 1, c['x  '], 'q')] = u.v, a[size(a)] = c['x  ']"))
+        checkAnswer(sql("SELECT c, a, s FROM cat.t"), Row(
+          Map("a  " -> "c  ", "x  " -> "z", "z  " -> "5"),
+          Seq("b  ", "c  ", "z  "), Row(Seq("y", "w"), "z ")))
+      }
+    }
+  }
+
+  test("UPDATE and MERGE find CHAR keys that are stored without padding") {
+    Seq("", "TBLPROPERTIES ('supports-deltas' = 'true')").foreach { properties =>
+      withTable("cat.t") {
+        sql("CREATE TABLE cat.t (pk INT NOT NULL, id INT, c MAP<CHAR(3), INT>, " +
+          s"s STRUCT<m: MAP<CHAR(3), INT>, f: INT NOT NULL>) $properties")
+        withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+          sql("INSERT INTO cat.t VALUES " +
+            "(1, 1, map('a', 1, 'b', 2, 'c', 3), named_struct('m', map('a', 1), 'f', 1))")
+        }
+        sql(update("c['a'] = 10, c['b'] = UNSET, s.m['a'] = 20"))
+        sql(merge("c['c'] = UNSET, s.m['b'] = u.v"))
+        checkAnswer(sql("SELECT c, s FROM cat.t"),
+          Row(Map("a  " -> 10), Row(Map("a  " -> 20, "b  " -> 5), 1)))
       }
     }
   }

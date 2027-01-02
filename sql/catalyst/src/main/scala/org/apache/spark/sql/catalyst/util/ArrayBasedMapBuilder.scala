@@ -178,7 +178,7 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
 }
 
 object ArrayBasedMapBuilder {
-  private def keyNormalizerOpt(keyType: DataType): Option[Any => Any] =
+  private[catalyst] def keyNormalizerOpt(keyType: DataType): Option[Any => Any] =
     (SQLConf.get.getConf(SQLConf.DISABLE_MAP_KEY_NORMALIZATION), keyType) match {
       case (false, FloatType) => Some(NormalizeFloatingNumbers.FLOAT_NORMALIZER)
       case (false, DoubleType) => Some(NormalizeFloatingNumbers.DOUBLE_NORMALIZER)
