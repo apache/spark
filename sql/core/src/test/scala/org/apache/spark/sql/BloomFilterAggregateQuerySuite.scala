@@ -456,6 +456,41 @@ class BloomFilterAggregateQuerySuite extends SharedSparkSession {
     checkNumBits(1, 38)
   }
 
+  test("might_contain accepts a nested struct field from an uncorrelated scalar subquery") {
+    checkAnswer(
+      sql(
+        """SELECT might_contain(
+          |  (SELECT named_struct('a', named_struct('b', named_struct('bf', bloom_filter_agg(id))))
+          |   FROM range(3)).a.b.bf, 1L)
+          |""".stripMargin),
+      Row(true))
+  }
+
+  test("might_contain accepts a struct field after merging scalar subqueries") {
+    withSQLConf(SQLConf.SUBQUERY_REUSE_ENABLED.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT
+            |  might_contain((SELECT named_struct('bf', bloom_filter_agg(id))
+            |                 FROM range(3)).bf, 1L),
+            |  might_contain((SELECT bloom_filter_agg(id + 1) FROM range(3)), 3L)
+            |""".stripMargin),
+        Row(true, true))
+    }
+  }
+
+  test("might_contain accepts a struct field from a scalar subquery reference during merging") {
+    withSQLConf(SQLConf.SUBQUERY_REUSE_ENABLED.key -> "true") {
+      checkAnswer(
+        sql(
+          """SELECT (SELECT first(might_contain(
+            |  (SELECT named_struct('bf', bloom_filter_agg(id)) FROM range(3)).bf, 1L))
+            |  FROM range(2))
+            |""".stripMargin),
+        Row(true))
+    }
+  }
+
   test("SPARK-54336: Fix BloomFilterMightContain type check with ScalarSubqueryReference") {
     val table = "bloom_filter_test"
     withTempView(table) {
