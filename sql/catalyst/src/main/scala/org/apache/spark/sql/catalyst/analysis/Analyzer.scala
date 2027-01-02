@@ -2295,6 +2295,12 @@ class Analyzer(
           val withKey = AssignmentTargetResolution.resolveKey(
             assignment, mergeInto.withSchemaEvolution) {
             resolveMergeExpr(_, Project(Nil, mergeInto.targetTable), throws)
+          } { subscript =>
+            val scope = valueScope(mergeInto, resolvePolicy)
+            val resolved = resolveExpressionByPlanChildren(
+              subscript, scope, includeLastResort = true, throws = throws)
+            if (throws) checkResolvedMergeExpr(resolved, scope)
+            resolved
           }
           // Schema evolution adds a column only if a column of the source is assigned to it.
           if (throws || assignment.value.isInstanceOf[UnsetAssignmentValue]) {
@@ -2306,6 +2312,15 @@ class Analyzer(
           withKeys, mergeInto, resolvePolicy, throws, areKeysChecked = true)
         AssignmentTargetResolution.checkOverlappingKeys(resolved)
         resolved
+      }
+    }
+
+    private def valueScope(
+        mergeInto: MergeIntoTable, resolvePolicy: MergeResolvePolicy.Value): LogicalPlan = {
+      resolvePolicy match {
+        case MergeResolvePolicy.BOTH => mergeInto
+        case MergeResolvePolicy.SOURCE => Project(Nil, mergeInto.sourceTable)
+        case MergeResolvePolicy.TARGET => Project(Nil, mergeInto.targetTable)
       }
     }
 
@@ -2323,13 +2338,9 @@ class Analyzer(
         }
         val resolvedValue = assign.value match {
           case c if !c.resolved =>
-            val resolvePlan = resolvePolicy match {
-              case MergeResolvePolicy.BOTH => mergeInto
-              case MergeResolvePolicy.SOURCE => Project(Nil, mergeInto.sourceTable)
-              case MergeResolvePolicy.TARGET => Project(Nil, mergeInto.targetTable)
-            }
+            val resolvePlan = valueScope(mergeInto, resolvePolicy)
             val resolvedExpr = resolveExprInAssignment(c, resolvePlan)
-            if (areKeysChecked && resolvedKey.resolved) {
+            if (areKeysChecked && AssignmentTargetResolution.isFound(resolvedKey)) {
               AssignmentTargetResolution.checkAssignedKeyword(
                 assign,
                 resolvedExpr,
@@ -2349,11 +2360,19 @@ class Analyzer(
               checkResolvedMergeExpr(withDefaultResolved, resolvePlan)
             }
             withDefaultResolved
-          case o => o
+          case o =>
+            if (areKeysChecked && AssignmentTargetResolution.isFound(resolvedKey)) {
+              AssignmentTargetResolution.checkAssignedKeyword(
+                assign,
+                o,
+                QueryCompilationErrors
+                  .defaultReferencesNotAllowedInComplexExpressionsInMergeInsertsOrUpdates())
+            }
+            o
         }
         val resolved = Assignment(resolvedKey, resolvedValue)
         resolved.copyTagsFrom(assign)
-        resolved
+        if (areKeysChecked) AssignmentTargetResolution.replaceUnset(resolved) else resolved
       }
     }
 

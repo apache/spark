@@ -22,7 +22,7 @@ import scala.collection.mutable
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.TableOutputResolver.DefaultValueFillMode.{NONE, RECURSE}
-import org.apache.spark.sql.catalyst.expressions.{And, Attribute, CreateNamedStruct, Expression, GetStructField, If, IsNull, Literal}
+import org.apache.spark.sql.catalyst.expressions.{And, AssignPaths, Attribute, CreateNamedStruct, Expression, GetStructField, If, IsNull, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.Assignment
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
@@ -72,11 +72,18 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
 
     val errors = new mutable.ArrayBuffer[String]()
 
+    val coerceMode = if (coerceNestedTypes) RECURSE else NONE
+    val columnAssignments = AssignmentTargetResolution.assignToColumns(
+      assignments,
+      rawType = column => restoreActualType(column).dataType,
+      cast = (value, part, path, addError) => TableOutputResolver.resolveUpdate(
+        "", value, part, conf, addError, path, coerceMode, ansiStoreAssignmentCastCheck))
+
     val output = attrs.map { attr =>
       applyAssignments(
         col = restoreActualType(attr),
         colExpr = attr,
-        assignments,
+        columnAssignments,
         addError = err => errors += err,
         colPath = Seq(attr.name),
         coerceNestedTypes,
@@ -193,6 +200,9 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
       colExpr
     } else if (exactAssignments.isEmpty && fieldAssignments.isEmpty) {
       TableOutputResolver.checkNullability(colExpr, col, conf, colPath)
+    } else if (exactAssignments.exists(_.value.isInstanceOf[AssignPaths])) {
+      // The assigned parts have the types of the column already.
+      exactAssignments.head.value
     } else if (exactAssignments.nonEmpty) {
       if (updateStar && SQLConf.get.coerceMergeNestedTypes) {
         val value = exactAssignments.head.value

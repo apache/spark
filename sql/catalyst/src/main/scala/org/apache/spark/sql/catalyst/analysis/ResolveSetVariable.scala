@@ -19,7 +19,7 @@ package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.logical.{Limit, LogicalPlan, SetVariable}
+import org.apache.spark.sql.catalyst.plans.logical.{Limit, LogicalPlan, OneRowRelation, Project, SetVariable}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.COMMAND
 import org.apache.spark.sql.connector.catalog.CatalogManager
@@ -41,7 +41,10 @@ class ResolveSetVariable(val catalogManager: CatalogManager) extends Rule[Logica
     case setVariable: SetVariable if !setVariable.targetVariables.forall(_.resolved) &&
         AssignmentTargetResolution.enabled =>
       val targets = setVariable.targetVariables.map(
-        AssignmentTargetResolution.resolveVariableTarget(_, variableResolution))
+        AssignmentTargetResolution.resolveVariableTarget(_, variableResolution) { subscript =>
+          resolveExpressionByPlanChildren(
+            subscript, Project(Nil, OneRowRelation()), includeLastResort = true)
+        })
       setVariable.copy(targetVariables = targets)
 
     case setVariable: SetVariable if !setVariable.targetVariables.forall(_.resolved) =>
@@ -74,14 +77,14 @@ class ResolveSetVariable(val catalogManager: CatalogManager) extends Rule[Logica
         if setVariable.targetVariables.exists(AssignmentTargetResolution.isPart) &&
           setVariable.targetVariables.forall(_.resolved) && setVariable.sourceQuery.resolved =>
       val targets = setVariable.targetVariables
-      AssignmentTargetResolution.checkOverlappingVariables(targets)
+      val paths = AssignmentTargetResolution.resolveVariablePaths(targets)
       val withCasts = TableOutputResolver.resolveVariableOutputColumns(
         expected = targets,
         query = setVariable.sourceQuery,
         conf = conf)
       if (withCasts.resolved) {
         val (variables, source, _) = AssignmentTargetResolution.rewritePartsToVariables(
-          targets = targets,
+          paths = paths,
           source = withCasts,
           columns = withCasts.output,
           newAlias = (child, name) => Alias(child, name)())

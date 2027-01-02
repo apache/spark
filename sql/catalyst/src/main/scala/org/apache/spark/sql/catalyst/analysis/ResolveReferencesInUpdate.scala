@@ -46,7 +46,8 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
     val checkTargets = AssignmentTargetResolution.enabled
     val assignments = if (checkTargets) resolveKeys(u) else u.assignments
     // The errors of keys that are not resolved come first.
-    val checkValues = checkTargets && assignments.forall(_.key.resolved)
+    val checkValues = checkTargets &&
+      assignments.forall(assign => AssignmentTargetResolution.isFound(assign.key))
 
     val newAssignments = assignments.map { assign =>
       val resolvedKey = assign.key match {
@@ -54,30 +55,34 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
           resolveExprInAssignment(c, u)
         case o => o
       }
+      val value = if (assign.value.resolved) {
+        assign.value
+      } else {
+        resolveExprInAssignment(assign.value, u)
+      }
+      if (checkValues) {
+        AssignmentTargetResolution.checkAssignedKeyword(
+          assign,
+          value,
+          QueryCompilationErrors
+            .defaultReferencesNotAllowedInComplexExpressionsInUpdateSetClause())
+      }
       val resolvedValue = assign.value match {
         case c if !c.resolved =>
-          val resolved = resolveExprInAssignment(c, u)
-          if (checkValues) {
-            AssignmentTargetResolution.checkAssignedKeyword(
-              assign,
-              resolved,
-              QueryCompilationErrors
-                .defaultReferencesNotAllowedInComplexExpressionsInUpdateSetClause())
-          }
           if (conf.enableDefaultColumns) {
             resolveColumnDefaultInAssignmentValue(
               resolvedKey,
-              resolved,
+              value,
               QueryCompilationErrors
                 .defaultReferencesNotAllowedInComplexExpressionsInUpdateSetClause())
           } else {
-            resolved
+            value
           }
         case o => o
       }
       val resolved = Assignment(resolvedKey, resolvedValue)
       resolved.copyTagsFrom(assign)
-      resolved
+      if (checkValues) AssignmentTargetResolution.replaceUnset(resolved) else resolved
     }
 
     if (checkValues) {
@@ -97,7 +102,9 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
    * A table that accepts any schema can have its own rules for the columns that are not found.
    */
   private def resolveKeys(u: UpdateTable): Seq[Assignment] = u.assignments.map { assign =>
-    val resolved = AssignmentTargetResolution.resolveKey(assign)(resolveExprInAssignment(_, u))
+    val resolved = AssignmentTargetResolution.resolveKey(assign)(
+      resolveExprInAssignment(_, u))(
+      resolveExpressionByPlanChildren(_, u, includeLastResort = true))
     resolved.key match {
       case _: UnresolvedAttribute if u.skipSchemaResolution =>
       case key => AssignmentTargetResolution.checkColumnFound(key, u.table.output)

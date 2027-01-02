@@ -94,7 +94,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
             inputColumn.dataType, target)) {
           inputColumn
         } else {
-          val path = AssignmentTargetResolution.variableAndFieldNames(expectedTarget)
+          val path = AssignedPath.names(expectedTarget)
           val value = AssertNestedNotNull.assign(target, path) { nullableTarget =>
             if (sameType) {
               // Only the check for NULL is needed.

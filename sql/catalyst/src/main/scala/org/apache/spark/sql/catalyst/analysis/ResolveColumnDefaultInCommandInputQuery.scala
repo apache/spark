@@ -46,8 +46,14 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
 
   def apply(plan: LogicalPlan): LogicalPlan = plan match {
     case s: SetVariable if s.targetVariables.forall(isVariableOrPart) =>
-      AssignmentTargetResolution.checkAssignedKeywords(s.targetVariables, s.sourceQuery)
-      if (s.sourceQuery.containsPattern(UNRESOLVED_ATTRIBUTE)) resolveDefaultsInSet(s) else s
+      val (targets, source) =
+        AssignmentTargetResolution.resolveAssignedKeywords(s.targetVariables, s.sourceQuery)
+      val newSet = if (source eq s.sourceQuery) {
+        s
+      } else {
+        s.copy(targetVariables = targets, sourceQuery = source)
+      }
+      if (source.containsPattern(UNRESOLVED_ATTRIBUTE)) resolveDefaultsInSet(newSet) else newSet
 
     case i: InsertIntoStatement if conf.enableDefaultColumns && i.table.resolved &&
         i.query.containsPattern(UNRESOLVED_ATTRIBUTE) =>
@@ -103,8 +109,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
   }
 
   private def isVariableOrPart(target: Expression): Boolean =
-    target.isInstanceOf[VariableReference] ||
-      (target.resolved && AssignmentTargetResolution.isPart(target))
+    target.isInstanceOf[VariableReference] || AssignmentTargetResolution.isPart(target)
 
   private def defaultValues(schema: Seq[StructField]): Seq[Origin => Expression] =
     schema.map(field => (_: Origin) => getDefaultValueExprOrNullLit(field))

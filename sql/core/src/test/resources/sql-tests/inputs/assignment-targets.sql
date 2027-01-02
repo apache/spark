@@ -44,14 +44,56 @@ SET VAR s.a = 'abc';
 SET VAR s.a = 3000000000;
 SET VAR s.a = array(1);
 
--- Targets that do not exist, or that are not supported yet.
+-- Targets that do not exist.
 SET VAR nosuch.a = 1;
 SET VAR s.nosuch = 1;
 SET VAR i.a = 1;
 SET VAR s[0] = 1;
 SET VAR arr.f = 1;
-SET VAR arr[0] = NULL;
-SET VAR m['a'] = 1;
+
+-- Map values. The key is cast to the key type. These are scripts because the plan of a statement
+-- that reads the new map has its hash code, which is not stable.
+--QUERY-DELIMITER-START
+BEGIN
+  DECLARE m MAP<STRING, INT> DEFAULT map('a', 1);
+  SET m['b'] = 2, m.c = m['a'] + 2;
+  SET m[7] = '8';
+  SELECT array_sort(map_entries(m)) AS m;
+END;
+--QUERY-DELIMITER-END
+SET VAR m[NULL] = 1;
+
+-- Array elements. An array is padded with NULL.
+SET VAR arr[0].f = 5, arr[2].f = 6;
+SELECT arr;
+SET VAR i = 1;
+SET VAR arr[i] = named_struct('f', 7), i = size(arr);
+SELECT arr, i;
+SET VAR arr[-1] = NULL;
+SET VAR arr[NULL].f = 1;
+SET VAR arr[1.0] = NULL;
+SET VAR arr[2147483647] = NULL;
+
+-- UNSET removes a map key, and creates nothing.
+--QUERY-DELIMITER-START
+BEGIN
+  DECLARE m MAP<STRING, INT> DEFAULT map('a', 1, 'b', 2);
+  DECLARE n MAP<STRING, INT>;
+  SET m['b'] = UNSET, m['nosuch'] = UNSET, n['a'] = UNSET;
+  SELECT m, n;
+END;
+--QUERY-DELIMITER-END
+SET VAR arr[0] = UNSET;
+
+-- Subscripts must be constant.
+SET VAR arr[CAST(rand() AS INT)] = NULL;
+SET VAR arr[(SELECT 0)] = NULL;
+SET VAR m[raise_error('x')] = 1;
+SET VAR arr[f] = NULL;
+
+-- The values of subscripts are compared.
+SET VAR arr[0] = NULL, arr[1 - 1].f = 1;
+SET VAR m.a = 1, m['a'] = UNSET;
 
 -- Keywords.
 SET VAR s.a = DEFAULT;

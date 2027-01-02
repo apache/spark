@@ -1301,6 +1301,28 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       origin = origin)
   }
 
+  def assignmentSubscriptNotConstantError(
+      subscript: String, target: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "ASSIGNMENT_SUBSCRIPT_NOT_CONSTANT",
+      messageParameters = Map("sqlExpr" -> subscript, "target" -> target),
+      origin = origin)
+  }
+
+  def nonDeterministicAssignmentSubscriptError(subscript: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
+      messageParameters = Map("sqlExprs" -> subscript),
+      origin = origin)
+  }
+
+  def subqueryInAssignmentTargetError(target: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.ASSIGNMENT_TARGET",
+      messageParameters = Map("target" -> target),
+      origin = origin)
+  }
+
   def unsupportedAssignmentTargetError(
       target: String,
       origin: Origin,

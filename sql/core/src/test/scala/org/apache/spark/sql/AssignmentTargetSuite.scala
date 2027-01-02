@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SparkArithmeticException, SparkConf, SparkException, SparkNumberFormatException, SparkRuntimeException}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkException, SparkNumberFormatException, SparkRuntimeException, SparkThrowable}
 import org.apache.spark.sql.connector.catalog.InMemoryRowLevelOperationTableCatalog
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -54,12 +54,28 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
   private def checkCondition(statement: String, condition: String): Unit =
     checkTargetError(statement, condition, Map.empty)
 
+  /** Checks an error that can also be raised when the statement runs. */
+  private def checkFailure(
+      statement: String,
+      condition: String,
+      parameters: (String, String)*): Unit = {
+    withClue(s"$statement: ") {
+      val e = intercept[Exception](sql(statement))
+      val errors = Iterator.iterate[Throwable](e)(_.getCause).takeWhile(_ != null)
+        .collect { case t: SparkThrowable => t }.toSeq
+      val error = errors.find(_.getCondition == condition)
+      assert(error.isDefined, errors.map(_.getCondition))
+      parameters.foreach { case (name, value) =>
+        assert(error.get.getMessageParameters.get(name) === value)
+      }
+    }
+  }
+
   private def checkUnsupportedTarget(
       statement: String,
-      target: String,
-      args: Map[String, Any] = Map.empty): Unit = {
+      target: String): Unit = {
     checkTargetError(
-      statement, "UNSUPPORTED_FEATURE.ASSIGNMENT_TARGET", Map("target" -> target), args)
+      statement, "UNSUPPORTED_FEATURE.ASSIGNMENT_TARGET", Map("target" -> target))
   }
 
   private def checkInvalidDefault(statement: String, target: String): Unit =
@@ -87,7 +103,8 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     Seq("fixed-point" -> false, "single-pass" -> true).foreach { case (analyzer, singlePass) =>
       test(s"$name ($analyzer)") {
         withSessionVariable(
-            "s", "p", "i", "arr", "sa", "m", "nn", "d", "session", "a", "b", "x", "t") {
+            "s", "p", "i", "arr", "sa", "m", "nn", "d", "session", "a", "b", "x", "t", "mi", "cfg",
+            "default") {
           sql("DECLARE VARIABLE s DEFAULT " +
             "named_struct('a', 1, 'b', 'one', 'c', named_struct('x', 10, 'y', 20))")
           sql("DECLARE VARIABLE p STRUCT<a INT, b INT>")
@@ -346,16 +363,252 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     checkCondition("SET VAR s.a = UNSET, nosuch = 1", "UNRESOLVED_VARIABLE")
   }
 
-  testSet("SET VAR does not support parts of maps and arrays yet") {
-    checkUnsupportedTarget("SET VAR arr[0] = 5", "`arr`[0]")
-    checkUnsupportedTarget("SET VAR sa[0].f = 5", "`sa`[0].`f`")
-    checkUnsupportedTarget("SET VAR (m['a']) = (SELECT 5)", "`m`['a']")
-    checkUnsupportedTarget("SET VAR m.a = 1", "`m`.`a`")
-    checkUnsupportedTarget("SET VAR m.a = UNSET", "`m`.`a`")
+  private def checkVariable(name: String, expected: Any): Unit =
+    checkQuery(s"SELECT $name", Row(expected))
+
+  testSet("SET VAR assigns to map values") {
+    sql("SET VAR m['b'] = 2")
+    checkVariable("m", Map("a" -> 1, "b" -> 2))
+    sql("SET VAR m.a = m['b'], m['b'] = m.a, m[concat('c', 'd')] = -1")
+    checkVariable("m", Map("a" -> 2, "b" -> 1, "cd" -> -1))
+    sql("SET VAR m['a'] = NULL")
+    checkVariable("m", Map("a" -> null, "b" -> 1, "cd" -> -1))
+    sql("SET VAR m = NULL")
+    sql("SET VAR m['x'] = '7'")
+    checkVariable("m", Map("x" -> 7))
+    sql("SET VAR (m['y'], i) = (SELECT 8, 9)")
+    checkVariable("m", Map("x" -> 7, "y" -> 8))
+    sql("SET VAR (m['y']) = (SELECT 1 WHERE false)")
+    checkVariable("m", Map("x" -> 7, "y" -> null))
+    sql("BEGIN SET m['y'] = 1; END")
+    checkVariable("m", Map("x" -> 7, "y" -> 1))
+
+    checkFailure("SET VAR m[NULL] = 1", "NULL_MAP_KEY")
+    checkFailure("SET VAR m[CAST(NULL AS STRING)] = UNSET", "NULL_MAP_KEY")
+    checkFailure("SET VAR m['x'] = 'abc'", "CAST_INVALID_INPUT")
+    checkVariable("m", Map("x" -> 7, "y" -> 1))
+  }
+
+  testSet("SET VAR casts map keys to the key type") {
+    declare("mi MAP<INT, STRING> DEFAULT map(1, 'a')")
+    sql("SET VAR mi['1'] = 'b', mi[2L] = 'c'")
+    checkVariable("mi", Map(1 -> "b", 2 -> "c"))
+    checkFailure("SET VAR mi['x'] = 'y'", "CAST_INVALID_INPUT")
+    checkFailure("SET VAR mi[3000000000] = 'y'", "CAST_OVERFLOW")
+    checkFailure("SET VAR mi[array(1)] = 'y'", "DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION")
+    checkCondition("SET VAR mi.x = 'y'", "INVALID_EXTRACT_FIELD")
+    checkDuplicate("SET VAR mi[1] = 'x', mi['1'] = 'y'", "`mi`[1], `mi`['1']")
+
+    // The keys are compared after the cast. A key that exists keeps its spelling.
+    declare("d MAP<STRING COLLATE UTF8_LCASE, INT> DEFAULT map('a' COLLATE UTF8_LCASE, 1)")
+    sql("SET VAR d['A'] = 2")
+    checkVariable("d", Map("a" -> 2))
+    checkDuplicate("SET VAR d['b'] = 1, d['B'] = 2", "`d`['b'], `d`['B']")
+    sql("SET VAR d['A'] = UNSET")
+    checkVariable("d", Map.empty)
+
+    declare("x MAP<DOUBLE, INT> DEFAULT map(0D, 1)")
+    sql("SET VAR x[-0.0D] = 2, x[double('NaN')] = 3")
+    sql("SET VAR x[double('NaN')] = 4")
+    checkQuery("SELECT x[0D], x[double('NaN')], size(x)", Row(2, 4, 2))
+  }
+
+  testSet("SET VAR assigns to array elements") {
+    sql("SET VAR arr[0] = 5")
+    checkVariable("arr", Seq(5, 2))
+    sql("SET VAR arr[0] = arr[1], arr[1] = arr[0], i = 1")
+    checkVariable("arr", Seq(2, 5))
+    sql("SET VAR arr[i + 1] = i, i = 7")
+    checkVariable("arr", Seq(2, 5, 1))
+    sql("SET VAR arr[size(arr) + 1] = '-9'")
+    checkVariable("arr", Seq(2, 5, 1, null, -9))
+    sql("SET VAR arr = NULL")
+    sql("SET VAR arr[1L] = 3")
+    checkVariable("arr", Seq(null, 3))
+    sql("SET VAR (arr[0Y], arr[2S]) = (SELECT 1, 2)")
+    checkVariable("arr", Seq(1, 3, 2))
     // Parameter markers are replaced before the statement is parsed.
-    checkUnsupportedTarget("SET VAR arr[:i] = 5", "`arr`[0]", Map("i" -> 0))
-    checkUnsupportedTarget("BEGIN SET m['a'] = UNSET; END", "`m`['a']")
-    checkQuery("SELECT arr, m", Row(Seq(1, 2), Map("a" -> 1)))
+    spark.sql("SET VAR arr[:i] = 4", Map("i" -> 0))
+    checkVariable("arr", Seq(4, 3, 2))
+
+    checkFailure("SET VAR arr[-1] = 0", "INVALID_ARRAY_INDEX",
+      "indexValue" -> "-1", "arraySize" -> "3")
+    checkFailure("SET VAR (arr[-1]) = (SELECT 1)", "INVALID_ARRAY_INDEX")
+    checkFailure("SET VAR arr[NULL] = 0", "NULL_ARRAY_INDEX", "arrayTarget" -> "`arr`")
+    checkFailure("SET VAR session.arr[CAST(NULL AS INT)] = 0",
+      "NULL_ARRAY_INDEX", "arrayTarget" -> "`session`.`arr`")
+    checkFailure("SET VAR arr[2147483632] = 0", "COLLECTION_SIZE_LIMIT_EXCEEDED.ASSIGNMENT",
+      "numberOfElements" -> "2147483633", "maxRoundedArrayLength" -> "2147483632")
+    checkFailure("SET VAR arr[9223372036854775807] = 0",
+      "COLLECTION_SIZE_LIMIT_EXCEEDED.ASSIGNMENT", "numberOfElements" -> "9223372036854775808")
+    Seq("1.0", "1D", "'1'", "DATE'2020-01-01'", "true").foreach { index =>
+      checkCondition(s"SET VAR arr[$index] = 0", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+    }
+    checkVariable("arr", Seq(4, 3, 2))
+
+    declare("d ARRAY<STRUCT<f: INT NOT NULL, g: INT>>")
+    sql("SET VAR d[1].f = 2")
+    checkVariable("d", Seq(null, Row(2, null)))
+    checkFailure("SET VAR d[0].g = 1", "NOT_NULL_ASSERT_VIOLATION",
+      "walkedTypePath" -> "\nd\nelement\nf\n")
+    checkFailure("SET VAR d[1].f = NULL", "NOT_NULL_ASSERT_VIOLATION")
+  }
+
+  testSet("SET VAR assigns to parts of parts") {
+    declare("cfg STRUCT<stages: ARRAY<STRUCT<name: STRING, opts: MAP<STRING, INT>>>, n: INT>")
+    sql("SET VAR cfg.stages[1].opts['jobs'] = 4, cfg.n = 1")
+    checkVariable("cfg", Row(Seq(null, Row(null, Map("jobs" -> 4))), 1))
+    sql("SET VAR cfg.stages[0].name = 'a', cfg.stages[1].opts.mem = 5, " +
+      "cfg.stages[1].opts['jobs'] = UNSET, cfg.stages[1].name = 'b'")
+    checkVariable("cfg", Row(Seq(Row("a", null), Row("b", Map("mem" -> 5))), 1))
+
+    checkFailure("SET VAR cfg.stages[-1].opts['k'] = 1", "INVALID_ARRAY_INDEX", "arraySize" -> "2")
+    checkFailure("SET VAR cfg.stages[NULL].name = 'x'",
+      "NULL_ARRAY_INDEX", "arrayTarget" -> "`cfg`.`stages`")
+    checkFailure("SET VAR cfg.stages[0].opts[NULL] = 1", "NULL_MAP_KEY")
+    checkDuplicate("SET VAR cfg.stages[0].name = 'x', cfg['stages'][0L]['NAME'] = 'y'",
+      "`cfg`.`stages`[0].`name`, `cfg`['stages'][0L]['NAME']")
+    checkOverlap("SET VAR cfg.stages[0].name = 'x', cfg.stages[0] = NULL",
+      "`cfg`.`stages`[0].`name`", "`cfg`.`stages`[0]")
+  }
+
+  testSet("SET VAR removes map keys") {
+    sql("SET VAR m['b'] = 2")
+    sql("SET VAR m['a'] = UNSET, i = m['a'] + 10")
+    checkVariable("m", Map("b" -> 2))
+    checkVariable("i", 11)
+    sql("SET VAR m.nosuch = UNSET")
+    checkVariable("m", Map("b" -> 2))
+    sql("BEGIN SET m['b'] = UNSET; END")
+    checkVariable("m", Map.empty)
+    sql("SET VAR m = NULL")
+    sql("SET VAR m['b'] = UNSET")
+    checkVariable("m", null)
+
+    // Nothing is created to remove a key.
+    declare("cfg ARRAY<MAP<STRING, INT>> DEFAULT array(NULL, map('k', 1))")
+    sql("SET VAR cfg[0]['k'] = UNSET, cfg[5]['k'] = UNSET, cfg[9223372036854775807]['k'] = UNSET")
+    checkVariable("cfg", Seq(null, Map("k" -> 1)))
+    checkFailure("SET VAR cfg[-1]['k'] = UNSET", "INVALID_ARRAY_INDEX", "arraySize" -> "2")
+    checkFailure("SET VAR cfg[NULL]['k'] = UNSET", "NULL_ARRAY_INDEX")
+    checkInvalidUnset("SET VAR cfg[1] = UNSET", "`cfg`[1]")
+
+    sql("SET VAR m = map('a', 1, 'b', 2)")
+    sql("SET VAR m['a'] = UNSET, i = max(3)")
+    checkVariable("m", Map("b" -> 2))
+    checkVariable("i", 3)
+    declare("default INT DEFAULT 42")
+    sql("SET VAR m['b'] = UNSET, i = default + 1")
+    checkVariable("i", 43)
+  }
+
+  testSetFixedPoint("SET VAR removes map keys next to window functions and generators") {
+    withSessionVariable("m") {
+      sql("DECLARE VARIABLE m DEFAULT map('a', 1, 'b', 2, 'c', 3)")
+      sql("SET VAR m['a'] = UNSET, i = row_number() OVER (ORDER BY 1)")
+      checkAnswer(sql("SELECT m, i"), Row(Map("b" -> 2, "c" -> 3), 1))
+      sql("SET VAR i = explode(array(7)), m['b'] = UNSET")
+      checkAnswer(sql("SELECT m, i"), Row(Map("c" -> 3), 7))
+      checkInvalidDefault("SET VAR m['a'] = DEFAULT", "`m`['a']")
+      checkInvalidDefault("SET VAR m['a'] = UNSET, s.a = DEFAULT", "`s`.`a`")
+    }
+  }
+
+  testSet("the subscripts of SET VAR are constant") {
+    checkTargetError("SET VAR i = 1, m[raise_error('x')] = 5", "ASSIGNMENT_SUBSCRIPT_NOT_CONSTANT",
+      Map("target" -> "`m`[raise_error('x')]", "sqlExpr" -> "raise_error('x')"))
+    checkTargetError("SET VAR arr[CAST(rand() AS INT)] = 5",
+      "INVALID_NON_DETERMINISTIC_EXPRESSIONS", Map("sqlExprs" -> "CAST(rand() AS INT)"))
+    checkTargetError("SET VAR m[current_date()] = 5",
+      "INVALID_NON_DETERMINISTIC_EXPRESSIONS", Map("sqlExprs" -> "current_date()"))
+    checkTargetError("SET VAR arr[(SELECT 1)] = 5",
+      "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.ASSIGNMENT_TARGET",
+      Map("target" -> "`arr`[(SELECT 1)]"))
+    checkCondition("SET VAR arr[nosuch] = 5", "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION")
+    checkCondition("SET VAR (arr[id]) = (SELECT id FROM range(1))",
+      "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION")
+    checkVariable("arr", Seq(1, 2))
+  }
+
+  testSet("the subscripts of SET VAR do not depend on the context") {
+    Seq("uuid()", "current_timestamp()", "CAST(now() AS STRING)", "current_user()",
+      "session_user()", "current_timezone()", "current_schema()", "current_catalog()")
+      .foreach { key =>
+        checkTargetError(s"SET VAR m[$key] = 1",
+          "INVALID_NON_DETERMINISTIC_EXPRESSIONS", Map("sqlExprs" -> key))
+      }
+    checkCondition("SET VAR arr[CAST(rand(7) * 0 AS INT)] = 1, arr[0] = 2, arr[0] = 3",
+      "INVALID_NON_DETERMINISTIC_EXPRESSIONS")
+    checkCondition("SET VAR arr[(SELECT 0)] = 1, m[uuid()] = 2",
+      "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.ASSIGNMENT_TARGET")
+    // The values can depend on it.
+    sql("SET VAR arr[0] = CAST(rand() * 0 AS INT), m['u'] = length(current_user()) * 0")
+    checkVariable("arr", Seq(0, 2))
+    checkVariable("m", Map("a" -> 1, "u" -> 0))
+  }
+
+  // The single-pass analyzer does not support Scala UDFs.
+  testSetFixedPoint("a subscript of SET VAR with a UDF is not constant") {
+    withUserDefinedFunction("udf_id" -> true) {
+      spark.udf.register("udf_id", (i: Int) => i)
+      withSessionVariable("arr") {
+        sql("DECLARE VARIABLE arr ARRAY<INT> DEFAULT array(1, 2)")
+        checkTargetError("SET VAR arr[udf_id(0)] = 1, arr[1] = 2",
+          "ASSIGNMENT_SUBSCRIPT_NOT_CONSTANT",
+          Map("target" -> "`arr`[udf_id(0)]", "sqlExpr" -> "udf_id(0)"))
+        checkCondition("SET VAR arr[udf_id(i) + 1] = 1", "ASSIGNMENT_SUBSCRIPT_NOT_CONSTANT")
+        checkCondition("SET VAR arr[udf_id(CAST(rand() * 0 AS INT))] = 1",
+          "INVALID_NON_DETERMINISTIC_EXPRESSIONS")
+        checkAnswer(sql("SELECT arr"), Row(Seq(1, 2)))
+      }
+    }
+  }
+
+  testSet("subscripts of SET VAR with and without ANSI mode") {
+    declare("x ARRAY<INT>")
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+      checkFailure("SET VAR arr[1 DIV 0] = 1", "DIVIDE_BY_ZERO")
+      checkFailure("SET VAR arr[0] = arr[10]", "INVALID_ARRAY_INDEX")
+      checkFailure("SET VAR x[size(x)] = 1", "NULL_ARRAY_INDEX")
+    }
+    withSQLConf(
+        SQLConf.ANSI_ENABLED.key -> "false", SQLConf.LEGACY_SIZE_OF_NULL.key -> "true") {
+      checkFailure("SET VAR arr[1 DIV 0] = 1", "NULL_ARRAY_INDEX")
+      checkFailure("SET VAR x[size(x)] = 1", "INVALID_ARRAY_INDEX")
+      checkFailure("SET VAR arr[-1] = 0", "INVALID_ARRAY_INDEX")
+      checkFailure("SET VAR m[NULL] = 0", "NULL_MAP_KEY")
+      checkFailure("SET VAR arr[0] = 'abc'", "CAST_INVALID_INPUT")
+      sql("SET VAR arr[0] = arr[10], arr[3] = 4")
+    }
+    checkVariable("arr", Seq(null, 2, null, 4))
+  }
+
+  testSet("SET VAR with map keys of complex types") {
+    declare("x MAP<STRUCT<k: INT>, STRING> DEFAULT map(named_struct('k', 1), 'v1')")
+    sql("SET VAR x[named_struct('k', 1)] = 'v2', x[named_struct('k', 2)] = 'v3'")
+    checkVariable("x", Map(Row(1) -> "v2", Row(2) -> "v3"))
+    declare("d MAP<ARRAY<INT>, INT> DEFAULT map(array(1), 1)")
+    sql("SET VAR d[array(1)] = UNSET, d[array(1, 2)] = 3")
+    checkVariable("d", Map(Seq(1, 2) -> 3))
+  }
+
+  testSet("SET VAR does not assign to a part of a VARIANT") {
+    declare("d VARIANT DEFAULT parse_json('{\"a\": 1}')")
+    checkCondition("SET VAR d.a = 2", "INVALID_EXTRACT_BASE_FIELD_TYPE")
+    checkCondition("SET VAR d['a'] = 2", "INVALID_EXTRACT_BASE_FIELD_TYPE")
+  }
+
+  testSet("the values of subscripts of SET VAR are compared") {
+    sql("SET VAR i = 1")
+    checkDuplicate("SET VAR arr[i] = 1, arr[1L] = 2", "`arr`[i], `arr`[1L]")
+    checkDuplicate("SET VAR m.a = 1, m['a'] = UNSET", "`m`.`a`, `m`['a']")
+    checkOverlap("SET VAR arr[0] = 1, arr = NULL", "`arr`[0]", "`arr`")
+    // The value of a subscript is checked last.
+    checkDuplicate("SET VAR arr[-1] = 0, arr[0] = 1, arr[0] = 2", "`arr`[0], `arr`[0]")
+    checkCondition(
+      "SET VAR arr[-1] = 0, arr['a'] = 1", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+    sql("SET VAR arr[i] = 7, arr[i + 1] = 8")
+    checkVariable("arr", Seq(1, 7, 8))
   }
 
   testSet("SET VAR takes the longest name of a variable") {
@@ -380,6 +633,58 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
           |END
           |""".stripMargin,
       Row(Row(12, 11), 99, 13))
+  }
+
+  // The single-pass analyzer does not support the conditions of loops.
+  testSetFixedPoint("SET in a script with subscripts") {
+    checkQuery(
+      """
+        |BEGIN
+        |  DECLARE arr ARRAY<INT>;
+        |  DECLARE ts ARRAY<TIMESTAMP>;
+        |  DECLARE m MAP<STRING, INT> DEFAULT map();
+        |  DECLARE i INT DEFAULT 0;
+        |  WHILE i < 3 DO
+        |    SET arr[i] = i * 10, ts[i] = current_timestamp(), i = i + 1;
+        |  END WHILE;
+        |  FOR r AS SELECT * FROM VALUES ('x', 1), ('y', 2) AS t(k, v) DO
+        |    SET m[r.k] = r.v;
+        |  END FOR;
+        |  SELECT arr, size(ts), forall(ts, t -> t IS NOT NULL), m, i;
+        |END
+        |""".stripMargin,
+      Row(Seq(0, 10, 20), 3, true, Map("x" -> 1, "y" -> 2), 3))
+    // The values of the subscripts are compared each time the statement runs.
+    checkDuplicate(
+      """
+        |BEGIN
+        |  DECLARE arr ARRAY<INT> DEFAULT array(0, 0, 0);
+        |  DECLARE i INT DEFAULT 0;
+        |  WHILE i < 3 DO
+        |    SET arr[i] = 1, arr[2 - i] = 2;
+        |    SET i = i + 1;
+        |  END WHILE;
+        |END
+        |""".stripMargin, "`arr`[i], `arr`[2 - i]")
+    // A statement that fails does not assign anything.
+    Seq(
+      "SQLSTATE '22004'" -> "arr[k] = 1",
+      "SQLSTATE '22003'" -> "arr[-1] = 1",
+      "SQLSTATE '42701'" -> "arr = NULL, arr[0] = 1",
+      "DUPLICATE_ASSIGNMENTS" -> "arr[0] = 1, arr[0] = 2",
+      "SQLEXCEPTION" -> "arr[0] = 9, m[k] = 1").foreach { case (error, assignments) =>
+      checkQuery(
+        s"""
+           |BEGIN
+           |  DECLARE arr ARRAY<INT> DEFAULT array(1, 2);
+           |  DECLARE m MAP<STRING, INT> DEFAULT map();
+           |  DECLARE k INT;
+           |  DECLARE EXIT HANDLER FOR $error BEGIN SELECT 'caught', arr, m; END;
+           |  SET $assignments;
+           |  SELECT 'not caught', arr, m;
+           |END
+           |""".stripMargin, Row("caught", Seq(1, 2), Map.empty))
+    }
   }
 
   testSetFixedPoint("SET VAR with DEFAULT") {
@@ -516,13 +821,185 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
         checkContext(statement("t.sa.f = 1"), "INVALID_EXTRACT_FIELD", "t.sa.f = 1")
         checkCondition(statement("arr.f = 1"), "INVALID_EXTRACT_FIELD")
 
-        checkUnsupportedTarget(statement("t.arr[t.n] = 5"), "`t`.`arr`[t.n]")
-        checkUnsupportedTarget(statement("sa[0].f = 5"), "`sa`[0].`f`")
-        checkUnsupportedTarget(statement("m.a = 5"), "`m`.`a`")
-        checkUnsupportedTarget(statement("m['a'] = UNSET"), "`m`['a']")
+        checkTargetError(statement("t.arr[t.n] = 1, arr[0] = 2"), "OVERLAPPING_ASSIGNMENTS",
+          Map("target1" -> "`t`.`arr`[t.n]", "target2" -> "`arr`[0]"))
+        checkOverlap(statement("arr[n] = 1, arr[n] = 2"), "`arr`[n]", "`arr`[n]")
+        checkDuplicate(statement("m.a = 1, m['a'] = UNSET"), "`m`.`a`, `m`['a']")
+        checkInvalidUnset(statement("arr[0] = UNSET"), "`arr`[0]")
+        checkInvalidDefault(statement("m['a'] = DEFAULT"), "`m`['a']")
+        checkTargetError(statement("arr[(SELECT 1)] = 5"),
+          "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.ASSIGNMENT_TARGET",
+          Map("target" -> "`arr`[(SELECT 1)]"))
+        checkTargetError(statement("arr[CAST(rand() AS INT)] = t.n"),
+          "INVALID_NON_DETERMINISTIC_EXPRESSIONS", Map("sqlExprs" -> "CAST(rand() AS INT)"))
+        checkCondition(statement("arr[1.0] = 5"), "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+        checkCondition(
+          statement("arr[CAST(t.id AS STRING)] = 5"), "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+        checkCondition(statement("arr[nosuch] = 5"), "UNRESOLVED_COLUMN.WITH_SUGGESTION")
       }
-      checkUnsupportedTarget(merge("t.arr[u.v] = u.v"), "`t`.`arr`[u.v]")
       checkTable(Row(1, "one", Row(10, 20)), null)
+    }
+  }
+
+  test("UPDATE and MERGE assign to map values and array elements") {
+    withTargetTable {
+      def check(columns: String, row1: Row, row2: Row): Unit =
+        checkAnswer(sql(s"SELECT $columns FROM cat.t ORDER BY id"), Seq(row1, row2))
+
+      sql(update("arr[id] = id * 10, m['b'] = id, sa[0].f = NULL, s.c.x = id"))
+      check("arr, m, sa, s.c",
+        Row(Seq(1, 10), Map("a" -> 1, "b" -> 1), Seq(Row(null)), Row(1, 20)),
+        Row(Seq(null, null, 20), Map("b" -> 2), Seq(Row(null)), Row(2, null)))
+      sql(update("m[concat('k', id)] = m['b'], arr[0] = arr[id], n = 3"))
+      check("arr, m, n",
+        Row(Seq(10, 10), Map("a" -> 1, "b" -> 1, "k1" -> 1), 3),
+        Row(Seq(20, null, 20), Map("b" -> 2, "k2" -> 2), 3))
+      checkOverlap(update("m['b'] = UNSET, m[concat('k', id)] = UNSET"),
+        "`m`['b']", "`m`[concat('k', id)]")
+      sql(update("m['b'] = UNSET, m['nosuch'] = UNSET"))
+      sql(update("m[concat('k', id + 1)] = UNSET"))
+      check("m", Row(Map("a" -> 1, "k1" -> 1)), Row(Map("k2" -> 2)))
+
+      sql(merge("t.arr[u.v - 3] = u.v, m.a = UNSET, t.sa[u.id].f = t.id"))
+      check("arr, m, sa",
+        Row(Seq(10, 10, 5), Map("k1" -> 1), Seq(Row(null), Row(1))),
+        Row(Seq(20, null, 20), Map("k2" -> 2), Seq(Row(null))))
+      sql(mergeNotMatchedBySource("t.m['k2'] = t.id + 5, arr[t.id] = 0"))
+      check("arr, m",
+        Row(Seq(10, 10, 5), Map("k1" -> 1)), Row(Seq(20, null, 0), Map("k2" -> 7)))
+      checkCondition(
+        mergeNotMatchedBySource("arr[u.v] = 1"), "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+    }
+  }
+
+  test("UPDATE and MERGE with variables, parameters, functions and subqueries") {
+    withTargetTable {
+      def check(columns: String, expected: Row): Unit =
+        checkAnswer(sql(s"SELECT $columns FROM cat.t WHERE id % 10 = 1"), expected)
+
+      withSessionVariable("v0", "v1") {
+        sql("DECLARE VARIABLE v0 INT DEFAULT 0")
+        sql("DECLARE VARIABLE v1 INT DEFAULT 1")
+        sql(update("arr[v0] = 5, arr[v1] = 6, m['u'] = 5, m['a'] = UNSET"))
+        check("arr, m", Row(Seq(5, 6), Map("u" -> 5)))
+        sql(merge("t.arr[v1 + u.id] = 7, n = 2"))
+        check("arr, n", Row(Seq(5, 6, 7), 2))
+        sql(mergeNotMatchedBySource("arr[v0] = 8"))
+        checkAnswer(sql("SELECT arr FROM cat.t WHERE id = 2"), Row(Seq(8, 6)))
+        checkDuplicate(update("arr[v0] = 5, arr[v1 - 1] = 6"), "`arr`[v0], `arr`[v1 - 1]")
+      }
+      checkDuplicate("EXECUTE IMMEDIATE 'UPDATE cat.t SET arr[:p] = 1, arr[:q] = 2' " +
+        "USING 0 AS p, 0 AS q", "`arr`[0], `arr`[0]")
+      spark.sql(update("arr[:p] = 1, arr[:q] = 2"), Map("p" -> 0, "q" -> 1))
+      check("arr", Row(Seq(1, 2, 7)))
+
+      withUserDefinedFunction("udf_id" -> true) {
+        spark.udf.register("udf_id", (i: Int) => i)
+        sql(update("arr[udf_id(0)] = 9"))
+        check("arr", Row(Seq(9, 2, 7)))
+        checkOverlap(update("arr[udf_id(0)] = 1, arr[1] = 2"), "`arr`[udf_id(0)]", "`arr`[1]")
+      }
+      checkCondition(
+        update("m[current_user()] = 1"), "INVALID_NON_DETERMINISTIC_EXPRESSIONS")
+      checkCondition(update("arr[id + hour(current_timestamp()) * 0] = 1"),
+        "INVALID_NON_DETERMINISTIC_EXPRESSIONS")
+
+      sql(update("arr[1] = (SELECT max(id) FROM range(8)), " +
+        "m['c'] = (SELECT max(r.id) FROM range(5) AS r WHERE r.id <= t.id), n = 1"))
+      check("arr, m, n", Row(Seq(9, 7, 7), Map("u" -> 5, "c" -> 1), 1))
+      // A subscript reads the previous value of a column.
+      sql(update("arr[id] = 0, id = id + 10 WHERE id = 1"))
+      check("id, arr", Row(11, Seq(9, 0, 7)))
+
+      checkFailure("MERGE INTO cat.t AS t " +
+        "USING (SELECT * FROM VALUES (11, 0), (11, 1) AS v(id, pos)) AS u " +
+        "ON t.id = u.id WHEN MATCHED THEN UPDATE SET arr[u.pos] = 1", "MERGE_CARDINALITY_VIOLATION")
+      sql("MERGE INTO cat.t AS t " +
+        "USING (SELECT * FROM VALUES (11, 'c'), (2, NULL) AS v(id, k)) AS u " +
+        "ON t.id = u.id WHEN MATCHED AND u.k IS NOT NULL THEN UPDATE SET t.m[u.k] = UNSET, " +
+        "t.arr[size(t.arr)] = u.id")
+      check("arr, m", Row(Seq(9, 0, 7, 11), Map("u" -> 5)))
+    }
+  }
+
+  test("UPDATE of parts of columns follows the store assignment policy") {
+    withTable("cat.t") {
+      sql("CREATE TABLE cat.t (id INT, arr ARRAY<INT>, mi MAP<INT, INT>, " +
+        "mc MAP<STRING COLLATE UTF8_LCASE, INT>, v VARIANT, unset INT)")
+      sql("INSERT INTO cat.t VALUES (1, array(1), map(1, 1), map('a', 1), parse_json('1'), 5)")
+      val targets = Seq("id", "arr[0]", "mi[1]")
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> "ANSI") {
+        (targets.map(target => s"$target = 3000000000") :+ "mi[3000000000 + id] = 1")
+          .foreach { assignment =>
+            checkFailure(s"UPDATE cat.t SET $assignment", "CAST_OVERFLOW_IN_TABLE_INSERT")
+          }
+      }
+      withSQLConf(SQLConf.STORE_ASSIGNMENT_POLICY.key -> "LEGACY") {
+        // As for a whole column, Spark does not align assignments with this policy.
+        targets.foreach { target =>
+          checkCondition(s"UPDATE cat.t SET $target = '5'", "_LEGACY_ERROR_TEMP_1000")
+        }
+      }
+      sql("UPDATE cat.t SET mc['A'] = 2, mc['b'] = 3")
+      checkAnswer(sql("SELECT mc FROM cat.t"), Row(Map("a" -> 2, "b" -> 3)))
+      sql("UPDATE cat.t SET mc['a'] = unset, mc['b'] = `unset`")
+      checkAnswer(sql("SELECT mc FROM cat.t"), Row(Map("b" -> 5)))
+      checkDuplicate("UPDATE cat.t SET mc['x'] = 2, mc['X'] = 3", "`mc`['x'], `mc`['X']")
+      checkCondition("UPDATE cat.t SET v.a = 2", "INVALID_EXTRACT_BASE_FIELD_TYPE")
+      checkCondition("UPDATE cat.t SET v['a'] = 2", "INVALID_EXTRACT_BASE_FIELD_TYPE")
+    }
+  }
+
+  test("invalid subscripts in UPDATE and MERGE") {
+    withTargetTable {
+      // The value of a constant is checked even if no row is changed.
+      Seq("UPDATE cat.t AS t SET %s WHERE false",
+        "MERGE INTO cat.t AS t USING (SELECT 99 AS id) AS u ON t.id = u.id " +
+          "WHEN MATCHED THEN UPDATE SET %s").foreach { statement =>
+        checkFailure(statement.format("arr[-1] = 0"), "INVALID_ARRAY_INDEX",
+          "indexValue" -> "-1", "arraySize" -> "an unknown number of")
+        checkFailure(statement.format("t.arr[NULL] = 0"),
+          "NULL_ARRAY_INDEX", "arrayTarget" -> "`t`.`arr`")
+        checkFailure(statement.format("m[NULL] = 0"), "NULL_MAP_KEY")
+        checkFailure(
+          statement.format("arr[2147483632] = 0"), "COLLECTION_SIZE_LIMIT_EXCEEDED.ASSIGNMENT")
+        sql(statement.format("arr[t.id - 2] = 0"))
+      }
+      checkFailure(update("arr[id - 2] = 0"), "INVALID_ARRAY_INDEX",
+        "indexValue" -> "-1", "arraySize" -> "2")
+      checkFailure(update("arr[n] = 0"), "NULL_ARRAY_INDEX", "arrayTarget" -> "`arr`")
+      checkFailure(update("m[s.b] = 0"), "NULL_MAP_KEY")
+      checkAnswer(sql("SELECT arr, m FROM cat.t"), Seq(
+        Row(Seq(1, 2), Map("a" -> 1)), Row(null, null)))
+    }
+  }
+
+  test("UPDATE checks the types of parts of columns") {
+    withTable("cat.t") {
+      sql("CREATE TABLE cat.t (id INT, c MAP<CHAR(3), VARCHAR(2)>, " +
+        "d ARRAY<STRUCT<f: INT NOT NULL, g: INT>>, k CHAR(3))")
+      sql("INSERT INTO cat.t VALUES " +
+        "(1, map('a', 'x'), array(named_struct('f', 1, 'g', 1)), 'a')")
+      sql("UPDATE cat.t SET c['b'] = 'y', d[1].f = 2")
+      sql("UPDATE cat.t SET c[k] = 'z'")
+      checkAnswer(sql("SELECT c, d FROM cat.t"),
+        Row(Map("a  " -> "z", "b  " -> "y"), Seq(Row(1, 1), Row(2, null))))
+      checkFailure("UPDATE cat.t SET c['b'] = 'long'", "EXCEED_LIMIT_LENGTH")
+      checkFailure("UPDATE cat.t SET c['long'] = 'y'", "EXCEED_LIMIT_LENGTH")
+      checkFailure("UPDATE cat.t SET d[3].g = 2", "NOT_NULL_ASSERT_VIOLATION")
+      checkFailure("UPDATE cat.t SET d[0].f = NULL", "NOT_NULL_ASSERT_VIOLATION")
+      // The error is the same as for a whole column.
+      Seq("id = 'abc'", "d[0].f = 'abc'", "c[array(1)] = 'x'").foreach { assignment =>
+        checkCondition(s"UPDATE cat.t SET $assignment",
+          "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST")
+      }
+    }
+  }
+
+  test("a metadata column in a subscript is not assigned") {
+    withTargetTable {
+      sql(update("arr[coalesce(t.index, 0)] = 9 WHERE id = 1"))
+      checkAnswer(sql("SELECT arr[0] FROM cat.t WHERE id = 1"), Row(9))
     }
   }
 
@@ -562,7 +1039,7 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
 
   test("UPDATE of a table that accepts any schema") {
     withTable("cat.t") {
-      sql("CREATE TABLE cat.t (id INT, s STRUCT<a: INT>) " +
+      sql("CREATE TABLE cat.t (id INT, s STRUCT<a: INT>, m MAP<STRING, INT>) " +
         "TBLPROPERTIES ('accept-any-schema' = 'true')")
       // The table can have its own rules for a new column, but not for a part of one.
       checkCondition("UPDATE cat.t SET nosuch = 1", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
@@ -570,6 +1047,9 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
       checkCondition("UPDATE cat.t SET nosuch[0] = 1", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
       checkCondition("UPDATE cat.t SET nosuch = UNSET", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
       checkDuplicate("UPDATE cat.t SET s.a = 1, s['a'] = 2", "`s`.`a`, `s`['a']")
+      checkCondition("UPDATE cat.t SET m['a'] = nosuch", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+      checkUnsupportedTarget("UPDATE cat.t SET m['a'] = 1", "`m`['a']")
+      checkUnsupportedTarget("UPDATE cat.t SET m['a'] = UNSET", "`m`['a']")
     }
   }
 
@@ -636,6 +1116,25 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
         checkCondition(update("s = NULL, s.a = 1"), invalid)
         checkCondition(update("m.a = 1"), invalid)
         checkCondition(update("s.a = DEFAULT"), "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+      }
+    }
+  }
+
+  test("SPARK-63557: without the feature, SET VAR computes all values before it assigns") {
+    withSQLConf(SQLConf.ASSIGNMENT_TARGETS_ENABLED.key -> "false") {
+      Seq(false, true).foreach { singlePass =>
+        withSessionVariable("a", "b") {
+          sql("DECLARE VARIABLE a INT DEFAULT 10")
+          sql("DECLARE VARIABLE b INT DEFAULT 20")
+          withAnalyzer(singlePass) {
+            sql("SET VAR a = 1, b = a")
+            checkQuery("SELECT a, b", Row(1, 10))
+            sql("SET VAR a = b, b = a")
+            checkQuery("SELECT a, b", Row(10, 1))
+            sql("SET VAR a = b + 1, b = a + 1")
+            checkQuery("SELECT a, b", Row(2, 11))
+          }
+        }
       }
     }
   }

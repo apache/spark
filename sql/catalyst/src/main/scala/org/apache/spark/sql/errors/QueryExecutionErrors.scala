@@ -521,6 +521,23 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
       summary = getSummary(context))
   }
 
+  /** The error for an index that is checked before the array is known. */
+  def invalidArrayIndexOfUnknownSizeError(index: Long): ArrayIndexOutOfBoundsException = {
+    new SparkArrayIndexOutOfBoundsException(
+      errorClass = "INVALID_ARRAY_INDEX",
+      messageParameters = Map(
+        "indexValue" -> index.toString,
+        "arraySize" -> "an unknown number of"),
+      context = Array.empty,
+      summary = "")
+  }
+
+  def nullArrayIndexError(arrayTarget: String): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "NULL_ARRAY_INDEX",
+      messageParameters = Map("arrayTarget" -> arrayTarget))
+  }
+
   def invalidElementAtIndexError(
       index: Int,
       numElements: Int,
@@ -1978,6 +1995,15 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "maxRoundedArrayLength" -> ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toString(),
         "functionName" -> toSQLId(prettyName)
       ))
+  }
+
+  def assignmentExceedsArraySizeLimitError(index: Long): SparkRuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "COLLECTION_SIZE_LIMIT_EXCEEDED.ASSIGNMENT",
+      messageParameters = Map(
+        // The index can be the largest BIGINT.
+        "numberOfElements" -> (BigInt(index) + 1).toString,
+        "maxRoundedArrayLength" -> ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH.toString))
   }
 
   def createArrayWithElementsExceedLimitError(

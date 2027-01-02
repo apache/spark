@@ -8752,7 +8752,7 @@ class AstBuilder extends DataTypeAstBuilder
           case n: NamedExpression => n
           case e => Alias(e, visitMultipartIdentifier(assign.key.name).last)()
         }
-        if (assignmentTargetsEnabled) AssignmentTargetResolution.markAssignedValue(varNamedExpr)
+        AssignmentTargetResolution.markAssignedValue(varNamedExpr)
         (target, varNamedExpr)
       }.toSeq.unzip
       SetVariable(variables, Project(values, OneRowRelation()))

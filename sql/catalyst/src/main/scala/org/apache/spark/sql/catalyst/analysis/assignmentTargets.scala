@@ -17,9 +17,9 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, LeafExpression, UnaryExpression, Unevaluable}
+import org.apache.spark.sql.catalyst.expressions.{BinaryExpression, Expression, LeafExpression, UnaryExpression, Unevaluable}
 import org.apache.spark.sql.catalyst.util.{quoteIdentifier, quoteNameParts}
-import org.apache.spark.sql.types.DataType
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType}
 
 /**
  * The target of an assignment in `SET VARIABLE`, `UPDATE` or `MERGE` that can name a part of a
@@ -92,4 +92,46 @@ case class UnsetAssignmentValue() extends LeafExpression with Unevaluable {
   override def nullable: Boolean = throw new UnresolvedException("nullable")
   override def sql: String = "UNSET"
   override def toString: String = sql
+}
+
+/**
+ * The step to a map value or an array element in a resolved target. Unlike in the expressions that
+ * read these parts, the subscript is assigned to the key or index type, and not coerced to it.
+ */
+sealed trait AssignedSubscript extends BinaryExpression with Unevaluable {
+  def child: Expression
+  def subscript: Expression
+
+  /** The subscript as the user wrote it. */
+  def text: String
+
+  override def left: Expression = child
+  override def right: Expression = subscript
+  override def nullable: Boolean = true
+  override def sql: String = s"${child.sql}[$text]"
+  override def toString: String = s"$child[$subscript]"
+}
+
+/** @param isRemoved whether the key is removed with `UNSET`. */
+case class AssignedMapValue(
+    child: Expression,
+    subscript: Expression,
+    text: String,
+    isRemoved: Boolean = false) extends AssignedSubscript {
+  override def dataType: DataType = child.dataType.asInstanceOf[MapType].valueType
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): AssignedMapValue =
+    copy(child = newLeft, subscript = newRight)
+}
+
+/** @param array the array as the user wrote it. */
+case class AssignedArrayElement(
+    child: Expression,
+    subscript: Expression,
+    text: String,
+    array: String) extends AssignedSubscript {
+  override def dataType: DataType = child.dataType.asInstanceOf[ArrayType].elementType
+  override protected def withNewChildrenInternal(
+      newLeft: Expression, newRight: Expression): AssignedArrayElement =
+    copy(child = newLeft, subscript = newRight)
 }

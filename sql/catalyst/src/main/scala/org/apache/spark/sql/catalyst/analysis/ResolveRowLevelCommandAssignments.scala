@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeMap, AttributeReference, Expression, OuterReference, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{Assignment, InsertAction, LogicalPlan, MergeIntoTable, UpdateAction, UpdateTable}
+import org.apache.spark.sql.catalyst.plans.logical.{Assignment, InsertAction, LogicalPlan, MergeAction, MergeIntoTable, UpdateAction, UpdateTable}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.COMMAND
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
@@ -56,7 +56,7 @@ object ResolveRowLevelCommandAssignments extends Rule[LogicalPlan] {
       padded.copy(table = newTable, assignments = newAssignments).rewriteAttrs(metadataAttrMap)
 
     case u: UpdateTable if !u.skipSchemaResolution && u.resolved && !u.aligned =>
-      resolveAssignments(u)
+      u.copy(assignments = RowLevelAssignmentResolution.resolveAssignments(u.assignments))
 
     case m: MergeIntoTable if m.rewritable && shouldAlignAssignments(m) && containsFinalSchema(m) =>
       validateStoreAssignmentPolicy()
@@ -83,7 +83,19 @@ object ResolveRowLevelCommandAssignments extends Rule[LogicalPlan] {
           castCheck)).rewriteAttrs(metadataAttrMap)
 
     case m: MergeIntoTable if shouldAlignAssignments(m) && containsFinalSchema(m) =>
-      resolveAssignments(m)
+      def resolveActions(actions: Seq[MergeAction]): Seq[MergeAction] = actions.map {
+        case update: UpdateAction =>
+          update.copy(assignments =
+            RowLevelAssignmentResolution.resolveAssignments(update.assignments))
+        case insert: InsertAction =>
+          insert.copy(assignments =
+            insert.assignments.map(RowLevelAssignmentResolution.resolveAssignment))
+        case other => other
+      }
+      m.copy(
+        matchedActions = resolveActions(m.matchedActions),
+        notMatchedActions = resolveActions(m.notMatchedActions),
+        notMatchedBySourceActions = resolveActions(m.notMatchedBySourceActions))
   }
 
   // The values of metadata columns are produced by the data source and cannot be written, so
@@ -183,7 +195,12 @@ object ResolveRowLevelCommandAssignments extends Rule[LogicalPlan] {
     }
 
     def padReferences(expr: Expression): Expression = expr match {
-      case assignment: Assignment => assignment.copy(value = padReferences(assignment.value))
+      case assignment: Assignment =>
+        val padded = Assignment(
+          AssignedPath.mapSubscripts(assignment.key)(padReferences),
+          padReferences(assignment.value))
+        padded.copyTagsFrom(assignment)
+        padded
       case attr: AttributeReference => paddedAttrs.getOrElse(attr, attr)
       case subquery: SubqueryExpression => subquery.withNewPlan(padOuterReferences(subquery.plan))
       case other => other.mapChildren(padReferences)
@@ -195,13 +212,6 @@ object ResolveRowLevelCommandAssignments extends Rule[LogicalPlan] {
       ApplyCharTypePaddingHelper.paddingForStringComparison(
           command, padCharCol = false, statement = Some(statement))
         .mapExpressions(padReferences).asInstanceOf[T]
-    }
-  }
-
-  private def resolveAssignments(p: LogicalPlan): LogicalPlan = {
-    p.transformExpressions {
-      case assignment: Assignment =>
-        RowLevelAssignmentResolution.resolveAssignment(assignment)
     }
   }
 

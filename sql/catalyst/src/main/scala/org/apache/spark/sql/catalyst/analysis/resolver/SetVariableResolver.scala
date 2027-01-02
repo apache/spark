@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{
+  AssignedPath,
   AssignmentTargetResolution,
   TableOutputResolver,
   UnresolvedAssignmentTarget,
@@ -87,16 +88,21 @@ class SetVariableResolver(
    * }}}
    */
   override def resolve(unresolvedSetVariable: SetVariable): LogicalPlan = {
-    val resolvedTargets = resolveTargets(
+    val targets = resolveTargets(
       targetVariables = unresolvedSetVariable.targetVariables,
       searchPathEntriesForError = variableResolution.searchPathEntriesForError)
-    // The source is not resolved yet, so a variable named `default` is taken for the keyword here.
-    // The fixed-point analyzer resolves such a name first. This only changes which error is raised,
-    // because the check applies to statements with `UNSET`, and these always fail.
-    AssignmentTargetResolution.checkAssignedKeywords(
-      targets = resolvedTargets,
-      source = unresolvedSetVariable.sourceQuery)
-    val resolvedSource = resolver.resolve(unresolvedSetVariable.sourceQuery)
+    val (targetsWithKeywords, unresolvedSource) =
+      AssignmentTargetResolution.resolveAssignedKeywords(
+        targets = targets,
+        source = unresolvedSetVariable.sourceQuery,
+        isDefaultVariable = variableResolution.lookupVariable(Seq("default")).isDefined)
+    val resolvedTargets = targetsWithKeywords.map(
+      AssignedPath.mapSubscripts(_) { subscript =>
+        resolver.resolveExpressionTreeInOperator(
+          unresolvedExpression = subscript,
+          parentOperator = unresolvedSetVariable)
+      })
+    val resolvedSource = resolver.resolve(unresolvedSource)
     val (resolvedVariables, variableSource, variableColumns) = resolveParts(
       setVariable = unresolvedSetVariable,
       resolvedTargets = resolvedTargets,
@@ -126,7 +132,8 @@ class SetVariableResolver(
       if (AssignmentTargetResolution.enabled) {
         AssignmentTargetResolution.resolveVariableTarget(
           target = target,
-          variableResolution = variableResolution)
+          variableResolution = variableResolution)(
+          resolveSubscript = identity)
       } else {
         resolveTarget(
           target = target,
@@ -145,7 +152,7 @@ class SetVariableResolver(
       resolvedSource: LogicalPlan,
       sourceOutput: Seq[Attribute]): (Seq[VariableReference], LogicalPlan, Seq[Attribute]) = {
     if (resolvedTargets.exists(AssignmentTargetResolution.isPart)) {
-      AssignmentTargetResolution.checkOverlappingVariables(resolvedTargets)
+      val paths = AssignmentTargetResolution.resolveVariablePaths(resolvedTargets)
       val sourceWithCasts = resolveAssignmentCasts(
         setVariable = setVariable,
         resolvedTargets = resolvedTargets,
@@ -158,7 +165,7 @@ class SetVariableResolver(
           sourceOutput
       }
       AssignmentTargetResolution.rewritePartsToVariables(
-        targets = resolvedTargets,
+        paths = paths,
         source = sourceWithCasts,
         columns = columns,
         newAlias = (child, name) =>

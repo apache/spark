@@ -45,7 +45,7 @@ CreateVariable default(cast(array(named_struct(f, 1)) as array<struct<f:int>>), 
 SET VAR s.a = 5
 -- !query analysis
 SetVariable [variablereference(system.session.s=NAMED_STRUCT('a', 1, 'b', 'one', 'c', NAMED_STRUCT('x', 10, 'y', 20)))]
-+- Project [named_struct(a, a#x, b, variablereference(system.session.s=NAMED_STRUCT('a', 1, 'b', 'one', 'c', NAMED_STRUCT('x', 10, 'y', 20))).b, c, variablereference(system.session.s=NAMED_STRUCT('a', 1, 'b', 'one', 'c', NAMED_STRUCT('x', 10, 'y', 20))).c) AS s#x]
++- Project [assign_paths(variablereference(system.session.s=NAMED_STRUCT('a', 1, 'b', 'one', 'c', NAMED_STRUCT('x', 10, 'y', 20))), .`a` := a#x) AS s#x]
    +- Project [5 AS a#x]
       +- OneRowRelation
 
@@ -61,7 +61,7 @@ Project [variablereference(system.session.s=[0,5,2000000003,2800000018,656e6f,0,
 SET VAR s['c'].x = '11', session.s.b = 'two', i = s.a
 -- !query analysis
 SetVariable [variablereference(system.session.s=[0,5,2000000003,2800000018,656e6f,0,a,14]), variablereference(system.session.i=0)]
-+- Project [named_struct(a, variablereference(system.session.s=[0,5,2000000003,2800000018,656e6f,0,a,14]).a, b, b#x, c, named_struct(x, x#x, y, variablereference(system.session.s=[0,5,2000000003,2800000018,656e6f,0,a,14]).c.y)) AS s#x, a#x]
++- Project [assign_paths(variablereference(system.session.s=[0,5,2000000003,2800000018,656e6f,0,a,14]), .`c`.`x` := x#x, .`b` := b#x) AS s#x, a#x]
    +- Project [cast(s#x as int) AS x#x, b#x, a#x]
       +- Project [11 AS s#x, two AS b#x, variablereference(system.session.s=[0,5,2000000003,2800000018,656e6f,0,a,14]).a AS a#x]
          +- OneRowRelation
@@ -78,7 +78,7 @@ Project [variablereference(system.session.s=[0,5,2000000003,2800000018,6f7774,0,
 SET VAR s.a = s.c.x, s.c.x = s.a
 -- !query analysis
 SetVariable [variablereference(system.session.s=[0,5,2000000003,2800000018,6f7774,0,b,14])]
-+- Project [named_struct(a, x#x, b, variablereference(system.session.s=[0,5,2000000003,2800000018,6f7774,0,b,14]).b, c, named_struct(x, a#x, y, variablereference(system.session.s=[0,5,2000000003,2800000018,6f7774,0,b,14]).c.y)) AS s#x]
++- Project [assign_paths(variablereference(system.session.s=[0,5,2000000003,2800000018,6f7774,0,b,14]), .`a` := x#x, .`c`.`x` := a#x) AS s#x]
    +- Project [variablereference(system.session.s=[0,5,2000000003,2800000018,6f7774,0,b,14]).c.x AS x#x, variablereference(system.session.s=[0,5,2000000003,2800000018,6f7774,0,b,14]).a AS a#x]
       +- OneRowRelation
 
@@ -94,7 +94,7 @@ Project [variablereference(system.session.s=[0,b,2000000003,2800000018,6f7774,0,
 SET VAR p.a = 1
 -- !query analysis
 SetVariable [variablereference(system.session.p=NULL)]
-+- Project [named_struct(a, a#x, b, variablereference(system.session.p=NULL).b) AS p#x]
++- Project [assign_paths(variablereference(system.session.p=NULL), .`a` := a#x) AS p#x]
    +- Project [1 AS a#x]
       +- OneRowRelation
 
@@ -110,7 +110,7 @@ Project [variablereference(system.session.p=[2,1,0]) AS p#x]
 SET VAR s.c = NULL
 -- !query analysis
 SetVariable [variablereference(system.session.s=[0,b,2000000003,2800000018,6f7774,0,5,14])]
-+- Project [named_struct(a, variablereference(system.session.s=[0,b,2000000003,2800000018,6f7774,0,5,14]).a, b, variablereference(system.session.s=[0,b,2000000003,2800000018,6f7774,0,5,14]).b, c, c#x) AS s#x]
++- Project [assign_paths(variablereference(system.session.s=[0,b,2000000003,2800000018,6f7774,0,5,14]), .`c` := c#x) AS s#x]
    +- Project [cast(c#x as struct<x:int,y:int>) AS c#x]
       +- Project [null AS c#x]
          +- OneRowRelation
@@ -120,7 +120,7 @@ SetVariable [variablereference(system.session.s=[0,b,2000000003,2800000018,6f777
 SET VAR s.c.y = 21
 -- !query analysis
 SetVariable [variablereference(system.session.s=[4,b,2000000003,0,6f7774])]
-+- Project [named_struct(a, variablereference(system.session.s=[4,b,2000000003,0,6f7774]).a, b, variablereference(system.session.s=[4,b,2000000003,0,6f7774]).b, c, named_struct(x, variablereference(system.session.s=[4,b,2000000003,0,6f7774]).c.x, y, y#x)) AS s#x]
++- Project [assign_paths(variablereference(system.session.s=[4,b,2000000003,0,6f7774]), .`c`.`y` := y#x) AS s#x]
    +- Project [21 AS y#x]
       +- OneRowRelation
 
@@ -149,7 +149,7 @@ org.apache.spark.SparkRuntimeException
 SET VAR nn.a = 1
 -- !query analysis
 SetVariable [variablereference(system.session.nn=NULL)]
-+- Project [named_struct(a, a#x, b, variablereference(system.session.nn=NULL).b) AS nn#x]
++- Project [assign_paths(variablereference(system.session.nn=NULL), .`a` := a#x) AS nn#x]
    +- Project [1 AS a#x]
       +- OneRowRelation
 
@@ -178,7 +178,7 @@ Project [variablereference(system.session.nn=[2,1,0]) AS nn#x]
 SET VAR (s.a, i, s.c.x) = (SELECT 7, 8, 9)
 -- !query analysis
 SetVariable [variablereference(system.session.s=[0,b,2000000003,2800000018,6f7774,1,0,15]), variablereference(system.session.i=5)]
-+- Project [named_struct(a, 7#x, b, variablereference(system.session.s=[0,b,2000000003,2800000018,6f7774,1,0,15]).b, c, named_struct(x, 9#x, y, variablereference(system.session.s=[0,b,2000000003,2800000018,6f7774,1,0,15]).c.y)) AS s#x, 8#x]
++- Project [assign_paths(variablereference(system.session.s=[0,b,2000000003,2800000018,6f7774,1,0,15]), .`a` := 7#x, .`c`.`x` := 9#x) AS s#x, 8#x]
    +- Project [7 AS 7#x, 8 AS 8#x, 9 AS 9#x]
       +- OneRowRelation
 
@@ -196,7 +196,7 @@ SET VAR (s.a, i) = (SELECT 1, 2 WHERE false)
 SetVariable [variablereference(system.session.s=[0,7,2000000003,2800000018,6f7774,0,9,15]), variablereference(system.session.i=8)]
 +- GlobalLimit 2
    +- LocalLimit 2
-      +- Project [named_struct(a, 1#x, b, variablereference(system.session.s=[0,7,2000000003,2800000018,6f7774,0,9,15]).b, c, variablereference(system.session.s=[0,7,2000000003,2800000018,6f7774,0,9,15]).c) AS s#x, 2#x]
+      +- Project [assign_paths(variablereference(system.session.s=[0,7,2000000003,2800000018,6f7774,0,9,15]), .`a` := 1#x) AS s#x, 2#x]
          +- Generate inline(rows#x), [0], true, [1#x, 2#x]
             +- Aggregate [collect_list(named_struct(_0, 1#x, _1, 2#x), 0, 0, true) AS rows#x]
                +- GlobalLimit 2
@@ -403,42 +403,267 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-SET VAR arr[0] = NULL
+BEGIN
+  DECLARE m MAP<STRING, INT> DEFAULT map('a', 1);
+  SET m['b'] = 2, m.c = m['a'] + 2;
+  SET m[7] = '8';
+  SELECT array_sort(map_entries(m)) AS m;
+END
+-- !query analysis
+LocalRelation [m#x]
+
+
+-- !query
+SET VAR m[NULL] = 1
+-- !query analysis
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NULL_MAP_KEY",
+  "sqlState" : "2200E"
+}
+
+
+-- !query
+SET VAR arr[0].f = 5, arr[2].f = 6
+-- !query analysis
+SetVariable [variablereference(system.session.arr=ARRAY(NAMED_STRUCT('f', 1)))]
++- Project [assign_paths(variablereference(system.session.arr=ARRAY(NAMED_STRUCT('f', 1))), [0].`f` := arr#x, [2].`f` := arr#x) AS arr#x]
+   +- Project [5 AS arr#x, 6 AS arr#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT arr
+-- !query analysis
+Project [variablereference(system.session.arr=org.apache.spark.sql.catalyst.expressions.UnsafeArrayData@b9d3c160) AS arr#x]
++- OneRowRelation
+
+
+-- !query
+SET VAR i = 1
+-- !query analysis
+SetVariable [variablereference(system.session.i=CAST(NULL AS INT))]
++- Project [1 AS i#x]
+   +- OneRowRelation
+
+
+-- !query
+SET VAR arr[i] = named_struct('f', 7), i = size(arr)
+-- !query analysis
+SetVariable [variablereference(system.session.arr=org.apache.spark.sql.catalyst.expressions.UnsafeArrayData@b9d3c160), variablereference(system.session.i=1)]
++- Project [assign_paths(variablereference(system.session.arr=org.apache.spark.sql.catalyst.expressions.UnsafeArrayData@b9d3c160), [1] := arr#x) AS arr#x, i#x]
+   +- Project [named_struct(f, 7) AS arr#x, size(variablereference(system.session.arr=org.apache.spark.sql.catalyst.expressions.UnsafeArrayData@b9d3c160), false) AS i#x]
+      +- OneRowRelation
+
+
+-- !query
+SELECT arr, i
+-- !query analysis
+Project [variablereference(system.session.arr=org.apache.spark.sql.catalyst.expressions.UnsafeArrayData@27fbf80b) AS arr#x, variablereference(system.session.i=3) AS i#x]
++- OneRowRelation
+
+
+-- !query
+SET VAR arr[-1] = NULL
+-- !query analysis
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "3",
+    "indexValue" : "-1"
+  }
+}
+
+
+-- !query
+SET VAR arr[NULL].f = 1
+-- !query analysis
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NULL_ARRAY_INDEX",
+  "sqlState" : "22004",
+  "messageParameters" : {
+    "arrayTarget" : "`arr`"
+  }
+}
+
+
+-- !query
+SET VAR arr[1.0] = NULL
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "UNSUPPORTED_FEATURE.ASSIGNMENT_TARGET",
-  "sqlState" : "0A000",
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"1.0\"",
+    "inputType" : "\"DECIMAL(2,1)\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"INTEGRAL\"",
+    "sqlExpr" : "\"variablereference(system.session.arr=org.apache.spark.sql.catalyst.expressions.UnsafeArrayData@27fbf80b)[1.0]\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 13,
+    "stopIndex" : 15,
+    "fragment" : "1.0"
+  } ]
+}
+
+
+-- !query
+SET VAR arr[2147483647] = NULL
+-- !query analysis
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "COLLECTION_SIZE_LIMIT_EXCEEDED.ASSIGNMENT",
+  "sqlState" : "54000",
+  "messageParameters" : {
+    "maxRoundedArrayLength" : "2147483632",
+    "numberOfElements" : "2147483648"
+  }
+}
+
+
+-- !query
+BEGIN
+  DECLARE m MAP<STRING, INT> DEFAULT map('a', 1, 'b', 2);
+  DECLARE n MAP<STRING, INT>;
+  SET m['b'] = UNSET, m['nosuch'] = UNSET, n['a'] = UNSET;
+  SELECT m, n;
+END
+-- !query analysis
+LocalRelation [m#x, n#x]
+
+
+-- !query
+SET VAR arr[0] = UNSET
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_UNSET_ASSIGNMENT_TARGET",
+  "sqlState" : "42608",
   "messageParameters" : {
     "target" : "`arr`[0]"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 9,
-    "stopIndex" : 14,
-    "fragment" : "arr[0]"
+    "startIndex" : 18,
+    "stopIndex" : 22,
+    "fragment" : "UNSET"
   } ]
 }
 
 
 -- !query
-SET VAR m['a'] = 1
+SET VAR arr[CAST(rand() AS INT)] = NULL
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "UNSUPPORTED_FEATURE.ASSIGNMENT_TARGET",
-  "sqlState" : "0A000",
+  "errorClass" : "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
+  "sqlState" : "42K0E",
   "messageParameters" : {
-    "target" : "`m`['a']"
+    "sqlExprs" : "CAST(rand() AS INT)"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 9,
-    "stopIndex" : 14,
-    "fragment" : "m['a']"
+    "startIndex" : 13,
+    "stopIndex" : 31,
+    "fragment" : "CAST(rand() AS INT)"
   } ]
+}
+
+
+-- !query
+SET VAR arr[(SELECT 0)] = NULL
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.ASSIGNMENT_TARGET",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "target" : "`arr`[(SELECT 0)]"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 13,
+    "stopIndex" : 22,
+    "fragment" : "(SELECT 0)"
+  } ]
+}
+
+
+-- !query
+SET VAR m[raise_error('x')] = 1
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "ASSIGNMENT_SUBSCRIPT_NOT_CONSTANT",
+  "sqlState" : "42K08",
+  "messageParameters" : {
+    "sqlExpr" : "raise_error('x')",
+    "target" : "`m`[raise_error('x')]"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 11,
+    "stopIndex" : 26,
+    "fragment" : "raise_error('x')"
+  } ]
+}
+
+
+-- !query
+SET VAR arr[f] = NULL
+-- !query analysis
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`f`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 13,
+    "stopIndex" : 13,
+    "fragment" : "f"
+  } ]
+}
+
+
+-- !query
+SET VAR arr[0] = NULL, arr[1 - 1].f = 1
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "OVERLAPPING_ASSIGNMENTS",
+  "sqlState" : "42701",
+  "messageParameters" : {
+    "target1" : "`arr`[0]",
+    "target2" : "`arr`[1 - 1].`f`"
+  }
+}
+
+
+-- !query
+SET VAR m.a = 1, m['a'] = UNSET
+-- !query analysis
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DUPLICATE_ASSIGNMENTS",
+  "sqlState" : "42701",
+  "messageParameters" : {
+    "nameList" : "`m`.`a`, `m`['a']"
+  }
 }
 
 
@@ -546,7 +771,7 @@ org.apache.spark.sql.AnalysisException
 -- !query
 SELECT s, i, m, arr
 -- !query analysis
-Project [variablereference(system.session.s=[1,0,2000000003,2800000018,6f7774,0,9,15]) AS s#x, variablereference(system.session.i=CAST(NULL AS INT)) AS i#x, variablereference(system.session.m=MAP('a', 1)) AS m#x, variablereference(system.session.arr=ARRAY(NAMED_STRUCT('f', 1))) AS arr#x]
+Project [variablereference(system.session.s=[1,0,2000000003,2800000018,6f7774,0,9,15]) AS s#x, variablereference(system.session.i=3) AS i#x, variablereference(system.session.m=MAP('a', 1)) AS m#x, variablereference(system.session.arr=org.apache.spark.sql.catalyst.expressions.UnsafeArrayData@27fbf80b) AS arr#x]
 +- OneRowRelation
 
 

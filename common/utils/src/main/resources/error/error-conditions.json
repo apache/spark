@@ -204,6 +204,12 @@
     ],
     "sqlState" : "42802"
   },
+  "ASSIGNMENT_SUBSCRIPT_NOT_CONSTANT" : {
+    "message" : [
+      "The subscript <sqlExpr> of the assignment target <target> must be a constant expression."
+    ],
+    "sqlState" : "42K08"
+  },
   "AS_OF_JOIN" : {
     "message" : [
       "Invalid as-of join."
@@ -1278,6 +1284,11 @@
       "Can't create array with <numberOfElements> elements which exceeding the array size limit <maxRoundedArrayLength>,"
     ],
     "subClass" : {
+      "ASSIGNMENT" : {
+        "message" : [
+          "cannot extend an array in an assignment to this size."
+        ]
+      },
       "FUNCTION" : {
         "message" : [
           "unsuccessful try to create arrays in the function <functionName>."
@@ -4693,7 +4704,7 @@
   },
   "INVALID_ARRAY_INDEX" : {
     "message" : [
-      "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead."
+      "The index <indexValue> is out of bounds. The array has <arraySize> elements. To read an element that may not exist, use the SQL function `get()`, which returns NULL for an invalid index."
     ],
     "sqlState" : "22003"
   },
@@ -8002,6 +8013,12 @@
     ],
     "sqlState" : "42000"
   },
+  "NULL_ARRAY_INDEX" : {
+    "message" : [
+      "Cannot assign to an element of <arrayTarget> because the index is NULL."
+    ],
+    "sqlState" : "22004"
+  },
   "NULL_DATA_SOURCE_OPTION" : {
     "message" : [
       "Data source read/write option <option> cannot have null value."
@@ -8118,7 +8135,7 @@
   },
   "OVERLAPPING_ASSIGNMENTS" : {
     "message" : [
-      "The assignment targets <target1> and <target2> overlap. A statement cannot assign to a value and to a part of it."
+      "The assignment targets <target1> and <target2> overlap. A statement cannot assign to a value and to a part of it, or to two subscripts of one container when one of them is not a constant."
     ],
     "sqlState" : "42701"
   },
@@ -11871,6 +11888,11 @@
       "AGGREGATE_FUNCTION_MIXED_OUTER_LOCAL_REFERENCES" : {
         "message" : [
           "Found an aggregate function in a correlated predicate that has both outer and local references, which is not supported: <function>."
+        ]
+      },
+      "ASSIGNMENT_TARGET" : {
+        "message" : [
+          "Subquery expressions are not supported in the subscripts of the assignment target <target>."
         ]
       },
       "CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE" : {

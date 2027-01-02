@@ -423,46 +423,295 @@ org.apache.spark.sql.AnalysisException
 
 
 -- !query
-SET VAR arr[0] = NULL
+BEGIN
+  DECLARE m MAP<STRING, INT> DEFAULT map('a', 1);
+  SET m['b'] = 2, m.c = m['a'] + 2;
+  SET m[7] = '8';
+  SELECT array_sort(map_entries(m)) AS m;
+END
+-- !query schema
+struct<m:array<struct<key:string,value:int>>>
+-- !query output
+[{"key":"7","value":8},{"key":"a","value":1},{"key":"b","value":2},{"key":"c","value":3}]
+
+
+-- !query
+SET VAR m[NULL] = 1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NULL_MAP_KEY",
+  "sqlState" : "2200E"
+}
+
+
+-- !query
+SET VAR arr[0].f = 5, arr[2].f = 6
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT arr
+-- !query schema
+struct<arr:array<struct<f:int>>>
+-- !query output
+[{"f":5},null,{"f":6}]
+
+
+-- !query
+SET VAR i = 1
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SET VAR arr[i] = named_struct('f', 7), i = size(arr)
+-- !query schema
+struct<>
+-- !query output
+
+
+
+-- !query
+SELECT arr, i
+-- !query schema
+struct<arr:array<struct<f:int>>,i:int>
+-- !query output
+[{"f":5},{"f":7},{"f":6}]	3
+
+
+-- !query
+SET VAR arr[-1] = NULL
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArrayIndexOutOfBoundsException
+{
+  "errorClass" : "INVALID_ARRAY_INDEX",
+  "sqlState" : "22003",
+  "messageParameters" : {
+    "arraySize" : "3",
+    "indexValue" : "-1"
+  }
+}
+
+
+-- !query
+SET VAR arr[NULL].f = 1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "NULL_ARRAY_INDEX",
+  "sqlState" : "22004",
+  "messageParameters" : {
+    "arrayTarget" : "`arr`"
+  }
+}
+
+
+-- !query
+SET VAR arr[1.0] = NULL
 -- !query schema
 struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "UNSUPPORTED_FEATURE.ASSIGNMENT_TARGET",
-  "sqlState" : "0A000",
+  "errorClass" : "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+  "sqlState" : "42K09",
+  "messageParameters" : {
+    "inputSql" : "\"1.0\"",
+    "inputType" : "\"DECIMAL(2,1)\"",
+    "paramIndex" : "second",
+    "requiredType" : "\"INTEGRAL\"",
+    "sqlExpr" : "\"variablereference(system.session.arr=org.apache.spark.sql.catalyst.expressions.UnsafeArrayData@27fbf80b)[1.0]\""
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 13,
+    "stopIndex" : 15,
+    "fragment" : "1.0"
+  } ]
+}
+
+
+-- !query
+SET VAR arr[2147483647] = NULL
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkRuntimeException
+{
+  "errorClass" : "COLLECTION_SIZE_LIMIT_EXCEEDED.ASSIGNMENT",
+  "sqlState" : "54000",
+  "messageParameters" : {
+    "maxRoundedArrayLength" : "2147483632",
+    "numberOfElements" : "2147483648"
+  }
+}
+
+
+-- !query
+BEGIN
+  DECLARE m MAP<STRING, INT> DEFAULT map('a', 1, 'b', 2);
+  DECLARE n MAP<STRING, INT>;
+  SET m['b'] = UNSET, m['nosuch'] = UNSET, n['a'] = UNSET;
+  SELECT m, n;
+END
+-- !query schema
+struct<m:map<string,int>,n:map<string,int>>
+-- !query output
+{"a":1}	NULL
+
+
+-- !query
+SET VAR arr[0] = UNSET
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "INVALID_UNSET_ASSIGNMENT_TARGET",
+  "sqlState" : "42608",
   "messageParameters" : {
     "target" : "`arr`[0]"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 9,
-    "stopIndex" : 14,
-    "fragment" : "arr[0]"
+    "startIndex" : 18,
+    "stopIndex" : 22,
+    "fragment" : "UNSET"
   } ]
 }
 
 
 -- !query
-SET VAR m['a'] = 1
+SET VAR arr[CAST(rand() AS INT)] = NULL
 -- !query schema
 struct<>
 -- !query output
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "UNSUPPORTED_FEATURE.ASSIGNMENT_TARGET",
-  "sqlState" : "0A000",
+  "errorClass" : "INVALID_NON_DETERMINISTIC_EXPRESSIONS",
+  "sqlState" : "42K0E",
   "messageParameters" : {
-    "target" : "`m`['a']"
+    "sqlExprs" : "CAST(rand() AS INT)"
   },
   "queryContext" : [ {
     "objectType" : "",
     "objectName" : "",
-    "startIndex" : 9,
-    "stopIndex" : 14,
-    "fragment" : "m['a']"
+    "startIndex" : 13,
+    "stopIndex" : 31,
+    "fragment" : "CAST(rand() AS INT)"
   } ]
+}
+
+
+-- !query
+SET VAR arr[(SELECT 0)] = NULL
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.ASSIGNMENT_TARGET",
+  "sqlState" : "0A000",
+  "messageParameters" : {
+    "target" : "`arr`[(SELECT 0)]"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 13,
+    "stopIndex" : 22,
+    "fragment" : "(SELECT 0)"
+  } ]
+}
+
+
+-- !query
+SET VAR m[raise_error('x')] = 1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "ASSIGNMENT_SUBSCRIPT_NOT_CONSTANT",
+  "sqlState" : "42K08",
+  "messageParameters" : {
+    "sqlExpr" : "raise_error('x')",
+    "target" : "`m`[raise_error('x')]"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 11,
+    "stopIndex" : 26,
+    "fragment" : "raise_error('x')"
+  } ]
+}
+
+
+-- !query
+SET VAR arr[f] = NULL
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`f`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 13,
+    "stopIndex" : 13,
+    "fragment" : "f"
+  } ]
+}
+
+
+-- !query
+SET VAR arr[0] = NULL, arr[1 - 1].f = 1
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "OVERLAPPING_ASSIGNMENTS",
+  "sqlState" : "42701",
+  "messageParameters" : {
+    "target1" : "`arr`[0]",
+    "target2" : "`arr`[1 - 1].`f`"
+  }
+}
+
+
+-- !query
+SET VAR m.a = 1, m['a'] = UNSET
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.AnalysisException
+{
+  "errorClass" : "DUPLICATE_ASSIGNMENTS",
+  "sqlState" : "42701",
+  "messageParameters" : {
+    "nameList" : "`m`.`a`, `m`['a']"
+  }
 }
 
 
@@ -584,7 +833,7 @@ SELECT s, i, m, arr
 -- !query schema
 struct<s:struct<a:int,b:string,c:struct<x:int,y:int>>,i:int,m:map<string,int>,arr:array<struct<f:int>>>
 -- !query output
-{"a":null,"b":"two","c":{"x":9,"y":21}}	NULL	{"a":1}	[{"f":1}]
+{"a":null,"b":"two","c":{"x":9,"y":21}}	3	{"a":1}	[{"f":5},{"f":7},{"f":6}]
 
 
 -- !query

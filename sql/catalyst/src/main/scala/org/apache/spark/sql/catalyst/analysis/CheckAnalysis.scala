@@ -697,7 +697,12 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
         var stagedError: Option[() => Unit] = None
         getAllExpressions(operator).foreach(_.foreachUp {
           case a: Attribute if !a.resolved =>
-            failUnresolvedAttribute(operator, a, "UNRESOLVED_COLUMN")
+            operator match {
+              // A subscript of a target cannot refer to the columns of the source.
+              case _: SetVariable =>
+                failUnresolvedAttribute(OneRowRelation(), a, "UNRESOLVED_COLUMN")
+              case _ => failUnresolvedAttribute(operator, a, "UNRESOLVED_COLUMN")
+            }
 
           case s: Star =>
             withPosition(s) {
@@ -707,6 +712,12 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
           case target: UnresolvedAssignmentTarget =>
             throw QueryCompilationErrors.unsupportedAssignmentTargetError(
               target.sql, target.origin)
+
+          // A table that accepts any schema resolves its assignments with its own rules.
+          case assignment: Assignment
+              if operator.resolved && AssignedPath.hasSubscript(assignment.key) =>
+            throw QueryCompilationErrors.unsupportedAssignmentTargetError(
+              AssignmentTargetResolution.written(assignment), assignment.origin)
 
           // Should be before `e.checkInputDataTypes()` to produce the correct error for unknown
           // window expressions nested inside other expressions
