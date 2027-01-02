@@ -357,6 +357,12 @@ case class LoadDataCommand(
           .loadDataTargetTableNotPartitionedButPartitionSpecWasProvidedError(tableIdentWithDB)
       }
     }
+    normalizedSpec.foreach { spec =>
+      DDLUtils.verifyNotNullPartitionColumns(
+        sparkSession, targetTable, spec.collect {
+          case (k, null | ExternalCatalogUtils.DEFAULT_PARTITION_NAME) => k
+        }.toSet)
+    }
     val loadPath = {
       if (isLocal) {
         val localFS = FileContext.getLocalFSFileContext()
