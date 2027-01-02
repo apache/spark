@@ -393,6 +393,7 @@ like ``Series.str.<function/property>``.
    Series.str.lower
    Series.str.lstrip
    Series.str.match
+   Series.str.fullmatch
    Series.str.normalize
    Series.str.pad
    Series.str.partition
