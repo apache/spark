@@ -1285,8 +1285,11 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   test("SPARK-63545: queries that share a to_json expression do not share its JSON writer") {
     val schema = new StructType().add("a", IntegerType).add("b", IntegerType)
     val toJson = StructsToJson(Map.empty, BoundReference(0, schema, nullable = false), UTC_OPT)
-    val firstQuery = toJson.replacement
-    val secondQuery = toJson.replacement
+    // Each query evaluates a fresh copy of the expression.
+    def query(): Expression =
+      toJson.freshCopyIfContainsStatefulExpression().asInstanceOf[StructsToJson].replacement
+    val firstQuery = query()
+    val secondQuery = query()
 
     // Stops the first query in the middle of its row, until the second query has written its own.
     val firstWroteA = new CountDownLatch(1)

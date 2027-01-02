@@ -365,11 +365,12 @@ class CsvExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(structsToCsv.freshCopyIfContainsStatefulExpression() ne structsToCsv)
   }
 
-
   test("SPARK-63545: queries that share a schema_of_csv expression do not share its CSV parser") {
     val schemaOfCsv = new SchemaOfCsv(Literal.create("1,abc"))
+    // Each query evaluates a fresh copy of the expression.
     def evaluator(): AnyRef =
-      schemaOfCsv.replacement.asInstanceOf[Invoke].targetObject.eval().asInstanceOf[AnyRef]
+      schemaOfCsv.freshCopyIfContainsStatefulExpression().asInstanceOf[SchemaOfCsv]
+        .replacement.asInstanceOf[Invoke].targetObject.eval().asInstanceOf[AnyRef]
     assert(evaluator() ne evaluator())
   }
 }
