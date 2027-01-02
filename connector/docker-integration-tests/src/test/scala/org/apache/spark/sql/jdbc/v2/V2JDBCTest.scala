@@ -1336,6 +1336,18 @@ private[v2] trait V2JDBCTest
     }
   }
 
+  test("scan with aggregate push-down: AVG and SUM over an integer column") {
+    val tbl = s"$catalogName.int_avg_sum"
+    withTable(tbl) {
+      sql(s"CREATE TABLE $tbl (i INT)")
+      sql(s"INSERT INTO $tbl VALUES (1), (8), (${Int.MaxValue})")
+      val avg = sql(s"SELECT AVG(i) FROM $tbl WHERE i < 10").collect().head.getAs[Number](0)
+      assert(avg.doubleValue() === 4.5)
+      val sum = sql(s"SELECT SUM(i) FROM $tbl").collect().head.getAs[Number](0)
+      assert(sum.longValue() === Int.MaxValue + 9L)
+    }
+  }
+
   def testDatetime(tbl: String): Unit = {}
 
   test("scan with filter push-down with date time functions") {
