@@ -873,6 +873,29 @@ class OptimizeJsonExprsSuite extends PlanTest with ExpressionEvalHelper {
         .as("struct"))
   }
 
+  test("SPARK-63421: simplify named_struct + from_json keeps the metadata of the fields") {
+    val schema = StructType(Seq(
+      StructField("a", IntegerType),
+      StructField("b", IntegerType).withExistenceDefaultValue("0"),
+      StructField("c", StringType),
+      StructField("v", VariantType)))
+    withSQLConf(SQLConf.JSON_EXPRESSION_OPTIMIZATION.key -> "true") {
+      Seq(Seq(0, 1), Seq(1, 3)).foreach { ordinals =>
+        val query = testRelation2.select(namedStruct(ordinals.flatMap { ordinal =>
+          Seq(Literal(schema(ordinal).name),
+            GetStructField(JsonToStructs(schema, Map.empty, $"json", Some("UTC")), ordinal))
+        }: _*).as("struct")).analyze
+        val optimized = Optimizer.execute(query)
+
+        assert(optimized.expressions.exists(_.exists(_.isInstanceOf[KnownNotNull])))
+        assert(optimized.resolved)
+        val expectedType = StructType(ordinals.map(schema(_)))
+        assert(query.schema("struct").dataType === expectedType)
+        assert(optimized.schema("struct").dataType === expectedType)
+      }
+    }
+  }
+
   private def assertEquivalent(relation: LocalRelation, e1: Expression, e2: Expression): Unit = {
     val plan = relation.select(e1).analyze
     val actual = Optimizer.execute(plan)
