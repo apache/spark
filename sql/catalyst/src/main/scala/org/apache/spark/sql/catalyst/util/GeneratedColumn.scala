@@ -159,6 +159,9 @@ object GeneratedColumn {
     // than 38 digits may have stored the rounding cast comparison as its modeled expression, so it
     // keeps computing that comparison. Comparing it exactly needs the expression to be stored
     // again.
+    // TODO: In a catalog without SUPPORTS_OBJECT_TYPE that drops column metadata, a generation
+    // expression that is not constant and returns an OBJECT needs a cast to the column's STRUCT,
+    // as the INSERT branch of `coerceDefaultValue` casts a stored OBJECT default.
     private lazy val modeledExpression = Option(genExpr.getExpression).flatMap { expression =>
       SQLConf.withExistingConf(StoredExpressionText.fixedConf(SQLConf.get)) {
         V2ExpressionUtils.toCatalyst(expression)

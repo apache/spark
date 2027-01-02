@@ -5914,7 +5914,7 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         "spark.sql.catalog.object_lookup_cat" ->
           classOf[EvolvingExternalLookupTestCatalog].getName) {
-      // The connector gets a filter with an OBJECT only if the table reports the type.
+      // The connector gets a schema or a filter with an OBJECT only if the table reports the type.
       Seq("object" -> false, "objectType" -> true).foreach { case (schema, acceptsObjects) =>
         EvolvingExternalLookupTable.schemaChange.set(schema)
         val lookup = spark.table("object_lookup_cat.ns.lookup")
@@ -5922,7 +5922,10 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         val joined = left.join(lookup, left("employee") === lookup("id"), "left_outer")
           .select($"employee", $"info", $"info.plan")
         assert(joined.schema("info").dataType.isInstanceOf[SqlObjectType])
+        EvolvingExternalLookupTable.pruned.set(null)
         checkStream(joined, Seq(Row(1, Row("pro"), "pro"), Row(3, null, null)))
+        assert(EvolvingExternalLookupTable.pruned.get()("info").dataType.isInstanceOf[SqlObjectType]
+          === acceptsObjects)
         Seq("pro" -> Seq(Row(1, 1, Row("pro"))), "basic" -> Nil).foreach { case (plan, rows) =>
           EvolvingExternalLookupTable.pushed.set(Nil)
           checkStream(
@@ -8001,6 +8004,8 @@ object EvolvingExternalLookupTable {
   val schemaChange = new AtomicReference("none")
   // The V2 predicates of the last scan builder that got some.
   val pushed = new AtomicReference[Seq[Predicate]](Nil)
+  // The last schema that a scan builder was pruned to.
+  val pruned = new AtomicReference[StructType]
 }
 
 /**
@@ -8028,7 +8033,10 @@ case class EvolvingExternalLookupTable(lookupOnly: Boolean) extends Table with S
     new SupportsExternalLookup with SupportsPushDownRequiredColumns
         with SupportsPushDownV2Filters {
       private var requiredSchema = schema()
-      override def pruneColumns(required: StructType): Unit = requiredSchema = required
+      override def pruneColumns(required: StructType): Unit = {
+        EvolvingExternalLookupTable.pruned.set(required)
+        requiredSchema = required
+      }
       // Spark evaluates all the predicates.
       override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
         if (predicates.nonEmpty) EvolvingExternalLookupTable.pushed.set(predicates.toSeq)

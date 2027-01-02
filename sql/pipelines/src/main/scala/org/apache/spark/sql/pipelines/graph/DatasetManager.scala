@@ -729,6 +729,10 @@ object DatasetManager extends Logging {
       schema: StructType,
       properties: Map[String, String],
       transforms: Seq[Transform]): Unit = {
+    // TODO: In a catalog without SUPPORTS_OBJECT_TYPE that drops column metadata, the table gets
+    // the STRUCT form of an OBJECT column while the flow returns an OBJECT, so a materialized view
+    // fails on its first run and a streaming table when a later run updates it. Cast the flow's
+    // OBJECTs to the table's STRUCT, as CTAS and RTAS do in `queryForNewTable`.
     catalog.createTable(
       tableIdentifier,
       new TableInfo.Builder()
