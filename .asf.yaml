@@ -37,6 +37,13 @@ github:
     squash: true
     squash_commit_message: PR_TITLE_AND_DESC
     rebase: false
+  pull_requests:
+    # Limit concurrent open non-draft PRs for non-committers.
+    # Established non-committers needing an exemption can be listed under `bypass_users`.
+    creation_cap:
+      enabled: true
+      max_open_pull_requests: 5
+      include_drafts: false
   ghp_branch: master
   ghp_path: /docs
   autolink_jira: SPARK
