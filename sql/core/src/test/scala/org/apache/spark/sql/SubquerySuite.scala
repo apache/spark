@@ -28,7 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.{Attribute, CreateNamedStruct, 
   PlanExpression, Rand, SubqueryExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, GeneratePredicate}
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, FullOuter, LeftAnti, LeftSemi}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, Sort, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, Sort, Union, Window}
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, DisableAdaptiveExecution}
 import org.apache.spark.sql.execution.datasources.FileScanRDD
@@ -5512,6 +5512,57 @@ class SubquerySuite extends SharedSparkSession
           s"no sort merge join should be planned in\n$executed")
       }
       checkAnswer(sql(query), spark.range(0, 400).selectExpr("id as a").collect().toSeq)
+    }
+  }
+
+  // A correlated subquery with ORDER BY a column that it does not select: (name, query, answer)
+  Seq(
+    ("scalar, limit",
+      "SELECT k, (SELECT x FROM i WHERE i.k = o.k ORDER BY ts LIMIT 1) FROM o",
+      Seq(Row(1, 11), Row(2, 21))),
+    ("scalar, limit, sort by an expression",
+      "SELECT k, (SELECT x FROM i WHERE i.k = o.k ORDER BY -ts DESC LIMIT 1) FROM o",
+      Seq(Row(1, 11), Row(2, 21))),
+    ("scalar, limit and offset",
+      "SELECT k, (SELECT x FROM i WHERE i.k = o.k ORDER BY ts LIMIT 1 OFFSET 2) FROM o",
+      Seq(Row(1, 13), Row(2, 23))),
+    ("scalar, offset",
+      "SELECT k, (SELECT x FROM i WHERE i.k = o.k ORDER BY ts OFFSET 3) FROM o",
+      Seq(Row(1, 14), Row(2, 24))),
+    ("scalar, limit, sort by an aggregate",
+      "SELECT k, (SELECT x FROM i WHERE i.k = o.k GROUP BY x ORDER BY max(ts) LIMIT 1) FROM o",
+      Seq(Row(1, 11), Row(2, 21))),
+    ("in, limit",
+      "SELECT k FROM o WHERE 10 * k + 1 IN (SELECT x FROM i WHERE i.k = o.k ORDER BY ts LIMIT 1)",
+      Seq(Row(1), Row(2))),
+    ("lateral, limit",
+      "SELECT k, x FROM o, LATERAL (SELECT x FROM i WHERE i.k = o.k ORDER BY ts LIMIT 2)",
+      Seq(Row(1, 11), Row(1, 12), Row(2, 21), Row(2, 22))),
+    ("lateral, limit and offset",
+      "SELECT k, x FROM o, LATERAL (SELECT x FROM i WHERE i.k = o.k ORDER BY ts LIMIT 1 OFFSET 2)",
+      Seq(Row(1, 13), Row(2, 23))),
+    ("lateral, offset",
+      "SELECT k, x FROM o, LATERAL (SELECT x FROM i WHERE i.k = o.k ORDER BY ts OFFSET 3)",
+      Seq(Row(1, 14), Row(2, 24)))
+  ).foreach { case (name, query, answer) =>
+    test(s"SPARK-63534: order by a column that is not selected in the subquery - $name") {
+      withTempView("o", "i") {
+        sql("CREATE TEMPORARY VIEW o AS SELECT * FROM VALUES (1), (2) AS o(k)")
+        sql(
+          """CREATE TEMPORARY VIEW i AS SELECT * FROM VALUES
+            |  (1, 4, 14), (1, 3, 13), (1, 2, 12), (1, 1, 11),
+            |  (2, 4, 24), (2, 3, 23), (2, 2, 22), (2, 1, 21)
+            |AS i(k, ts, x)""".stripMargin)
+        checkAnswer(sql(query), answer)
+        // On a small input the answer can be right by chance even if the window that replaces the
+        // LIMIT or OFFSET has no order, so check that there is no such window. With LIMIT 1 the
+        // optimizer can replace an ordered window by an aggregate.
+        val plan = sql(query).queryExecution.optimizedPlan
+        assert(!plan.exists {
+          case w: Window => w.orderSpec.isEmpty
+          case _ => false
+        }, s"window without an order in\n$plan")
+      }
     }
   }
 }
