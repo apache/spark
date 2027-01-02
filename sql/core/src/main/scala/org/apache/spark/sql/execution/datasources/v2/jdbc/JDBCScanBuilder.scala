@@ -60,6 +60,10 @@ case class JDBCScanBuilder(
 
   private var finalSchema = schema
 
+  // The columns that pushed expressions refer to: the table's, or the join output after a join
+  // pushdown, whose columns may be renamed.
+  private var pushdownColumns = schema
+
   private var tableSampleClause: Option[String] = None
 
   private var pushedLimit = 0
@@ -83,10 +87,14 @@ case class JDBCScanBuilder(
 
   // Compiles under the legacy cast conf value the scan's tasks use.
   // TODO: the hour, minute or second of a TIMESTAMP is zone-dependent too, but is still pushed.
-  private def compile(expr: Expression): Option[String] =
+  private def compile(expr: Expression): Option[String] = compileWith(expr, pushdownColumns)
+
+  private def compileWith(expr: Expression, columns: StructType): Option[String] =
     JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
       JdbcUtils.withLegacyBooleanInPushdown(jdbcOptions) {
-        JdbcUtils.withTimestampPushdown(jdbcOptions)(dialect.compileExpression(expr))
+        JdbcUtils.withTimestampPushdown(jdbcOptions) {
+          dialect.compileExpressionWithColumns(expr, columns)
+        }
       }
     }
 
@@ -240,13 +248,6 @@ case class JDBCScanBuilder(
       return false
     }
 
-    val compiledCondition = compile(condition)
-    if (!compiledCondition.isDefined) {
-      logError(log"Failed to push down join to JDBC due to unsupported join condition " +
-        log"${MDC(JOIN_CONDITION, condition)}")
-      return false
-    }
-
     val otherJdbcScanBuilder = other.asInstanceOf[JDBCScanBuilder]
 
     // requiredSchema will become the finalSchema of this JDBCScanBuilder
@@ -258,6 +259,14 @@ case class JDBCScanBuilder(
         otherJdbcScanBuilder.finalSchema
       )
     )
+
+    // The join condition refers to the columns by their names in the join output.
+    val compiledCondition = compileWith(condition, requiredSchema)
+    if (!compiledCondition.isDefined) {
+      logError(log"Failed to push down join to JDBC due to unsupported join condition " +
+        log"${MDC(JOIN_CONDITION, condition)}")
+      return false
+    }
 
     val joinOutputColumns = requiredSchema.fields.map(f => dialect.quoteIdentifier(f.name))
     val conditionString = compiledCondition.get
@@ -305,6 +314,7 @@ case class JDBCScanBuilder(
 
     jdbcOptions = newJdbcOptions
     finalSchema = requiredSchema
+    pushdownColumns = requiredSchema
     logInfo(log"Updated JDBC schema due to join pushdown. " +
       log"New schema: ${MDC(SCHEMA, finalSchema.toDDL)}")
 

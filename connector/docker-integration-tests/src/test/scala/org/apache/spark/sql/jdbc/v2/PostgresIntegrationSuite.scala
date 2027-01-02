@@ -474,4 +474,52 @@ class PostgresIntegrationSuite extends DockerJDBCIntegrationV2Suite with V2JDBCT
       assert(neqSpace.collect().map(_.getInt(0)).toSet === Set(1, 2))
     }
   }
+
+  test("SPARK-63317: LIKE on columns of non-character types") {
+    val tableName = "like_non_character"
+    val table = s"$catalogName.$tableName"
+    withTable(table) {
+      Using.resource(getConnection()) { conn =>
+        conn.prepareStatement("DROP TYPE IF EXISTS like_mood").executeUpdate()
+        conn.prepareStatement("CREATE TYPE like_mood AS ENUM ('happy', 'sad')").executeUpdate()
+        conn.prepareStatement(s"CREATE TABLE $tableName (id INT, u UUID, j JSONB, js JSON, " +
+          "m like_mood, t TEXT)").executeUpdate()
+        conn.prepareStatement(s"INSERT INTO $tableName VALUES " +
+          "(1, '6f1c2a5e-0000-4000-8000-000000000001', '{\"a\": 1}', '{\"a\": 1}', " +
+          "'happy', 'ab'), " +
+          "(2, '0a1b2c3d-0000-4000-8000-000000000002', '{\"b\": 2}', '{\"b\": 2}', " +
+          "'sad', 'cd')").executeUpdate()
+      }
+      try {
+        // PostgreSQL has no LIKE operator for these types, so Spark evaluates the predicate.
+        Seq(
+          "u LIKE '6f1c%'" -> Set(1),
+          "u LIKE '%0002'" -> Set(2),
+          "j LIKE '%\"a\"%'" -> Set(1),
+          "js LIKE '%\"b\"%'" -> Set(2),
+          "m LIKE 'ha%'" -> Set(1),
+          "startswith(m, 's')" -> Set(2)
+        ).foreach { case (predicate, expected) =>
+          val df = sql(s"SELECT id FROM $table WHERE $predicate")
+          checkFilterPushed(df, pushed = false)
+          assert(df.collect().map(_.getInt(0)).toSet === expected, predicate)
+        }
+        // Character columns and other predicates are still pushed down.
+        Seq(
+          "t LIKE 'a%'" -> Set(1),
+          "u IS NOT NULL" -> Set(1, 2),
+          "m = 'sad'" -> Set(2)
+        ).foreach { case (predicate, expected) =>
+          val df = sql(s"SELECT id FROM $table WHERE $predicate")
+          checkFilterPushed(df)
+          assert(df.collect().map(_.getInt(0)).toSet === expected, predicate)
+        }
+      } finally {
+        sql(s"DROP TABLE IF EXISTS $table")
+        Using.resource(getConnection()) { conn =>
+          conn.prepareStatement("DROP TYPE IF EXISTS like_mood").executeUpdate()
+        }
+      }
+    }
+  }
 }

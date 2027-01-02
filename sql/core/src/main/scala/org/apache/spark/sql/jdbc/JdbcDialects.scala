@@ -476,12 +476,19 @@ abstract class JdbcDialect extends Serializable with Logging {
             case "ENDS_WITH" => "%" + escaped
             case _ => "%" + escaped + "%"
           }
-          val col = build(children(0))
+          val col = likeOperandToSQL(children(0))
           val escape = compileValue(likeEscapeChar.toString)
           Some(s"$col LIKE ${compileValue(pattern)} ESCAPE $escape")
         case _ => None
       }
     }
+
+    /**
+     * Builds the value that a LIKE predicate built from STARTS_WITH, ENDS_WITH or CONTAINS
+     * matches against. A dialect overrides it to decline the predicate, by throwing, when the
+     * remote database cannot match the value with LIKE.
+     */
+    protected def likeOperandToSQL(operand: Expression): String = build(operand)
 
     // Some dialects do not support boolean type and this convenient util function is
     // provided to generate SQL string without boolean values.
@@ -743,6 +750,22 @@ abstract class JdbcDialect extends Serializable with Logging {
         None
     }
   }
+
+  /**
+   * Converts V2 expression to String representing a SQL expression, given the columns that the
+   * expression refers to. The columns carry the remote type name in the `jdbcClientType` metadata
+   * key when the schema was read from the database, so a dialect can decline an expression that
+   * the database does not support for a column's type. By default the columns are ignored. A
+   * dialect must return the same SQL as `compileExpression(expr)` whenever it returns one, since
+   * pushed predicates are compiled again without the columns when the query is built.
+   * @param expr The V2 expression to be converted.
+   * @param columns The columns that the expression refers to.
+   * @return Converted value.
+   */
+  private[sql] def compileExpressionWithColumns(
+      expr: Expression,
+      columns: StructType): Option[String] =
+    compileExpression(expr)
 
   /**
    * Converts aggregate function to String representing a SQL expression.

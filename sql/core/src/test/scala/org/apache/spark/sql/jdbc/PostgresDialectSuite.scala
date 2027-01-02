@@ -26,8 +26,11 @@ import org.mockito.Mockito._
 import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.connector.expressions.{Expression, FieldReference, GeneralScalarExpression, LiteralValue}
+import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions
-import org.apache.spark.sql.types.MetadataBuilder
+import org.apache.spark.sql.types.{IntegerType, MetadataBuilder, StringType, StructType}
+import org.apache.spark.unsafe.types.UTF8String
 
 class PostgresDialectSuite extends SparkFunSuite with MockitoSugar {
 
@@ -121,5 +124,98 @@ class PostgresDialectSuite extends SparkFunSuite with MockitoSugar {
       s"Unexpected lookup SQL: ${sqlCaptor.getValue}")
     assert(sqlCaptor.getValue.contains("pg_attribute.attname = 'co''l'"),
       s"Unexpected lookup SQL: ${sqlCaptor.getValue}")
+  }
+
+  private def stringColumn(columns: StructType, name: String, remoteType: String): StructType =
+    columns.add(name, StringType, nullable = true,
+      new MetadataBuilder().putString("jdbcClientType", remoteType).build())
+
+  private val likeColumns = Seq(
+    "id" -> "uuid", "payload" -> "jsonb", "doc" -> "json", "status" -> "order_status",
+    "address" -> "inet", "t" -> "text", "v" -> "varchar", "c" -> "bpchar", "q" -> "\"char\"",
+    "q2" -> "char", "n" -> "name", "ci" -> "citext")
+    .foldLeft(new StructType()) { case (columns, (name, remoteType)) =>
+      stringColumn(columns, name, remoteType)
+    }
+    .add("note", StringType)
+    .add("num", IntegerType, nullable = true,
+      new MetadataBuilder().putString("jdbcClientType", "int4").build())
+
+  private def like(name: String, column: String, value: String): Expression =
+    new GeneralScalarExpression(name, Array[Expression](
+      FieldReference(column), LiteralValue(UTF8String.fromString(value), StringType)))
+
+  private def compile(expr: Expression, columns: StructType = likeColumns): Option[String] =
+    dialect.compileExpressionWithColumns(expr, columns)
+
+  test("SPARK-63317: LIKE on a column of a non-character type is not pushed down") {
+    Seq("id", "payload", "doc", "status", "address").foreach { column =>
+      Seq("STARTS_WITH", "ENDS_WITH", "CONTAINS").foreach { name =>
+        assert(compile(like(name, column, "a")).isEmpty, s"$name on $column")
+      }
+    }
+    val and = new Predicate("AND", Array[Expression](
+      like("STARTS_WITH", "t", "a"), like("STARTS_WITH", "id", "a")))
+    assert(compile(and).isEmpty)
+    // An operand computed from such a column is declined too.
+    val caseWhen = new GeneralScalarExpression("CASE_WHEN", Array[Expression](
+      new Predicate("IS_NOT_NULL", Array[Expression](FieldReference("t"))), FieldReference("id")))
+    val likeCaseWhen = new GeneralScalarExpression("STARTS_WITH", Array[Expression](
+      caseWhen, LiteralValue(UTF8String.fromString("a"), StringType)))
+    assert(compile(likeCaseWhen).isEmpty)
+    assert(compile(likeCaseWhen, new StructType()).isDefined)
+  }
+
+  test("SPARK-63317: LIKE on a character column or a column of unknown type is pushed down") {
+    Seq("t", "v", "c", "q", "q2", "n", "ci", "note").foreach { column =>
+      assert(compile(like("STARTS_WITH", column, "a")) ===
+        Some(s""""$column" LIKE 'a%' ESCAPE '\\'"""))
+    }
+    assert(compile(like("CONTAINS", "t", "a_b")) === Some(s""""t" LIKE '%a\\_b%' ESCAPE '\\'"""))
+    // Without the columns, nothing is known about the remote types.
+    assert(dialect.compileExpression(like("STARTS_WITH", "id", "a")) ===
+      Some(s""""id" LIKE 'a%' ESCAPE '\\'"""))
+    assert(compile(like("STARTS_WITH", "id", "a"), new StructType()) ===
+      Some(s""""id" LIKE 'a%' ESCAPE '\\'"""))
+    // A column whose type metadata is not a string is treated as of unknown type.
+    val malformed = new StructType().add("id", StringType, nullable = true,
+      new MetadataBuilder().putLong("jdbcClientType", 1L).build())
+    assert(compile(like("STARTS_WITH", "id", "a"), malformed) ===
+      Some(s""""id" LIKE 'a%' ESCAPE '\\'"""))
+  }
+
+  test("SPARK-63317: AggregatedDialect declines LIKE that PostgresDialect declines") {
+    val custom = new JdbcDialect {
+      override def canHandle(url: String): Boolean = url.startsWith("jdbc:postgresql")
+    }
+    Seq(
+      new AggregatedDialect(List(custom, dialect)),
+      new AggregatedDialect(List(dialect, custom))
+    ).foreach { d =>
+      assert(d.compileExpressionWithColumns(like("STARTS_WITH", "id", "a"), likeColumns).isEmpty,
+        s"dialect=$d")
+      assert(d.compileExpressionWithColumns(like("STARTS_WITH", "t", "a"), likeColumns) ===
+        Some(s""""t" LIKE 'a%' ESCAPE '\\'"""), s"dialect=$d")
+    }
+    assert(new AggregatedDialect(List(custom, NoopDialect))
+      .compileExpressionWithColumns(like("STARTS_WITH", "id", "a"), likeColumns) ===
+      Some(s""""id" LIKE 'a%' ESCAPE '\\'"""))
+    // A dialect whose compiler throws does not decline the expression.
+    val throwing = new JdbcDialect {
+      override def canHandle(url: String): Boolean = url.startsWith("jdbc:postgresql")
+      override def compileExpression(expr: Expression): Option[String] =
+        throw new IllegalStateException("unsupported")
+    }
+    assert(new AggregatedDialect(List(throwing, NoopDialect))
+      .compileExpressionWithColumns(like("STARTS_WITH", "id", "a"), likeColumns) ===
+      Some(s""""id" LIKE 'a%' ESCAPE '\\'"""))
+  }
+
+  test("SPARK-63317: other predicates on a column of a non-character type are pushed down") {
+    val eq = new Predicate("=", Array[Expression](
+      FieldReference("id"), LiteralValue(UTF8String.fromString("a"), StringType)))
+    assert(compile(eq) === Some(""""id" = 'a'"""))
+    val isNull = new Predicate("IS_NULL", Array[Expression](FieldReference("payload")))
+    assert(compile(isNull) === Some(""""payload" IS NULL"""))
   }
 }

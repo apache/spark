@@ -22,10 +22,10 @@ import java.time.{LocalDateTime, ZoneOffset}
 import java.util
 import java.util.Locale
 
-import scala.util.Using
+import scala.util.{Try, Using}
 import scala.util.control.NonFatal
 
-import org.apache.spark.SparkThrowable
+import org.apache.spark.{SparkThrowable, SparkUnsupportedOperationException}
 import org.apache.spark.internal.LogKeys.{COLUMN_NAME, FETCH_SIZE}
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.{IndexAlreadyExistsException, NonEmptyNamespaceException, NoSuchIndexException}
@@ -54,6 +54,24 @@ private case class PostgresDialect()
 
   override def isSupportedFunction(funcName: String): Boolean =
     supportedFunctions.contains(funcName)
+
+  // The type names that the PostgreSQL JDBC driver reports for the built-in character types and
+  // the citext extension type. The internal "char" type is listed with and without quotes. Spark
+  // also reads other types as strings, such as uuid, json, jsonb, enums and inet, but PostgreSQL
+  // has no LIKE operator for them.
+  private val characterTypeNames =
+    Set("text", "varchar", "bpchar", "char", "\"char\"", "name", "citext")
+
+  // The names of the string columns whose PostgreSQL type is known and is not a character type.
+  private def nonCharacterStringColumns(columns: StructType): Set[String] = {
+    columns.fields.collect {
+      case f if f.dataType.isInstanceOf[StringType] &&
+          f.metadata.contains("jdbcClientType") &&
+          Try(f.metadata.getString("jdbcClientType")).toOption.flatMap(Option(_))
+            .exists(!characterTypeNames.contains(_)) =>
+        f.name
+    }.toSet
+  }
 
   // Postgres rounds when casting to an integral type (float8 half to even, numeric half away from
   // zero).
@@ -346,7 +364,24 @@ private case class PostgresDialect()
     }
   }
 
-  class PostgresSQLBuilder extends JDBCSQLBuilder {
+  class PostgresSQLBuilder(nonCharacterColumns: Set[String] = Set.empty)
+      extends JDBCSQLBuilder {
+    // PostgreSQL has no LIKE operator for uuid, json, jsonb, enums and other types that Spark
+    // reads as strings, and no implicit cast to text, so LIKE on such a column fails with
+    // SQLSTATE 42883. Such a predicate is not pushed down, and Spark evaluates it. An operand
+    // computed from such a column, such as a CASE WHEN that returns it, can have its type too,
+    // so it is declined as well.
+    override protected def likeOperandToSQL(operand: Expression): String = operand match {
+      case _ if operand.references().exists(ref => ref.fieldNames().length == 1 &&
+          nonCharacterColumns.contains(ref.fieldNames().head)) =>
+        throw new SparkUnsupportedOperationException(
+          errorClass = "_LEGACY_ERROR_TEMP_3177",
+          messageParameters = Map(
+            "class" -> this.getClass.getSimpleName,
+            "funcName" -> "LIKE"))
+      case _ => build(operand)
+    }
+
     override def visitExtract(field: String, source: String): String = {
       // SECOND, MINUTE, HOUR, DAY, MONTH, QUARTER, YEAR are identical on postgres and spark for
       // both datetime and interval types.
@@ -373,8 +408,13 @@ private case class PostgresDialect()
     }
   }
 
-  override def compileExpression(expr: Expression): Option[String] = {
-    val postgresSQLBuilder = new PostgresSQLBuilder()
+  override def compileExpression(expr: Expression): Option[String] =
+    compileExpressionWithColumns(expr, new StructType())
+
+  override private[sql] def compileExpressionWithColumns(
+      expr: Expression,
+      columns: StructType): Option[String] = {
+    val postgresSQLBuilder = new PostgresSQLBuilder(nonCharacterStringColumns(columns))
     try {
       Some(postgresSQLBuilder.build(expr))
     } catch {
