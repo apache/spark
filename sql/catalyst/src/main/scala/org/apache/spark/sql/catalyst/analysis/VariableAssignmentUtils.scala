@@ -25,6 +25,9 @@ import org.apache.spark.sql.errors.QueryCompilationErrors.duplicateAssignmentsEr
 object VariableAssignmentUtils {
   /** Rejects duplicate variable identifiers, whose names are normalized at creation. */
   def checkForDuplicateVariables(variables: Seq[VariableReference]): Unit = {
+    if (AssignmentTargetResolution.enabled) {
+      AssignmentTargetResolution.resolveVariablePaths(variables)
+    }
     val duplicates = variables.groupBy(_.identifier).filter(entry => entry._2.length > 1)
     if (duplicates.nonEmpty) {
       throw duplicateAssignmentsError(

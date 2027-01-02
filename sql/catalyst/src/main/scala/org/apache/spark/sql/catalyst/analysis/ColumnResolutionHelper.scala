@@ -505,8 +505,10 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     }
 
     selectList.map {
-      // The alias of an optional reference that is not found is not a lateral column alias.
-      case a: Alias if !OptionalReferences.isNullReferenceAlias(a) =>
+      // The alias of an optional reference that is not found is not a lateral column alias, and
+      // neither is the alias of a value in SET VAR.
+      case a: Alias if !OptionalReferences.isNullReferenceAlias(a) &&
+          !AssignmentTargetResolution.isAssignedValue(a) =>
         val result = resolve(a)
         val lowerCasedName = a.name.toLowerCase(Locale.ROOT)
         aliasMap.get(lowerCasedName) match {
@@ -696,6 +698,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
       case other => other
     }
     selectItem match {
+      // The other values in SET VAR cannot reference this one.
+      case a: Alias if AssignmentTargetResolution.isAssignedValue(a) => Some(Nil)
       case Alias(child, name) => unwrap(child) match {
         case _: Generator => Some(Seq(name))
         // The function call of a generator is not resolved yet in the first analyzer iteration.

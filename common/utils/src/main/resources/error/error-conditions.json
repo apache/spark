@@ -204,6 +204,12 @@
     ],
     "sqlState" : "42802"
   },
+  "ASSIGNMENT_SUBSCRIPT_NOT_CONSTANT" : {
+    "message" : [
+      "The subscript <sqlExpr> of the assignment target <target> must be a constant expression."
+    ],
+    "sqlState" : "42K08"
+  },
   "AS_OF_JOIN" : {
     "message" : [
       "Invalid as-of join."
@@ -1278,6 +1284,11 @@
       "Can't create array with <numberOfElements> elements which exceeding the array size limit <maxRoundedArrayLength>,"
     ],
     "subClass" : {
+      "ASSIGNMENT" : {
+        "message" : [
+          "cannot extend an array in an assignment to this size."
+        ]
+      },
       "FUNCTION" : {
         "message" : [
           "unsuccessful try to create arrays in the function <functionName>."
@@ -2934,7 +2945,7 @@
   },
   "DUPLICATE_ASSIGNMENTS" : {
     "message" : [
-      "The columns or variables <nameList> appear more than once as assignment targets."
+      "The columns, variables, or parts of them <nameList> appear more than once as assignment targets."
     ],
     "sqlState" : "42701"
   },
@@ -4693,7 +4704,7 @@
   },
   "INVALID_ARRAY_INDEX" : {
     "message" : [
-      "The index <indexValue> is out of bounds. The array has <arraySize> elements. Use the SQL function `get()` to tolerate accessing element at invalid index and return NULL instead."
+      "The index <indexValue> is out of bounds. The array has <arraySize> elements. To read an element that may not exist, use the SQL function `get()`, which returns NULL for an invalid index."
     ],
     "sqlState" : "22003"
   },
@@ -5015,6 +5026,12 @@
       }
     },
     "sqlState" : "22007"
+  },
+  "INVALID_DEFAULT_ASSIGNMENT_TARGET" : {
+    "message" : [
+      "DEFAULT can only be assigned to a whole column or variable, but <target> names a part of one."
+    ],
+    "sqlState" : "42608"
   },
   "INVALID_DEFAULT_VALUE" : {
     "message" : [
@@ -6802,6 +6819,12 @@
     ],
     "sqlState" : "42000"
   },
+  "INVALID_UNSET_ASSIGNMENT_TARGET" : {
+    "message" : [
+      "UNSET can only be assigned to a key of a MAP, but <target> does not name one."
+    ],
+    "sqlState" : "42608"
+  },
   "INVALID_URL" : {
     "message" : [
       "The url is invalid: <url>. Use `try_parse_url` to tolerate invalid URL and return NULL instead."
@@ -7990,6 +8013,12 @@
     ],
     "sqlState" : "42000"
   },
+  "NULL_ARRAY_INDEX" : {
+    "message" : [
+      "Cannot assign to an element of <arrayTarget> because the index is NULL."
+    ],
+    "sqlState" : "22004"
+  },
   "NULL_DATA_SOURCE_OPTION" : {
     "message" : [
       "Data source read/write option <option> cannot have null value."
@@ -8103,6 +8132,12 @@
       "ORDER BY position <index> is not in select list (valid range is [1, <size>])."
     ],
     "sqlState" : "42805"
+  },
+  "OVERLAPPING_ASSIGNMENTS" : {
+    "message" : [
+      "The assignment targets <target1> and <target2> overlap. A statement cannot assign to a value and to a part of it, or to two subscripts of one container when one of them is not a constant."
+    ],
+    "sqlState" : "42701"
   },
   "PARQUET_AGGREGATE_PUSH_DOWN_UNSUPPORTED" : {
     "message" : [
@@ -10522,6 +10557,13 @@
     ],
     "sqlState" : "42883"
   },
+  "UNSET_PLACEMENT_INVALID" : {
+    "message" : [
+      "The UNSET keyword in a MERGE, UPDATE, or SET VARIABLE command must be the whole value that is assigned to a target. It cannot be a part of an expression or an item in the select list or the VALUES clause of a query.",
+      "For example: `UPDATE t SET m['a'] = UNSET` is allowed, but `UPDATE t SET m['a'] = coalesce(UNSET, 1)` is not allowed."
+    ],
+    "sqlState" : "42608"
+  },
   "UNSUPPORTED_ADD_FILE" : {
     "message" : [
       "Don't support add file."
@@ -10867,6 +10909,16 @@
       "ASOF_JOIN" : {
         "message" : [
           "SQL ASOF JOIN syntax. Set <config> to true to enable it."
+        ]
+      },
+      "ASSIGNMENT_TARGET" : {
+        "message" : [
+          "The assignment to <target>, because it changes a part of a column or variable or uses UNSET. Assign a new value to the whole column or variable instead."
+        ]
+      },
+      "ASSIGNMENT_TARGET_WITH_SCHEMA_EVOLUTION" : {
+        "message" : [
+          "The assignment to <target> in MERGE WITH SCHEMA EVOLUTION. Only columns and struct fields that are written with dots, as in `col.field`, can be assigned there. Remove WITH SCHEMA EVOLUTION, or assign a new value to the whole column instead."
         ]
       },
       "BIN_BY" : {
@@ -11836,6 +11888,11 @@
       "AGGREGATE_FUNCTION_MIXED_OUTER_LOCAL_REFERENCES" : {
         "message" : [
           "Found an aggregate function in a correlated predicate that has both outer and local references, which is not supported: <function>."
+        ]
+      },
+      "ASSIGNMENT_TARGET" : {
+        "message" : [
+          "Subquery expressions are not supported in the subscripts of the assignment target <target>."
         ]
       },
       "CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE" : {

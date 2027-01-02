@@ -84,7 +84,7 @@ class LateralColumnAliasRegistryImpl extends LateralColumnAliasRegistry with SQL
    * [[currentDependencyLevel]] is [[None]] on entry) initialize the dependency level; nested
    * aliases share the outer value so that [[getAttribute]] accumulates the correct maximum
    * dependency level. On exit, only top-level aliases reset and register the resolved alias for
-   * later LCA resolution.
+   * later LCA resolution, unless it is an [[AliasKind.AssignedValue]].
    */
   def withNewLcaScope[T <: NamedExpression](
       aliasKind: AliasKind = AliasKind.Explicit)(body: => T): T = {
@@ -97,7 +97,7 @@ class LateralColumnAliasRegistryImpl extends LateralColumnAliasRegistry with SQL
     try {
       val resolvedExpression = body
       resolvedExpression match {
-        case resolvedAlias: Alias if isTopLevelAlias =>
+        case resolvedAlias: Alias if isTopLevelAlias && aliasKind != AliasKind.AssignedValue =>
           registerAlias(alias = resolvedAlias, aliasKind = aliasKind)
         case _ =>
       }

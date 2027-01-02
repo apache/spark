@@ -51,9 +51,8 @@ class VariableResolution(
    * Search-path entries to report in `UNRESOLVED_VARIABLE` for DML lookups (`SET VAR`,
    * `FETCH ... INTO`). The full SQL path is reported regardless of how the name was
    * qualified, matching the convention used by `TABLE_OR_VIEW_NOT_FOUND` and
-   * `UNRESOLVED_ROUTINE`. Keeping the rendering qualification-independent also avoids
-   * re-shaping the error if Spark ever grows struct-field assignment, where 2-part forms
-   * become genuinely ambiguous.
+   * `UNRESOLVED_ROUTINE`. The rendering does not depend on the qualification, because the
+   * parts of a name can also be the fields of a variable, as in `SET VAR s.f = 1`.
    *
    * DDL paths (`DECLARE` / `DROP` name validation in
    * [[org.apache.spark.sql.catalyst.analysis.ResolveCatalogs]]) do not consult the SQL path
@@ -164,6 +163,20 @@ class VariableResolution(
       .orElse(lookupSuppliedLocal(nameParts, namePartsCaseAdjusted))
       .orElse(lookupUnqualifiedSuppliedLocal(nameParts, namePartsCaseAdjusted))
       .orElse(lookupSession(nameParts, namePartsCaseAdjusted))
+  }
+
+  /**
+   * Looks up the variable that a name starts with, where the rest of the name are fields of the
+   * variable. Like [[resolveMultipartName]], it prefers the longest name of a variable.
+   *
+   * @return the variable and the names of the fields.
+   */
+  def lookupVariableAndFields(nameParts: Seq[String]): Option[(VariableReference, Seq[String])] = {
+    // The name of a variable has at most 3 parts.
+    math.min(nameParts.length, 3).to(1, -1).iterator
+      .map(nameParts.splitAt)
+      .flatMap { case (name, fields) => lookupVariable(name).map(_ -> fields) }
+      .nextOption()
   }
 
   // If variable name is qualified with session.<varName> treat it as a session variable.

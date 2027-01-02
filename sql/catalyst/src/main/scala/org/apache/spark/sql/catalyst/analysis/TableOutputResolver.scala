@@ -54,7 +54,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
   }
 
   def resolveVariableOutputColumns(
-      expected: Seq[VariableReference],
+      expected: Seq[Expression],
       query: LogicalPlan,
       conf: SQLConf): LogicalPlan =
     resolveVariableOutputColumns(
@@ -68,11 +68,12 @@ object TableOutputResolver extends SQLConfHelper with Logging {
    * Resolves variable output against explicitly supplied attributes, avoiding recursive
    * [[LogicalPlan.output]] access.
    *
+   * @param expected The assignment targets, which are variables or parts of variables.
    * @param outputColumns The resolved output attributes of `query`, in output order.
    * @param newAlias Factory for aliases wrapping assignment casts.
    */
   def resolveVariableOutputColumns(
-      expected: Seq[VariableReference],
+      expected: Seq[Expression],
       query: LogicalPlan,
       conf: SQLConf,
       outputColumns: Seq[Attribute],
@@ -86,15 +87,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     }
 
     val resolved: Seq[NamedExpression] = {
-      outputColumns.zip(expected).map { case (inputColumn, expectedVariable) =>
-        val target = expectedVariable.dataType
+      outputColumns.zip(expected).map { case (inputColumn, expectedTarget) =>
+        val target = expectedTarget.dataType
         val sameType = DataTypeUtils.sameType(inputColumn.dataType, target)
         if (sameType && DataType.equalsIgnoreNameAndCompatibleNullability(
             inputColumn.dataType, target)) {
           inputColumn
         } else {
-          val name = expectedVariable.identifier.name
-          val value = AssertNestedNotNull.assign(target, Seq(name)) { nullableTarget =>
+          val path = AssignedPath.names(expectedTarget)
+          val value = AssertNestedNotNull.assign(target, path) { nullableTarget =>
             if (sameType) {
               // Only the check for NULL is needed.
               inputColumn
@@ -108,7 +109,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
               Cast.tagAssignment(cast, Cast.BY_VARIABLE_ASSIGNMENT, conf)
             }
           }
-          newAlias(value, name)
+          newAlias(value, path.last)
         }
       }
     }

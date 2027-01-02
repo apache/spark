@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.{
   SQLConfHelper
 }
 import org.apache.spark.sql.catalyst.analysis.{
+  AssignmentSubscriptStep,
   ExpressionWithUnresolvedIdentifier,
   FakeLocalCatalog,
   FakeSystemCatalog,
@@ -41,6 +42,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   Star,
   TableFunctionRegistry,
   UnresolvedAlias,
+  UnresolvedAssignmentTarget,
   UnresolvedAttribute,
   UnresolvedDataFrameStar,
   UnresolvedExtractValue,
@@ -884,6 +886,10 @@ class ResolverGuard(
               Some("SET VARIABLE with an unsupported target catalog")
           }
         }
+    case assignmentTarget: UnresolvedAssignmentTarget =>
+      checkExpressions(assignmentTarget.steps.collect {
+        case subscriptStep: AssignmentSubscriptStep => subscriptStep.child
+      })
     case _ =>
       None
   }

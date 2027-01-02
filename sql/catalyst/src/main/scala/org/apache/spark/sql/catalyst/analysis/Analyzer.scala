@@ -2051,7 +2051,12 @@ class Analyzer(
 
       // Special case for Project as it supports lateral column alias.
       case p: Project =>
-        val resolvedBasic = p.projectList.map(resolveExpressionByPlanChildren(_, p))
+        val resolvedBasic = p.projectList.map {
+          // The values in SET VAR cannot reference the output of a generator in another value.
+          case value if AssignmentTargetResolution.isAssignedValue(value) =>
+            resolveExpressionByPlanChildren(value, Project(Nil, OneRowRelation()))
+          case other => resolveExpressionByPlanChildren(other, p)
+        }
         // Lateral column alias has higher priority than outer reference.
         val resolvedWithLCA = resolveLateralColumnAlias(resolvedBasic)
         val resolvedFinal = resolveSelectListColsLastResort(resolvedWithLCA)
@@ -2109,7 +2114,8 @@ class Analyzer(
                 UpdateAction(
                   resolvedUpdateCondition,
                   // The update value can access columns from both target and source tables.
-                  resolveAssignments(assignments, m, MergeResolvePolicy.BOTH, throws),
+                  resolveUpdateAssignments(
+                    assignments, m, MergeResolvePolicy.BOTH, throws, fromStar),
                   fromStar)
               case UpdateStarAction(updateCondition) =>
                 // Expand star to top level source columns.  If source has less columns than target,
@@ -2185,7 +2191,8 @@ class Analyzer(
                 UpdateAction(
                   resolvedUpdateCondition,
                   // The update value can access columns from the target table only.
-                  resolveAssignments(assignments, m, MergeResolvePolicy.TARGET, throws),
+                  resolveUpdateAssignments(
+                    assignments, m, MergeResolvePolicy.TARGET, throws, fromStar),
                   fromStar)
               case o => o
             }
@@ -2270,25 +2277,76 @@ class Analyzer(
       val BOTH, SOURCE, TARGET = Value
     }
 
+    /**
+     * Resolves the assignments of an UPDATE action. The keys are resolved and checked before the
+     * values if they can name parts of columns. With schema evolution, a key can stay unresolved
+     * until its field is added, so the other keys are checked before the target table is changed.
+     */
+    private def resolveUpdateAssignments(
+        assignments: Seq[Assignment],
+        mergeInto: MergeIntoTable,
+        resolvePolicy: MergeResolvePolicy.Value,
+        throws: Boolean,
+        fromStar: Boolean): Seq[Assignment] = {
+      if (fromStar || !AssignmentTargetResolution.enabled) {
+        resolveAssignments(assignments, mergeInto, resolvePolicy, throws)
+      } else {
+        val withKeys = assignments.map { assignment =>
+          val withKey = AssignmentTargetResolution.resolveKey(
+            assignment, mergeInto.withSchemaEvolution) {
+            resolveMergeExpr(_, Project(Nil, mergeInto.targetTable), throws)
+          } { subscript =>
+            val scope = valueScope(mergeInto, resolvePolicy)
+            val resolved = resolveExpressionByPlanChildren(
+              subscript, scope, includeLastResort = true, throws = throws)
+            if (throws) checkResolvedMergeExpr(resolved, scope)
+            resolved
+          }
+          // Schema evolution adds a column only if a column of the source is assigned to it.
+          if (throws || assignment.value.isInstanceOf[UnsetAssignmentValue]) {
+            AssignmentTargetResolution.checkColumnFound(withKey.key, mergeInto.targetTable.output)
+          }
+          withKey
+        }
+        val resolved = resolveAssignments(
+          withKeys, mergeInto, resolvePolicy, throws, areKeysChecked = true)
+        AssignmentTargetResolution.checkOverlappingKeys(resolved)
+        resolved
+      }
+    }
+
+    private def valueScope(
+        mergeInto: MergeIntoTable, resolvePolicy: MergeResolvePolicy.Value): LogicalPlan = {
+      resolvePolicy match {
+        case MergeResolvePolicy.BOTH => mergeInto
+        case MergeResolvePolicy.SOURCE => Project(Nil, mergeInto.sourceTable)
+        case MergeResolvePolicy.TARGET => Project(Nil, mergeInto.targetTable)
+      }
+    }
+
     def resolveAssignments(
         assignments: Seq[Assignment],
         mergeInto: MergeIntoTable,
         resolvePolicy: MergeResolvePolicy.Value,
-        throws: Boolean): Seq[Assignment] = {
+        throws: Boolean,
+        areKeysChecked: Boolean = false): Seq[Assignment] = {
       assignments.map { assign =>
         val resolvedKey = assign.key match {
-          case c if !c.resolved =>
+          case c if !c.resolved && !areKeysChecked =>
             resolveMergeExpr(c, Project(Nil, mergeInto.targetTable), throws)
           case o => o
         }
         val resolvedValue = assign.value match {
           case c if !c.resolved =>
-            val resolvePlan = resolvePolicy match {
-              case MergeResolvePolicy.BOTH => mergeInto
-              case MergeResolvePolicy.SOURCE => Project(Nil, mergeInto.sourceTable)
-              case MergeResolvePolicy.TARGET => Project(Nil, mergeInto.targetTable)
-            }
+            val resolvePlan = valueScope(mergeInto, resolvePolicy)
             val resolvedExpr = resolveExprInAssignment(c, resolvePlan)
+            if (areKeysChecked && AssignmentTargetResolution.isFound(resolvedKey)) {
+              AssignmentTargetResolution.checkAssignedKeyword(
+                assign,
+                resolvedExpr,
+                QueryCompilationErrors
+                  .defaultReferencesNotAllowedInComplexExpressionsInMergeInsertsOrUpdates())
+            }
             val withDefaultResolved = if (conf.enableDefaultColumns) {
               resolveColumnDefaultInAssignmentValue(
                 resolvedKey,
@@ -2302,9 +2360,19 @@ class Analyzer(
               checkResolvedMergeExpr(withDefaultResolved, resolvePlan)
             }
             withDefaultResolved
-          case o => o
+          case o =>
+            if (areKeysChecked && AssignmentTargetResolution.isFound(resolvedKey)) {
+              AssignmentTargetResolution.checkAssignedKeyword(
+                assign,
+                o,
+                QueryCompilationErrors
+                  .defaultReferencesNotAllowedInComplexExpressionsInMergeInsertsOrUpdates())
+            }
+            o
         }
-        Assignment(resolvedKey, resolvedValue)
+        val resolved = Assignment(resolvedKey, resolvedValue)
+        resolved.copyTagsFrom(assign)
+        if (areKeysChecked) AssignmentTargetResolution.replaceUnset(resolved) else resolved
       }
     }
 

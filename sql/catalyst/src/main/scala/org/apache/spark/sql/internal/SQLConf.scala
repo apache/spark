@@ -1027,6 +1027,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val ASSIGNMENT_TARGETS_ENABLED =
+    buildConf("spark.sql.assignmentTargets.enabled")
+      .internal()
+      .doc("When true, SET VARIABLE can assign to struct fields, such as s.f, the targets of SET " +
+        "VARIABLE, UPDATE and MERGE assignments can have subscripts, such as s['f'], arr[0] or " +
+        "m['k'], and the keyword UNSET can be assigned to a map value to remove its key. A " +
+        "column or variable that is named unset must then be written in backquotes where its " +
+        "value is assigned.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(false)
+
   val OBJECT_TYPE_ENABLED =
     buildConf("spark.sql.objectType.enabled")
       .internal()
