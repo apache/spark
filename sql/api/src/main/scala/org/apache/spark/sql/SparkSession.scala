@@ -354,10 +354,16 @@ abstract class SparkSession extends Serializable with Closeable {
    *   val df = spark.getOrCreateDataFrame(path, () => expensiveTransform(src))
    * }}}
    *
+   * A scheduled pipeline can keep its runs apart by including a run identifier in `path`, for
+   * example the run id from an orchestrator such as Apache Airflow:
+   *
+   * {{{
+   *   val df = spark.getOrCreateDataFrame(s"/data/stage1/$runId", () => expensiveTransform(src))
+   * }}}
+   *
    * Completeness is tracked with a marker file written under `path` once the data is stored, so a
    * path left behind by an interrupted write is recomputed rather than read back as if it were
-   * finished. The caller supplies `path`, so a scheduled pipeline can keep its runs apart by
-   * including a run identifier in it.
+   * finished.
    *
    * @note
    *   this is only supported in Classic.
