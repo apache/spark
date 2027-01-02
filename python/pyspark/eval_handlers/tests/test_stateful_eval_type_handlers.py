@@ -32,7 +32,16 @@ from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueEr
 from pyspark.eval_handlers._base import get_eval_type_handler
 from pyspark.eval_handlers._typing import UDF
 from pyspark.serializers import CPickleSerializer
-from pyspark.sql.types import LongType, Row, StructField, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    IntegerType,
+    LongType,
+    MapType,
+    Row,
+    StringType,
+    StructField,
+    StructType,
+)
 from pyspark.testing.utils import (
     PySparkBaseTestCase,
     have_pandas,
@@ -137,6 +146,24 @@ class TransformWithStateHandlerTestCase(PySparkBaseTestCase):
     def _output_rows(batches):
         """The rows of the ``_0`` struct column wrapping each output batch."""
         return [row for b in batches for row in b.column(0).to_pylist()]
+
+
+class StatefulEvalConfTests(PySparkBaseTestCase):
+    def test_preserves_case_in_state_schemas(self):
+        schema = StructType().add("SeenItems", ArrayType(StringType(), False))
+        schema.add("ItemCounts", MapType(StringType(), StringType(), False))
+        for key in ("state_value_schema", "grouping_key_schema"):
+            with self.subTest(key=key):
+                conf = EvalConf({key: schema.json()})
+                self.assertEqual(getattr(conf, key), schema)
+
+    def test_nested_state_dict_preserves_mixed_case_field_values(self):
+        nested = StructType().add("Name", IntegerType()).add("b", IntegerType())
+        schema = StructType().add("st", nested)
+        worker_schema = EvalConf({"state_value_schema": schema.json()}).state_value_schema
+        assert worker_schema is not None
+        stored = worker_schema.toInternal(({"Name": 7, "b": 2},))
+        self.assertEqual(schema.fromInternal(stored).st, Row(Name=7, b=2))
 
 
 @unittest.skipIf(not (have_pandas and have_pyarrow), _missing_message)
