@@ -73,6 +73,9 @@ class BlockManagerMaster(
    * Register the BlockManager's id with the driver. The input BlockManagerId does not contain
    * topology information. This information is obtained from the master and we respond with an
    * updated BlockManagerId fleshed out with this information.
+   *
+   * `shuffleServerId` is the external shuffle service endpoint the BlockManager registered with,
+   * if any, so that the driver can address that shuffle service on behalf of the executor.
    */
   def registerBlockManager(
       id: BlockManagerId,
@@ -80,7 +83,8 @@ class BlockManagerMaster(
       maxOnHeapMemSize: Long,
       maxOffHeapMemSize: Long,
       storageEndpoint: RpcEndpointRef,
-      isReRegister: Boolean = false): BlockManagerId = {
+      isReRegister: Boolean = false,
+      shuffleServerId: Option[BlockManagerId] = None): BlockManagerId = {
     logInfo(log"Registering BlockManager ${MDC(BLOCK_MANAGER_ID, id)}")
     val updatedId = driverEndpoint.askSync[BlockManagerId](
       RegisterBlockManager(
@@ -89,7 +93,8 @@ class BlockManagerMaster(
         maxOnHeapMemSize,
         maxOffHeapMemSize,
         storageEndpoint,
-        isReRegister
+        isReRegister,
+        shuffleServerId
       )
     )
     if (updatedId.executorId == BlockManagerId.INVALID_EXECUTOR_ID) {

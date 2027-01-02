@@ -73,6 +73,11 @@ class BlockManagerMasterEndpoint(
   // Mapping from executor ID to block manager ID.
   private val blockManagerIdByExecutor = new mutable.HashMap[String, BlockManagerId]
 
+  // Mapping from executor ID to the external shuffle service id of that executor: the shuffle
+  // service endpoint the executor registered with, keeping the executor's ID. Only maintained for
+  // registered executors, like blockManagerIdByExecutor.
+  private val shuffleServiceIdByExecutor = new mutable.HashMap[String, BlockManagerId]
+
   // Set of block managers which are decommissioning
   private val decommissioningBlockManagerSet = new mutable.HashSet[BlockManagerId]
 
@@ -147,9 +152,10 @@ class BlockManagerMasterEndpoint(
 
   override def receiveAndReply(context: RpcCallContext): PartialFunction[Any, Unit] = {
     case RegisterBlockManager(
-      id, localDirs, maxOnHeapMemSize, maxOffHeapMemSize, endpoint, isReRegister) =>
-      context.reply(
-        register(id, localDirs, maxOnHeapMemSize, maxOffHeapMemSize, endpoint, isReRegister))
+      id, localDirs, maxOnHeapMemSize, maxOffHeapMemSize, endpoint, isReRegister,
+      shuffleServerId) =>
+      context.reply(register(id, localDirs, maxOnHeapMemSize, maxOffHeapMemSize, endpoint,
+        isReRegister, shuffleServerId))
 
     case _updateBlockInfo @
         UpdateBlockInfo(blockManagerId, blockId, storageLevel, deserializedSize, size, checksum) =>
@@ -386,7 +392,7 @@ class BlockManagerMasterEndpoint(
         invisibleRDDBlocks.remove(blockId)
       }
 
-      val (bmIdsExtShuffle, bmIdsExecutor) = bms.partition(_.port == externalShuffleServicePort)
+      val (bmIdsExtShuffle, bmIdsExecutor) = bms.partition(isExternalShuffleServiceId)
       val liveExecutorsForBlock = bmIdsExecutor.map(_.executorId).toSet
       bmIdsExtShuffle.foreach { bmIdForShuffleService =>
         // if the original executor is already released then delete this disk block via
@@ -532,6 +538,7 @@ class BlockManagerMasterEndpoint(
 
     // Remove the block manager from blockManagerIdByExecutor.
     blockManagerIdByExecutor -= blockManagerId.executorId
+    shuffleServiceIdByExecutor -= blockManagerId.executorId
     decommissioningBlockManagerSet.remove(blockManagerId)
 
     // Remove it from blockManagerInfo and remove all the blocks.
@@ -710,8 +717,19 @@ class BlockManagerMasterEndpoint(
   private def externalShuffleServiceIdOnHost(blockManagerId: BlockManagerId): BlockManagerId = {
     // we need to keep the executor ID of the original executor to let the shuffle service know
     // which local directories should be used to look for the file
-    BlockManagerId(blockManagerId.executorId, blockManagerId.host, externalShuffleServicePort)
+    // Use the shuffle service endpoint the executor reported at registration, if any.
+    shuffleServiceIdByExecutor.getOrElse(blockManagerId.executorId,
+      BlockManagerId(blockManagerId.executorId, blockManagerId.host, externalShuffleServicePort))
   }
+
+  /**
+   * Whether the given location is an external shuffle service rather than a block manager. Only
+   * disk persisted RDD blocks are tracked at shuffle service locations, and only when
+   * spark.shuffle.service.fetch.rdd.enabled is set; these shuffle services are exactly the keys of
+   * blockStatusByShuffleService.
+   */
+  private def isExternalShuffleServiceId(bmId: BlockManagerId): Boolean =
+    blockStatusByShuffleService.contains(bmId)
 
   /**
    * Returns the BlockManagerId with topology information populated, if available.
@@ -722,7 +740,8 @@ class BlockManagerMasterEndpoint(
       maxOnHeapMemSize: Long,
       maxOffHeapMemSize: Long,
       storageEndpoint: RpcEndpointRef,
-      isReRegister: Boolean): BlockManagerId = {
+      isReRegister: Boolean,
+      shuffleServerId: Option[BlockManagerId]): BlockManagerId = {
     // the dummy id is not expected to contain the topology information.
     // we get that info here and respond back with a more fleshed out block manager id
     val id = BlockManagerId(
@@ -753,6 +772,15 @@ class BlockManagerMasterEndpoint(
         log"${MDC(BLOCK_MANAGER_ID, id)}")
 
       blockManagerIdByExecutor(id.executorId) = id
+      // The shuffle service id is built from the reported endpoint rather than used as is, so
+      // that it always carries the executor ID and no topology information.
+      shuffleServerId match {
+        case Some(ssId) =>
+          shuffleServiceIdByExecutor(id.executorId) =
+            BlockManagerId(id.executorId, ssId.host, ssId.port)
+        case None =>
+          shuffleServiceIdByExecutor -= id.executorId
+      }
 
       val externalShuffleServiceBlockStatus =
         if (externalShuffleServiceRddFetchEnabled) {
@@ -1001,7 +1029,7 @@ class BlockManagerMasterEndpoint(
         Some(s"$blockId is present but not sealed")
       } else if (locations.exists(bm =>
           // Skip the external-shuffle-service pseudo-replica: it has no checksum entry of its own.
-          bm.port != externalShuffleServicePort &&
+          !isExternalShuffleServiceId(bm) &&
             !perReplica.get(bm).contains(sealedValue.get))) {
         Some(s"$blockId sealed to ${sealedValue.get} but the directory tracks a replica whose " +
           s"checksum differs: locations=$locations checksums=$perReplica")
@@ -1025,10 +1053,10 @@ class BlockManagerMasterEndpoint(
         // try to find the block in the external shuffle service preferring the one running on
         // the same host. This search includes blocks stored on already killed executors as well.
         val hostLocalLocations = allLocations.find { bmId =>
-          bmId.host == requesterHost && bmId.port == externalShuffleServicePort
+          bmId.host == requesterHost && isExternalShuffleServiceId(bmId)
         }
         val location = hostLocalLocations
-          .orElse(allLocations.find(_.port == externalShuffleServicePort))
+          .orElse(allLocations.find(isExternalShuffleServiceId))
         location
           .flatMap(blockStatusByShuffleService.get(_).flatMap(_.get(blockId)))
           .zip(location)
