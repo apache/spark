@@ -1282,6 +1282,24 @@ class SparkConnectBasicTests(SparkConnectSQLTestCase):
             },
         )
 
+    def test_explain_codegen_and_formatted_modes(self):
+        df = self.connect.range(10).filter("id > 5")
+
+        with self.connect_conf(
+            {"spark.sql.codegen.wholeStage": "true", "spark.sql.codegen.factoryMode": "FALLBACK"}
+        ):
+            with io.StringIO() as buf, redirect_stdout(buf):
+                df.explain(mode="codegen")
+                codegen_str = buf.getvalue()
+        self.assertIn("WholeStageCodegen subtree", codegen_str)
+        self.assertIn("Generated code:", codegen_str)
+
+        with io.StringIO() as buf, redirect_stdout(buf):
+            df.explain(mode="formatted")
+            formatted_str = buf.getvalue()
+        self.assertIn("== Physical Plan ==", formatted_str)
+        self.assertIn("(1) Range", formatted_str)
+
     def test_count(self) -> None:
         # SPARK-41308: test count() API.
         self.assertEqual(
@@ -1472,6 +1490,7 @@ class SparkConnectBasicTests(SparkConnectSQLTestCase):
     def test_df_caache(self):
         df = self.connect.range(10)
         df.cache()
+        self.addCleanup(df.unpersist)
         self.assert_eq(10, df.count())
         self.assertTrue(df.is_cached)
 
