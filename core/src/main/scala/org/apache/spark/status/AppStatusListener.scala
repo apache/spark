@@ -1121,11 +1121,13 @@ private[spark] class AppStatusListener(
     // Whether values are being added to or removed from the existing accounting. A removed
     // block is reported with replication 0, which makes its storage level invalid but keeps
     // its memory and disk flags.
+    // Before SPARK-29319 was fixed by adding delta values to events, this logic may incorrectly
+    // compute delta values.
     val storageLevel = event.blockUpdatedInfo.storageLevel
-    val diskDelta = event.blockUpdatedInfo.diskSize *
-      (if (storageLevel.isValid && storageLevel.useDisk) 1 else -1)
-    val memoryDelta = event.blockUpdatedInfo.memSize *
-      (if (storageLevel.isValid && storageLevel.useMemory) 1 else -1)
+    val diskDelta = event.blockUpdatedInfo.diskDelta.getOrElse(event.blockUpdatedInfo.diskSize *
+      (if (storageLevel.isValid && storageLevel.useDisk) 1 else -1))
+    val memoryDelta = event.blockUpdatedInfo.memDelta.getOrElse(event.blockUpdatedInfo.memSize *
+      (if (storageLevel.isValid && storageLevel.useMemory) 1 else -1))
 
     // We need information about the executor to update some memory accounting values in the
     // RDD info, so read that beforehand.
@@ -1256,10 +1258,12 @@ private[spark] class AppStatusListener(
       // Whether values are being added to or removed from the existing accounting. A removed
       // block is reported with replication 0, which makes its storage level invalid but keeps
       // its memory and disk flags.
-      val diskDelta = event.blockUpdatedInfo.diskSize *
-        (if (storageLevel.isValid && storageLevel.useDisk) 1 else -1)
-      val memoryDelta = event.blockUpdatedInfo.memSize *
-        (if (storageLevel.isValid && storageLevel.useMemory) 1 else -1)
+      // Before SPARK-29319 was fixed by adding delta values to events, this logic may incorrectly
+      // compute delta values.
+      val diskDelta = event.blockUpdatedInfo.diskDelta.getOrElse(event.blockUpdatedInfo.diskSize *
+        (if (storageLevel.isValid && storageLevel.useDisk) 1 else -1))
+      val memoryDelta = event.blockUpdatedInfo.memDelta.getOrElse(event.blockUpdatedInfo.memSize *
+        (if (storageLevel.isValid && storageLevel.useMemory) 1 else -1))
 
       updateExecutorMemoryDiskInfo(exec, storageLevel, memoryDelta, diskDelta)
       maybeUpdate(exec, now)

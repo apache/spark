@@ -826,6 +826,10 @@ private[spark] object JsonProtocol extends JsonUtils {
     storageLevelToJson(blockUpdatedInfo.storageLevel, g)
     g.writeNumberField("Memory Size", blockUpdatedInfo.memSize)
     g.writeNumberField("Disk Size", blockUpdatedInfo.diskSize)
+    // Delta values are written so that the HistoryServer through the AppStatusListener is able to
+    // compute aggregated storage usage without needing to track each block state.
+    blockUpdatedInfo.memDelta.foreach(g.writeNumberField("Memory Size Delta", _))
+    blockUpdatedInfo.diskDelta.foreach(g.writeNumberField("Disk Size Delta", _))
     g.writeEndObject()
   }
 
@@ -1614,7 +1618,10 @@ private[spark] object JsonProtocol extends JsonUtils {
     val storageLevel = storageLevelFromJson(json.get("Storage Level"))
     val memorySize = json.get("Memory Size").extractLong
     val diskSize = json.get("Disk Size").extractLong
-    BlockUpdatedInfo(blockManagerId, blockId, storageLevel, memorySize, diskSize)
+    val memoryDelta = jsonOption(json.get("Memory Size Delta")).map(_.extractLong)
+    val diskDelta = jsonOption(json.get("Disk Size Delta")).map(_.extractLong)
+    BlockUpdatedInfo(blockManagerId, blockId, storageLevel, memorySize, diskSize, memoryDelta,
+      diskDelta)
   }
 
   def resourcesMapFromJson(json: JsonNode): Map[String, ResourceInformation] = {

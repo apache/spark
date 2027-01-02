@@ -35,7 +35,9 @@ import scala.reflect.classTag
 
 import com.esotericsoftware.kryo.KryoException
 import org.mockito.{ArgumentCaptor, ArgumentMatchers => mc}
+import org.mockito.ArgumentMatchers.any
 import org.mockito.Mockito.{atLeastOnce, doAnswer, mock, never, spy, times, verify, when}
+import org.scalactic.source.Position
 import org.scalatest.PrivateMethodTester
 import org.scalatest.concurrent.{Signaler, ThreadSignaler, TimeLimits}
 import org.scalatest.concurrent.Eventually._
@@ -1587,18 +1589,67 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(!store.diskStore.contains("list4"), "list4 was in disk store")
     assert(!store.diskStore.contains("list5"), "list5 was in disk store")
 
-    // remove block - list2 should be removed from disk
+    // SPARK-29319: 2 updated blocks - list3 is kicked out of memory while list2 is brought back
+    // from disk
     val updatedBlocks6 = getUpdatedBlocks {
+      store.getLocalValues("list2").foreach(_.data.toArray)
+    }
+    assert(updatedBlocks6.size === 2)
+    updatedBlocks6.foreach { case (id, status) =>
+      id match {
+        case TestBlockId("list2") => assert(status.storageLevel === StorageLevel.MEMORY_AND_DISK)
+        case TestBlockId("list3") => assert(status.storageLevel === StorageLevel.NONE)
+        case _ => fail("Updated block is neither list2 nor list3")
+      }
+    }
+    assert(store.diskStore.contains("list2"), "list2 was not in disk store")
+    assert(store.memoryStore.contains("list2"), "list2 was not in memory store")
+    assert(!store.memoryStore.contains("list3"), "list3 was in memory store")
+
+    // remove block - list2 should be removed from disk and memory.
+    val updatedBlocks7 = getUpdatedBlocks {
       store.removeBlock(
         "list2", tellMaster = true)
     }
-    assert(updatedBlocks6.size === 1)
-    assert(updatedBlocks6.head._1 === TestBlockId("list2"))
-    assert(updatedBlocks6.head._2.storageLevel == StorageLevel.NONE)
+    assert(updatedBlocks7.size === 1)
+    assert(updatedBlocks7.head._1 === TestBlockId("list2"))
+    assert(updatedBlocks7.head._2.storageLevel == StorageLevel.NONE)
     assert(!store.diskStore.contains("list2"), "list2 was in disk store")
+    assert(!store.memoryStore.contains("list2"), "list2 was in memory store")
+
+    // SPARK-29319: MEMORY_AND_DISK_SER must report status also. list6 is stored in memory, kicked
+    // out after loading list8, and brought back into memory from disk
+    store.putIterator(
+      "list6", list.iterator, StorageLevel.MEMORY_AND_DISK_SER)
+    store.putIterator(
+      "list7", list.iterator, StorageLevel.MEMORY_ONLY)
+    store.putIterator(
+      "list8", list.iterator, StorageLevel.MEMORY_ONLY)
+    val updatedBlocks8 = getUpdatedBlocks {
+      store.getLocalValues("list6").foreach(_.data.toArray)
+    }
+    assert(updatedBlocks8.size === 2)
+    updatedBlocks8.foreach { case (id, status) =>
+      id match {
+        case TestBlockId("list6") =>
+          assert(status.storageLevel === StorageLevel.MEMORY_AND_DISK_SER)
+        case TestBlockId("list7") =>
+          assert(status.storageLevel === StorageLevel.NONE)
+        case _ =>
+          fail("Updated block is neither list6 nor list7")
+      }
+    }
   }
 
   test("query block statuses") {
+    def checkBlockStatus(statuses: Map[BlockManagerId, BlockStatus])
+                        (fn: BlockStatus => Unit)
+                        (implicit pos: Position): Unit = {
+      assert(statuses.size === 1)
+      val status = statuses.head._2
+      fn(status)
+    }
+
     val store = makeBlockManager(12000)
     val list = List.fill(2)(new Array[Byte](2000))
 
@@ -1641,6 +1692,64 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(store.master.getBlockStatus("list4", askStorageEndpoints = true).size === 0)
     assert(store.master.getBlockStatus("list5", askStorageEndpoints = true).size === 1)
     assert(store.master.getBlockStatus("list6", askStorageEndpoints = true).size === 1)
+
+    // SPARK-29319: bring values into memory from disk and ensure block storage size is reported.
+
+    // Put serialized blocks in memory aiming eviction to disk.
+    store.putIterator(
+      "list7", list.iterator, StorageLevel.MEMORY_AND_DISK_SER, tellMaster = true)
+    store.putIterator(
+      "list8", list.iterator, StorageLevel.MEMORY_AND_DISK_SER, tellMaster = false)
+
+    // StorageLevel.MEMORY_AND_DISK and tellMaster = true.
+    checkBlockStatus(store.master.getBlockStatus("list2", askStorageEndpoints = false)) { status =>
+      assert(status.memSize === 0L)
+      assert(status.diskSize > 0L)
+    }
+    store.getLocalValues("list2").foreach(_.data.toArray)
+    assert(store.master.getLocations("list2").size === 1)
+    checkBlockStatus(store.master.getBlockStatus("list2", askStorageEndpoints = false)) { status =>
+      assert(status.memSize > 0L)
+      assert(status.diskSize > 0L)
+    }
+
+    // StorageLevel.MEMORY_AND_DISK and tellMaster = false.
+    checkBlockStatus(store.master.getBlockStatus("list5", askStorageEndpoints = true)) { status =>
+      assert(status.memSize === 0L)
+      assert(status.diskSize > 0L)
+    }
+    store.getLocalValues("list5").foreach(_.data.toArray)
+    assert(store.master.getLocations("list5").size === 0)
+    assert(store.master.getBlockStatus("list5", askStorageEndpoints = false).size === 0)
+    checkBlockStatus(store.master.getBlockStatus("list5", askStorageEndpoints = true)) { status =>
+      assert(status.memSize > 0L)
+      assert(status.diskSize > 0L)
+    }
+
+    // StorageLevel.MEMORY_AND_DISK_SER and tellMaster = true.
+    checkBlockStatus(store.master.getBlockStatus("list7", askStorageEndpoints = false)) { status =>
+      assert(status.memSize === 0L)
+      assert(status.diskSize > 0L)
+    }
+    store.getLocalValues("list7").foreach(_.data.toArray)
+    assert(store.master.getLocations("list7").size === 1)
+    checkBlockStatus(store.master.getBlockStatus("list7", askStorageEndpoints = false)) { status =>
+      assert(status.memSize > 0L)
+      assert(status.diskSize > 0L)
+    }
+
+    // StorageLevel.MEMORY_AND_DISK_SER and tellMaster = false.
+    checkBlockStatus(store.master.getBlockStatus("list8", askStorageEndpoints = true)) { status =>
+      assert(status.memSize === 0L)
+      assert(status.diskSize > 0L)
+    }
+    store.getLocalValues("list8").foreach(_.data.toArray)
+    assert(store.master.getLocations("list8").size === 0)
+    assert(store.master.getBlockStatus("list8", askStorageEndpoints = false).size === 0)
+    checkBlockStatus(store.master.getBlockStatus("list8", askStorageEndpoints = true)) { status =>
+      assert(status.memSize > 0L)
+      assert(status.diskSize > 0L)
+    }
   }
 
   test("get matching blocks") {
@@ -2020,24 +2129,58 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
   test("fetch remote block to local disk if block size is larger than threshold") {
     conf.set(MAX_REMOTE_BLOCK_SIZE_FETCH_TO_MEM, 1000L)
 
-    val mockBlockManagerMaster = mock(classOf[BlockManagerMaster])
-    val mockBlockTransferService = new MockBlockTransferService(0)
-    val blockLocations = Seq(BlockManagerId("id-0", "host-0", 1))
-    val blockStatus = BlockStatus(StorageLevel.DISK_ONLY, 0L, 2000L)
+    Seq(
+      BlockStatus(StorageLevel.DISK_ONLY, 0L, 2000L),
+      BlockStatus(StorageLevel.MEMORY_ONLY, 2000L, 0L),
+      BlockStatus(StorageLevel.MEMORY_AND_DISK, 800L, 2000L),
+      BlockStatus(StorageLevel.MEMORY_AND_DISK_SER, 2000L, 800L),
+    ).foreach { blockStatus =>
+      val mockBlockManagerMaster = mock(classOf[BlockManagerMaster])
+      val mockBlockTransferService = new MockBlockTransferService(0)
+      val blockLocations = Seq(BlockManagerId("id-0", "host-0", 1))
 
-    when(mockBlockManagerMaster.getLocationsAndStatus(mc.any[BlockId], mc.any[String])).thenReturn(
-      Option(BlockLocationsAndStatus(blockLocations, blockStatus, None)))
-    when(mockBlockManagerMaster.getLocations(mc.any[BlockId])).thenReturn(blockLocations)
+      when(mockBlockManagerMaster.getLocationsAndStatus(mc.any[BlockId], mc.any[String]))
+        .thenReturn(Option(BlockLocationsAndStatus(blockLocations, blockStatus, None)))
+      when(mockBlockManagerMaster.getLocations(mc.any[BlockId])).thenReturn(blockLocations)
 
-    val store = makeBlockManager(8000, "executor1", mockBlockManagerMaster,
-      transferService = Option(mockBlockTransferService))
-    val block = store.getRemoteBytes("item")
-      .asInstanceOf[Option[ByteBuffer]]
+      val store = makeBlockManager(8000, "executor1", mockBlockManagerMaster,
+        transferService = Option(mockBlockTransferService))
+      val block = store.getRemoteBytes("item")
+        .asInstanceOf[Option[ByteBuffer]]
 
-    assert(block.isDefined)
-    assert(mockBlockTransferService.numCalls === 1)
-    // assert FileManager is not null if the block size is larger than threshold.
-    assert(mockBlockTransferService.tempFileManager === store.remoteBlockTempFileManager)
+      assert(block.isDefined)
+      assert(mockBlockTransferService.numCalls === 1)
+      // assert FileManager is not null if the block size is larger than threshold.
+      assert(mockBlockTransferService.tempFileManager === store.remoteBlockTempFileManager)
+    }
+  }
+
+  test("fetch remote block directly if block size is smaller or equal than threshold") {
+    conf.set(MAX_REMOTE_BLOCK_SIZE_FETCH_TO_MEM, 1000L)
+
+    Seq(
+      BlockStatus(StorageLevel.DISK_ONLY, 0L, 800L),
+      BlockStatus(StorageLevel.MEMORY_ONLY, 800L, 0L),
+      BlockStatus(StorageLevel.MEMORY_AND_DISK, 2000L, 800L),
+      BlockStatus(StorageLevel.MEMORY_AND_DISK_SER, 800L, 2000L),
+    ).foreach { blockStatus =>
+      val mockBlockManagerMaster = mock(classOf[BlockManagerMaster])
+      val mockBlockTransferService = new MockBlockTransferService(0)
+      val blockLocations = Seq(BlockManagerId("id-0", "host-0", 1))
+
+      when(mockBlockManagerMaster.getLocationsAndStatus(mc.any[BlockId], mc.any[String]))
+        .thenReturn(Option(BlockLocationsAndStatus(blockLocations, blockStatus, None)))
+      when(mockBlockManagerMaster.getLocations(mc.any[BlockId])).thenReturn(blockLocations)
+
+      val store = makeBlockManager(8000, "executor1", mockBlockManagerMaster,
+        transferService = Option(mockBlockTransferService))
+      val block = store.getRemoteBytes("item")
+        .asInstanceOf[Option[ByteBuffer]]
+
+      assert(block.isDefined)
+      assert(mockBlockTransferService.numCalls === 1)
+      assert(mockBlockTransferService.tempFileManager === null)
+    }
   }
 
   test("query locations of blockIds") {
@@ -2060,7 +2203,7 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     val result = master.driverEndpoint.askSync[Boolean](updateInfo)
 
     assert(!result)
-    verify(liveListenerBus, never()).post(SparkListenerBlockUpdated(BlockUpdatedInfo(updateInfo)))
+    verify(liveListenerBus, never()).post(SparkListenerBlockUpdated(any[BlockUpdatedInfo]()))
   }
 
   test("we reject putting blocks when we have the wrong shuffle resolver") {

@@ -50,7 +50,7 @@ class BlockManagerInfoSuite extends SparkFunSuite {
     bmInfo.updateBlockInfo(
       broadcastId, StorageLevel.MEMORY_AND_DISK, memSize = 200, diskSize = 100)
     assert(bmInfo.blocks.asScala ===
-      Map(broadcastId -> BlockStatus(StorageLevel.MEMORY_AND_DISK, 0, 100)))
+      Map(broadcastId -> BlockStatus(StorageLevel.MEMORY_AND_DISK, 200, 100)))
     assert(bmInfo.remainingMem === 29800)
   }
 
@@ -71,13 +71,37 @@ class BlockManagerInfoSuite extends SparkFunSuite {
     // This is the effective storage level, not the requested storage level, but MEMORY_AND_DISK
     // is still possible if it's first in memory, purged to disk, and later promoted back to memory.
     val rddId: BlockId = RDDBlockId(0, 0)
+    bmInfo.updateBlockInfo(rddId, StorageLevel.MEMORY_ONLY, memSize = 200, diskSize = 0)
+    assert(bmInfo.blocks.asScala === Map(rddId -> BlockStatus(StorageLevel.MEMORY_ONLY, 200, 0)))
+    assert(bmInfo.remainingMem === 29800)
+    if (svcEnabled) {
+      assert(getEssBlockStatus(bmInfo, rddId).isEmpty)
+    }
+
+    // BlockManager will use the memory size before block being dropped.
+    bmInfo.updateBlockInfo(rddId, StorageLevel.DISK_ONLY, memSize = 200, diskSize = 400)
+    assert(bmInfo.blocks.asScala === Map(rddId -> BlockStatus(StorageLevel.DISK_ONLY, 0, 400)))
+    assert(bmInfo.remainingMem === 30000)
+    if (svcEnabled) {
+      assert(getEssBlockStatus(bmInfo, rddId) === Some(BlockStatus(StorageLevel.DISK_ONLY, 0, 400)))
+    }
+
+    // Block is promoted to memory and kept in disk
     bmInfo.updateBlockInfo(rddId, StorageLevel.MEMORY_AND_DISK, memSize = 200, diskSize = 400)
     assert(bmInfo.blocks.asScala ===
-      Map(rddId -> BlockStatus(StorageLevel.MEMORY_AND_DISK, 0, 400)))
+      Map(rddId -> BlockStatus(StorageLevel.MEMORY_AND_DISK, 200, 400)))
     assert(bmInfo.remainingMem === 29800)
     if (svcEnabled) {
       assert(getEssBlockStatus(bmInfo, rddId) ===
-        Some(BlockStatus(StorageLevel.MEMORY_AND_DISK, 0, 400)))
+        Some(BlockStatus(StorageLevel.MEMORY_AND_DISK, 200, 400)))
+    }
+
+    // Block is dropped again from memory.
+    bmInfo.updateBlockInfo(rddId, StorageLevel.DISK_ONLY, memSize = 200, diskSize = 400)
+    assert(bmInfo.blocks.asScala === Map(rddId -> BlockStatus(StorageLevel.DISK_ONLY, 0, 400)))
+    assert(bmInfo.remainingMem === 30000)
+    if (svcEnabled) {
+      assert(getEssBlockStatus(bmInfo, rddId) === Some(BlockStatus(StorageLevel.DISK_ONLY, 0, 400)))
     }
   }
 
@@ -86,26 +110,6 @@ class BlockManagerInfoSuite extends SparkFunSuite {
     bmInfo.updateBlockInfo(rddId, StorageLevel.DISK_ONLY, memSize = 0, diskSize = 200)
     assert(bmInfo.blocks.asScala ===
       Map(rddId -> BlockStatus(StorageLevel.DISK_ONLY, 0, 200)))
-    val exclusiveCachedBlocksForOneMemoryOnly = if (svcEnabled) Set() else Set(rddId)
-    assert(bmInfo.remainingMem === 30000)
-    if (svcEnabled) {
-      assert(getEssBlockStatus(bmInfo, rddId) === Some(BlockStatus(StorageLevel.DISK_ONLY, 0, 200)))
-    }
-  }
-
-  testWithShuffleServiceOnOff("update from MEMORY_ONLY to DISK_ONLY") { (svcEnabled, bmInfo) =>
-    // This happens if MEMORY_AND_DISK is the requested storage level, but the block gets purged
-    // to disk under memory pressure.
-    val rddId: BlockId = RDDBlockId(0, 0)
-    bmInfo.updateBlockInfo(rddId, StorageLevel.MEMORY_ONLY, memSize = 200, 0)
-    assert(bmInfo.blocks.asScala  === Map(rddId -> BlockStatus(StorageLevel.MEMORY_ONLY, 200, 0)))
-    assert(bmInfo.remainingMem === 29800)
-    if (svcEnabled) {
-      assert(getEssBlockStatus(bmInfo, rddId).isEmpty)
-    }
-
-    bmInfo.updateBlockInfo(rddId, StorageLevel.DISK_ONLY, memSize = 0, diskSize = 200)
-    assert(bmInfo.blocks.asScala === Map(rddId -> BlockStatus(StorageLevel.DISK_ONLY, 0, 200)))
     assert(bmInfo.remainingMem === 30000)
     if (svcEnabled) {
       assert(getEssBlockStatus(bmInfo, rddId) === Some(BlockStatus(StorageLevel.DISK_ONLY, 0, 200)))

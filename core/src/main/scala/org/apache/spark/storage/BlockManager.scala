@@ -1365,11 +1365,10 @@ private[spark] class BlockManager(
       None
     } else {
       val locationsAndStatus = locationsAndStatusOption.get
-      val blockSize = locationsAndStatus.status.diskSize.max(locationsAndStatus.status.memSize)
+      val status = locationsAndStatus.status
 
       locationsAndStatus.localDirs.flatMap { localDirs =>
-        val blockDataOption =
-          readDiskBlockFromSameHostExecutor(blockId, localDirs, locationsAndStatus.status.diskSize)
+        val blockDataOption = readDiskBlockFromSameHostExecutor(blockId, localDirs, status.diskSize)
         val res = blockDataOption.flatMap { blockData =>
           try {
             Some(bufferTransformer(blockData))
@@ -1384,6 +1383,17 @@ private[spark] class BlockManager(
           log"${MDC(STATUS, if (res.isDefined) "successful." else "failed.")}")
         res
       }.orElse {
+        // When data is stored both in-memory and on-disk the fetched block size depends on whether
+        // the data is serialized or not as determined by the logic in `doGetLocalBytes`.
+        val storageLevel = status.storageLevel
+        val blockSize =
+          if (!(storageLevel.useMemory && storageLevel.useDisk)) {
+            status.diskSize.max(status.memSize)
+          } else if (storageLevel.deserialized) {
+            status.diskSize
+          } else {
+            status.memSize
+          }
         fetchRemoteManagedBuffer(blockId, blockSize, locationsAndStatus).map(bufferTransformer)
       }
     }
@@ -2028,6 +2038,11 @@ private[spark] class BlockManager(
           })
           if (putSucceeded) {
             diskData.dispose()
+            val status = getCurrentBlockStatus(blockId, blockInfo)
+            if (blockInfo.tellMaster) {
+              reportBlockStatus(blockId, status, checksum = blockInfo.checksum)
+            }
+            addUpdatedBlockStatusToTaskMetrics(blockId, status)
             Some(memoryStore.getBytes(blockId).get)
           } else {
             None
@@ -2066,7 +2081,12 @@ private[spark] class BlockManager(
               // The memory store put() failed, so it returned the iterator back to us:
               iter
             case Right(_) =>
-              // The put() succeeded, so we can read the values back:
+              // The put() succeeded, so we report a block status change and read the values back:
+              val status = getCurrentBlockStatus(blockId, blockInfo)
+              if (blockInfo.tellMaster) {
+                reportBlockStatus(blockId, status, checksum = blockInfo.checksum)
+              }
+              addUpdatedBlockStatusToTaskMetrics(blockId, status)
               memoryStore.getValues(blockId).get
           }
         }
