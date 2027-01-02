@@ -46,7 +46,14 @@ import org.apache.spark.shuffle.{
   ShuffleWriteMetricsReporter,
   ShuffleWriter}
 import org.apache.spark.shuffle.local.pipelined.ChannelShuffleRendezvous
-import org.apache.spark.sql.{Column, DataFrame, Dataset, Row, SparkSession}
+import org.apache.spark.sql.{
+  Column,
+  DataFrame,
+  Dataset,
+  MyShuffleExchangeExec,
+  Row,
+  SparkSession,
+  SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, SinglePartition}
 import org.apache.spark.sql.classic.{SparkSession => ClassicSparkSession}
@@ -1105,8 +1112,11 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
 
   private def withCluster(
       cores: Int,
-      extraConf: Map[String, String] = Map.empty)(body: ClassicSparkSession => Unit): Unit = {
+      extraConf: Map[String, String] = Map.empty,
+      extensions: SparkSessionExtensions => Unit = _ => ())(
+      body: ClassicSparkSession => Unit): Unit = {
     val builder = ClassicSparkSession.builder().master(s"local-cluster[2,$cores,1536]")
+      .withExtensions(extensions)
       .appName(getClass.getSimpleName)
       .config("spark.executor.cores", cores.toString)
       .config("spark.executor.memory", "1g")
@@ -1125,6 +1135,47 @@ class DistributedPipelinedShuffleSuite extends SparkFunSuite
       body(spark)
     } finally {
       spark.stop()
+    }
+  }
+
+  test("SPARK-63025: distributed placement honors composed vetoes and barriers before tagging") {
+    val seen = new CopyOnWriteArrayList[Int]()
+    withCluster(2, extensions = { ext =>
+      ext.injectPipelinedExchangePlacementPolicy(_ => new PipelinedExchangePlacementPolicy {
+        override def canPipelineExchange(
+            ex: ShuffleExchangeLike, plan: SparkPlan, aqe: Boolean, c: SQLConf): Boolean = {
+          seen.add(ex.id)
+          aqe || c.getConfString("spark.test.cut", "") != "veto"
+        }
+      })
+      ext.injectPipelinedExchangePlacementPolicy(_ => new PipelinedExchangePlacementPolicy {
+        override def selectSubgroupBarrierIds(
+            ids: Set[Int], plan: SparkPlan, aqe: Boolean, c: SQLConf): Set[Int] =
+          if (!aqe && c.getConfString("spark.test.cut", "") == "barrier") ids else Set.empty
+      })
+    }) { spark =>
+      for (cut <- Seq("allow", "veto", "barrier")) {
+        spark.conf.set("spark.test.cut", cut)
+        val df = spark.sql("SELECT /*+ REPARTITION(2, id) */ id FROM range(0, 4, 1, 2)")
+        assert(df.collect().map(_.getLong(0)).sorted.toSeq == Seq(0L, 1L, 2L, 3L))
+        val plan = df.queryExecution.executedPlan
+        val flags = collect(plan) { case s: ShuffleExchangeExec =>
+          (s.pipelined, s.getTagValue(DistributedPipelinedShuffle.candidate).isDefined)
+        }
+        val allowed = cut == "allow"
+        assert(flags == Seq((allowed, allowed)), s"$cut: $plan")
+      }
+      spark.conf.set("spark.test.cut", "allow")
+      val leaf = spark.range(0, 4, 1, 2).queryExecution.sparkPlan
+      val native = ShuffleExchangeExec(HashPartitioning(leaf.output, 2), leaf)
+      val custom = MyShuffleExchangeExec(native)
+      for (s <- Seq(custom, native); input <- Seq(s, ReusedExchangeExec(s.output, s))
+          if input ne native) {
+        seen.clear()
+        assert(DistributedPipelinedShuffle()(input) eq input)
+        assert(seen.toArray.toSeq == Seq(s.id))
+        assert(!s.containsTag(DistributedPipelinedShuffle.candidate))
+      }
     }
   }
 

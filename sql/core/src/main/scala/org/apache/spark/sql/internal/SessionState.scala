@@ -37,6 +37,7 @@ import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.AdaptiveRulesHolder
 import org.apache.spark.sql.execution.datasources.DataSourceManager
+import org.apache.spark.sql.execution.exchange.PipelinedExchangePlacementPolicy
 import org.apache.spark.sql.util.ExecutionListenerManager
 import org.apache.spark.util.{DependencyUtils, Utils}
 
@@ -111,6 +112,9 @@ private[sql] class SessionState(
     streamingCheckpointManagerBuilder()
 
   lazy val artifactManager: ArtifactManager = artifactManagerBuilder()
+
+  def pipelinedExchangePlacementPolicy: PipelinedExchangePlacementPolicy =
+    adaptiveRulesHolder.pipelinedExchangePlacementPolicy
 
   def catalogManager: CatalogManager = analyzer.catalogManager
 
