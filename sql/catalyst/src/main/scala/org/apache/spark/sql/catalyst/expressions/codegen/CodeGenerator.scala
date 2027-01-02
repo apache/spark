@@ -175,7 +175,8 @@ private[sql] object InputPolicy {
 
   /**
    * A method split out of an expression's code under whole stage codegen, such as a block of a
-   * `CaseWhen`'s branches; see `CodegenContext.splitExpressionsWithSources`. The method is called
+   * `CaseWhen`'s branches (`CodegenContext.splitExpressionsWithSources`), or the whole code of an
+   * expression (`CodegenContext.reduceWholeStageCodeSize`). The method is called
    * where the code was, inside the operator's method or a method that operator split out, so it
    * takes `INPUT_ROW` only where the code reads it, since an operator may leave `INPUT_ROW` naming
    * a local that is out of scope there; and a state's variables where the code reads the state,
@@ -196,8 +197,9 @@ private[sql] object InputPolicy {
 
 /**
  * What whole stage codegen does with an expression it could split into methods
- * ([[CodegenContext.splitExpressionsWithSources]]), which `WholeStageCodegenExec.doCodeGen` sets
- * on the context of each generation of a stage. An expression is known by its
+ * ([[CodegenContext.splitExpressionsWithSources]]) or move into a method of its own
+ * ([[CodegenContext.reduceWholeStageCodeSize]]), which `WholeStageCodegenExec.doCodeGen` sets on
+ * the context of each generation of a stage. An expression is known by its
  * [[WholeStageSplitKey]], which is the same in every generation of the stage.
  */
 private[sql] sealed trait WholeStageSplit
@@ -208,8 +210,8 @@ private[sql] object WholeStageSplit {
   case object Off extends WholeStageSplit
 
   /**
-   * The code stays in one piece, and the code of each expression a split could take is marked
-   * with its index in `CodegenContext.wholeStageSplitsRecorded`
+   * The code stays in one piece, and the code of each expression a split or a move could take is
+   * marked with its index in `CodegenContext.wholeStageSplitsRecorded`
    * (`CodeGenerator.wholeStageSplitMarker`), so that the methods it lands in can be found.
    */
   case object Record extends WholeStageSplit
@@ -219,13 +221,14 @@ private[sql] object WholeStageSplit {
 }
 
 /**
- * An expression [[CodegenContext.splitExpressionsWithSources]] could split, as each generation of a
+ * An expression whole stage codegen could split ([[WholeStageSplit]]), as each generation of a
  * stage knows it: the sources of its pieces, with the values of lambda variables left out, and its
  * occurrence among the expressions with those sources in the generation. A fresh copy of a lambda
  * variable gets a new value, which takes part in its equality, so the values would make the copies
  * that each generation makes unequal; and two copies of one expression, such as a projection's CASE
  * WHEN and the one a filter pushed below it evaluates, can land in different methods, of which only
- * one may be past the limit.
+ * one may be past the limit. The code [[CodegenContext.reduceWholeStageCodeSize]] could move is one
+ * piece, generated from the expression itself.
  */
 private[sql] case class WholeStageSplitKey(sources: Seq[Seq[Expression]], occurrence: Int)
 
@@ -422,9 +425,10 @@ class CodegenContext extends Logging {
       // the same way, but not through this arm: a `CommonExpressionRef` carries `COMMON_EXPR_REF`,
       // not `WITH_EXPRESSION`, so a short one reaches a method only through the length arm. Nothing
       // builds that tree today (`With.refsToBind` says why). The length arm keeps one body from
-      // being split once per reference; it fires in the band just under the threshold where
-      // `reduceCodeSize` applies, since `body` is assembled after `definition.genCode` already ran
-      // it.
+      // being split once per reference; where `reduceCodeSize` moves the definition's code into a
+      // method of its own, it fires in the band just under the threshold, since `body` is
+      // assembled after `definition.genCode` already ran it. Under whole stage codegen the code
+      // moves only in a generation that splits it, so in the others the arm fires past it too.
       val worthAMethod = definition.containsPattern(WITH_EXPRESSION) ||
         body.length > SQLConf.get.methodSplitThreshold
       (if (worthAMethod) methodArgs else None) match {
@@ -486,7 +490,8 @@ class CodegenContext extends Logging {
 
   /**
    * The functions added so far that take `INPUT_ROW`: the methods `CommonExprSlots.build` makes
-   * of `With` definitions, and the split and group functions of a whole stage split. Code that
+   * of `With` definitions, the split and group functions of a whole stage split, and the methods
+   * the code of an expression moves into (`reduceWholeStageCodeSize`). Code that
    * calls one passes the row, so a method split out of that code must take the row too, whether
    * the row is read there or passed on - a CASE WHEN inside a CASE WHEN's branch, split first,
    * leaves its calls in the outer one's block. Known by the function's name, which is in the code
@@ -1539,7 +1544,8 @@ class CodegenContext extends Logging {
 
   /**
    * Under `WholeStageSplit.Record`, the expressions [[splitExpressionsWithSources]] might have
-   * split, by the index their code is marked with.
+   * split and [[reduceWholeStageCodeSize]] might have moved, by the index their code is marked
+   * with.
    */
   private[sql] val wholeStageSplitsRecorded = mutable.ArrayBuffer.empty[WholeStageSplitKey]
 
@@ -1552,25 +1558,30 @@ class CodegenContext extends Logging {
   private[sql] var wholeStageSplitDigest: String = ""
 
   /**
-   * How many expressions with each sources [[splitExpressionsWithSources]] has met in this
-   * generation, for [[WholeStageSplitKey.occurrence]].
+   * How many expressions with each sources have taken a key in this generation
+   * ([[nextWholeStageSplitKeyOf]]), for [[WholeStageSplitKey.occurrence]].
    */
   private val wholeStageSplitOccurrences = mutable.HashMap.empty[Seq[Seq[Expression]], Int]
 
   /**
    * Under `WholeStageSplit.Split`, how many blocks [[splitExpressionsWithSources]] has turned into
-   * methods in this generation: none, and the code is the code in one piece, whatever the split
-   * was asked for, but for the helper functions of a discarded subexpression elimination pass,
-   * which only a split generation removes.
+   * methods, and expressions [[reduceWholeStageCodeSize]] has moved into a method of their own, in
+   * this generation: none, and the code is the code in one piece, whatever the split was asked for,
+   * but for the helper functions of a discarded subexpression elimination pass, which only a split
+   * generation removes, and the fields of the expressions such a pass moved.
    */
   private[sql] var wholeStageBlocksSplit: Int = 0
 
   /** The key of the next expression [[splitExpressionsWithSources]] meets, from its pieces. */
-  private def nextWholeStageSplitKey(pieces: Seq[(String, Seq[Expression])]): WholeStageSplitKey = {
-    val sources = pieces.map(_._2.map(CodeGenerator.withoutLambdaValues))
-    val occurrence = wholeStageSplitOccurrences.getOrElse(sources, 0)
-    wholeStageSplitOccurrences(sources) = occurrence + 1
-    WholeStageSplitKey(sources, occurrence)
+  private def nextWholeStageSplitKey(pieces: Seq[(String, Seq[Expression])]): WholeStageSplitKey =
+    nextWholeStageSplitKeyOf(pieces.map(_._2))
+
+  /** The key of the next expression whose pieces are generated from `sources`. */
+  private def nextWholeStageSplitKeyOf(sources: Seq[Seq[Expression]]): WholeStageSplitKey = {
+    val keySources = sources.map(_.map(CodeGenerator.withoutLambdaValues))
+    val occurrence = wholeStageSplitOccurrences.getOrElse(keySources, 0)
+    wholeStageSplitOccurrences(keySources) = occurrence + 1
+    WholeStageSplitKey(keySources, occurrence)
   }
 
   /**
@@ -1587,6 +1598,84 @@ class CodegenContext extends Logging {
       (index, _, _) <- CodeGenerator.wholeStageSplitMarkersIn(code)
     } found(index) = found.getOrElse(index, Set.empty) + name
     found.toMap
+  }
+
+  /**
+   * `Expression.reduceCodeSize` under whole stage codegen, for `expr`, whose code is `eval`. Code
+   * longer than `methodSplitThreshold` moves into a method of its own, as it does outside whole
+   * stage codegen, but the method takes the locals the code reads, and `INPUT_ROW` only where the
+   * code reads it or passes it on ([[wholeStageSplitArguments]]); and the code moves only where
+   * `wholeStageSplit` splits this expression, and is marked instead where it records. Code that
+   * reads a local no method could take, or more than a method's parameters can hold, stays where
+   * it is. So does the code of a generator: its value is its rows, a Scala collection, not the
+   * `ArrayData` its data type says, so a method returning it would not compile.
+   *
+   * Every expression whose code is generated here takes a key, whatever the length of its code:
+   * in a generation that splits, the code of an expression is shorter where the code of its
+   * children moved into methods, so a key taken only past the threshold would shift the
+   * occurrence of the expressions equal to it that follow. There the length is checked again, as
+   * outside whole stage codegen, so that an `Or` of `Or`s moves into methods level by level. A
+   * mark goes only into code that is past the threshold already, so code holding a mark is past
+   * the threshold with or without it, and a decision whether a code, or a sum of codes, is past
+   * that threshold comes out as it does with the split off.
+   */
+  private[sql] def reduceWholeStageCodeSize(expr: Expression, eval: ExprCode): Unit = {
+    if (wholeStageSplit != WholeStageSplit.Off && !expr.isInstanceOf[Generator]) {
+      val key = nextWholeStageSplitKeyOf(Seq(Seq(expr)))
+      lazy val arguments = {
+        val code = eval.code.toString
+        if (code.length > SQLConf.get.methodSplitThreshold) {
+          wholeStageSplitArguments(Seq(expr), code)
+        } else {
+          None
+        }
+      }
+      wholeStageSplit match {
+        case WholeStageSplit.Record if arguments.isDefined =>
+          val marker = CodeGenerator.wholeStageSplitMarker(wholeStageSplitsRecorded.length)
+          wholeStageSplitsRecorded += key
+          // Its margin is not stripped again, so that without the mark the code is what it was.
+          val marked = code"$marker${eval.code}"
+          marked._marginChar = None
+          eval.code = marked
+        case WholeStageSplit.Split(only) if only.forall(_.contains(key)) =>
+          arguments.foreach(moveToWholeStageMethod(expr, eval, _))
+        case _ =>
+      }
+    }
+  }
+
+  /**
+   * Moves the code of `expr`, `eval`, into a method taking `arguments` that returns its value,
+   * with its nullness in a field, as `Expression.reduceCodeSize` does outside whole stage codegen.
+   */
+  private def moveToWholeStageMethod(
+      expr: Expression,
+      eval: ExprCode,
+      arguments: Seq[(String, String)]): Unit = {
+    val setIsNull = if (!eval.isNull.isInstanceOf[LiteralValue]) {
+      val globalIsNull = addMutableState(JAVA_BOOLEAN, "globalIsNull")
+      val localIsNull = eval.isNull
+      eval.isNull = JavaCode.isNullGlobal(globalIsNull)
+      s"$globalIsNull = $localIsNull;"
+    } else {
+      ""
+    }
+    val javaType = CodeGenerator.javaType(expr.dataType)
+    val newValue = freshName("value")
+    val name = freshName(expr.nodeName)
+    val body =
+      s"""
+         |${eval.code}
+         |$setIsNull
+         |return ${eval.value};
+       """.stripMargin
+    // The method takes what the split functions it calls take, as any method code moves into.
+    assertSplitCallsWithin(body, arguments.map(_._2), name)
+    val call = splitCall(name, arguments, javaType, body, audited = true)
+    eval.value = JavaCode.variable(newValue, expr.dataType)
+    eval.code = code"$javaType $newValue = ${call.call};"
+    wholeStageBlocksSplit += 1
   }
 
   /**

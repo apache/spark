@@ -34,9 +34,8 @@ import org.apache.spark.sql.execution.window.WindowExec
 // does not have a logical plan link.
 class LogicalPlanTagInSparkPlanSuite extends TPCDSQuerySuite {
 
-  override protected def checkGeneratedCode(
-      plan: SparkPlan, checkMethodCodeSize: Boolean = true): Unit = {
-    super.checkGeneratedCode(plan, checkMethodCodeSize)
+  override protected def checkGeneratedCode(plan: SparkPlan): Unit = {
+    super.checkGeneratedCode(plan)
     checkLogicalPlanTag(plan)
   }
 
