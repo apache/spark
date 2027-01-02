@@ -193,7 +193,8 @@ public class RocksDB implements KVStore {
     byte[] data = serializer.serialize(value);
     synchronized (ti) {
       try (WriteBatch writeBatch = new WriteBatch()) {
-        updateBatch(writeBatch, value, data, value.getClass(), ti.naturalIndex(), ti.indices());
+        updateBatch(writeBatch, value, data, value.getClass(), ti.naturalIndex(),
+          ti.indices(), null);
         db().write(writeOptions, writeBatch);
       }
     }
@@ -227,10 +228,11 @@ public class RocksDB implements KVStore {
         final Collection<RocksDBTypeInfo.Index> indices = ti.indices();
 
         try (WriteBatch writeBatch = new WriteBatch()) {
+          Map<Comparable<Object>, Long> counts = new HashMap<>();
           while (valueIter.hasNext()) {
             assert serializedValueIter.hasNext();
             updateBatch(writeBatch, valueIter.next(), serializedValueIter.next(), klass,
-                naturalIndex, indices);
+                naturalIndex, indices, counts);
           }
           db().write(writeOptions, writeBatch);
         }
@@ -244,14 +246,15 @@ public class RocksDB implements KVStore {
       byte[] data,
       Class<?> klass,
       RocksDBTypeInfo.Index naturalIndex,
-      Collection<RocksDBTypeInfo.Index> indices) throws Exception {
+      Collection<RocksDBTypeInfo.Index> indices,
+      Map<Comparable<Object>, Long> counts) throws Exception {
     Object existing = getOrNull(naturalIndex.entityKey(null, value), klass);
 
     PrefixCache cache = new PrefixCache(value);
     byte[] naturalKey = naturalIndex.toKey(naturalIndex.getValue(value));
     for (RocksDBTypeInfo.Index idx : indices) {
       byte[] prefix = cache.getPrefix(idx);
-      idx.add(batch, value, existing, data, naturalKey, prefix);
+      idx.add(batch, value, existing, data, naturalKey, prefix, counts);
     }
   }
 

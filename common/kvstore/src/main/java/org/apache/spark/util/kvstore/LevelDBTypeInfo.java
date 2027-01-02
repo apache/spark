@@ -311,8 +311,21 @@ class LevelDBTypeInfo {
       return entityKey;
     }
 
-    private void updateCount(WriteBatch batch, byte[] key, long delta) {
-      long updated = getCount(key) + delta;
+    private void updateCount(
+        WriteBatch batch,
+        byte[] key,
+        long delta,
+        Map<Comparable<Object>, Long> counts) {
+      long updated;
+      if (counts == null) {
+        updated = getCount(key) + delta;
+      } else {
+        // Reads from the database cannot see earlier updates in this write batch.
+        Comparable<Object> countKey = ArrayWrappers.forArray(key);
+        Long pending = counts.get(countKey);
+        updated = (pending != null ? pending : getCount(key)) + delta;
+        counts.put(countKey, updated);
+      }
       if (updated > 0) {
         batch.put(key, db.serializer.serialize(updated));
       } else {
@@ -326,7 +339,8 @@ class LevelDBTypeInfo {
         Object existing,
         byte[] data,
         byte[] naturalKey,
-        byte[] prefix) throws Exception {
+        byte[] prefix,
+        Map<Comparable<Object>, Long> counts) throws Exception {
       Object indexValue = getValue(entity);
       Objects.requireNonNull(indexValue, () ->
         String.format(
@@ -374,7 +388,7 @@ class LevelDBTypeInfo {
           // end markers for the indexed value.
           if (!isChild()) {
             byte[] oldCountKey = end(null, oldIndexedValue);
-            updateCount(batch, oldCountKey, -1L);
+            updateCount(batch, oldCountKey, -1L, counts);
             needCountUpdate = true;
           }
         }
@@ -390,7 +404,7 @@ class LevelDBTypeInfo {
       if (needCountUpdate && !isChild()) {
         long delta = data != null ? 1L : -1L;
         byte[] countKey = isNatural ? end(prefix) : end(prefix, indexValue);
-        updateCount(batch, countKey, delta);
+        updateCount(batch, countKey, delta, counts);
       }
     }
 
@@ -403,6 +417,7 @@ class LevelDBTypeInfo {
      * @param data Serialized entity to store (when storing the entity, not a reference).
      * @param naturalKey The value's natural key (to avoid re-computing it for every index).
      * @param prefix The parent index prefix, if this is a child index.
+     * @param counts Index counts already updated by this writeAll call, or null outside writeAll.
      */
     void add(
         WriteBatch batch,
@@ -410,8 +425,9 @@ class LevelDBTypeInfo {
         Object existing,
         byte[] data,
         byte[] naturalKey,
-        byte[] prefix) throws Exception {
-      addOrRemove(batch, entity, existing, data, naturalKey, prefix);
+        byte[] prefix,
+        Map<Comparable<Object>, Long> counts) throws Exception {
+      addOrRemove(batch, entity, existing, data, naturalKey, prefix, counts);
     }
 
     /**
@@ -427,7 +443,7 @@ class LevelDBTypeInfo {
         Object entity,
         byte[] naturalKey,
         byte[] prefix) throws Exception {
-      addOrRemove(batch, entity, null, null, naturalKey, prefix);
+      addOrRemove(batch, entity, null, null, naturalKey, prefix, null);
     }
 
     long getCount(byte[] key) {
