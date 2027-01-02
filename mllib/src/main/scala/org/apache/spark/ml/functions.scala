@@ -44,7 +44,8 @@ object functions {
    * @return a column of type `org.apache.spark.ml.linalg.Vector`
    * @since 3.1.0
    */
-  def array_to_vector(v: Column): Column = Column.internalFn("array_to_vector", v)
+  def array_to_vector(v: Column): Column =
+    sf.wrap_udt(Column.internalFn("array_to_vector", v), new VectorUDT)
 
   /**
    * Creates a new row for each index-value pair in the given vector column. This expression is
