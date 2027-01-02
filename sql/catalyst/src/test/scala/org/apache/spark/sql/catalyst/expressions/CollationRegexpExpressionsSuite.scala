@@ -19,7 +19,9 @@ package org.apache.spark.sql.catalyst.expressions
 
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.dsl.expressions._
+import org.apache.spark.sql.catalyst.optimizer.LikeSimplification
 import org.apache.spark.sql.catalyst.util.CollationFactory
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -54,6 +56,64 @@ class CollationRegexpExpressionsSuite extends SparkFunSuite with ExpressionEvalH
         Literal.create(t.l, StringType(CollationFactory.collationNameToId(t.collation))),
         Literal.create(t.regexRLike, StringType)), t.expectedRLike)
     })
+  }
+
+  test("SPARK-59354: Like byte-length bounds with collated strings") {
+    // Checks a foldable pattern, which has byte-length bounds, against the expected result and
+    // against the same pattern when it is not foldable, which has none. `LikeSimplification`
+    // would replace some of the patterns with a comparison of lowercased strings.
+    def checkLike(input: String, pattern: String, collation: String, expected: Any): Unit = {
+      val str = BoundReference(0, StringType(CollationFactory.collationNameToId(collation)), true)
+      val row = create_row(input)
+      withSQLConf(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> LikeSimplification.ruleName) {
+        checkEvaluation(Like(str, Literal.create(pattern, StringType), '\\'), expected, row)
+      }
+      val dynamic = Like(str, NonFoldableLiteral.create(pattern, StringType), '\\')
+      assert(evaluateWithoutCodegen(dynamic, row) == expected)
+    }
+    def cp(codePoint: Int): String = new String(Character.toChars(codePoint))
+    val kelvin = cp(0x212A)
+    val dottedCapitalI = cp(0x0130)
+    val sharpS = cp(0x00DF)
+    val capitalSharpS = cp(0x1E9E)
+    val emoji = cp(0x1F600)
+    val replacement = cp(0xFFFD)
+
+    // Under UTF8_LCASE a literal can match a code point of another UTF-8 width.
+    checkLike(kelvin, "k", "UTF8_LCASE", true)
+    checkLike(kelvin, "K", "UTF8_LCASE", true)
+    checkLike("k", kelvin, "UTF8_LCASE", true)
+    checkLike(kelvin * 2, "kk", "UTF8_LCASE", true)
+    checkLike(s"${kelvin}k", s"k$kelvin", "UTF8_LCASE", true)
+    checkLike(dottedCapitalI, "i", "UTF8_LCASE", true)
+    checkLike("i", dottedCapitalI, "UTF8_LCASE", true)
+    checkLike(sharpS, capitalSharpS, "UTF8_LCASE", true)
+    checkLike(s"a${kelvin}b", "A_B", "UTF8_LCASE", true)
+    checkLike(s"A${emoji}B", "a_b", "UTF8_LCASE", true)
+    checkLike(s"A$emoji${kelvin}B", "a_kb", "UTF8_LCASE", true)
+    checkLike(s"A$emoji${kelvin}B", "a_k_b", "UTF8_LCASE", false)
+    checkLike("ab", "a_b", "UTF8_LCASE", false)
+    checkLike("a" * 13, "a_b", "UTF8_LCASE", false)
+    checkLike("", "k", "UTF8_LCASE", false)
+    checkLike("kk", "k", "UTF8_LCASE", false)
+    checkLike(replacement, "_", "UTF8_LCASE", true)
+    checkLike("A" + "x" * 100 + "B", "a%b", "UTF8_LCASE", true)
+    checkLike("AB", "a%b_", "UTF8_LCASE", false)
+    // Under UTF8_BINARY a literal matches only itself.
+    checkLike(kelvin, "k", "UTF8_BINARY", false)
+    checkLike("k", kelvin, "UTF8_BINARY", false)
+    checkLike(kelvin * 2, "kk", "UTF8_BINARY", false)
+    checkLike(kelvin, kelvin, "UTF8_BINARY", true)
+    checkLike(dottedCapitalI, "i", "UTF8_BINARY", false)
+    checkLike(s"a${emoji}b", "a_b", "UTF8_BINARY", true)
+    // ILike lowers both sides, which can change the UTF-8 width.
+    Seq("UTF8_BINARY", "UTF8_LCASE").foreach { collation =>
+      val str = BoundReference(0, StringType(CollationFactory.collationNameToId(collation)), true)
+      checkEvaluation(ILike(str, Literal("k_"), '\\'), true, create_row(s"$kelvin$emoji"))
+      checkEvaluation(ILike(str, Literal(kelvin), '\\'), true, create_row("K"))
+      checkEvaluation(ILike(str, Literal(capitalSharpS), '\\'), true, create_row(sharpS))
+      checkEvaluation(ILike(str, Literal("a_"), '\\'), false, create_row("abc"))
+    }
   }
 
   test("StringSplit expression with collated strings") {
