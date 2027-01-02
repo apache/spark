@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.connect.planner
 
+import java.time.LocalTime
+
 import org.scalatest.funsuite.AnyFunSuite // scalastyle:ignore funsuite
 
 import org.apache.spark.connect.proto
@@ -50,6 +52,22 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
     val values = Array(null, true, 1.toByte, 1.toShort, 1, 1L, 1.1d, 1.1f, "spark")
     for (v <- values) {
       assertResult(v)(LiteralValueProtoConverter.toScalaValue(toLiteralProto(v)))
+    }
+  }
+
+  test("SPARK-57372: typed TIME literals preserve nulls, options and precision") {
+    val time = LocalTime.of(12, 13, 14, 123000000)
+    val dt = TimeType(3)
+    for {
+      deprecated <- Seq(true, false)
+      (input, expected) <- Seq((null, null), (None, null), (Some(time), time))
+    } {
+      val literal = LiteralValueProtoConverter.toLiteralProtoWithOptions(
+        input,
+        Some(dt),
+        ToLiteralProtoOptions(useDeprecatedDataTypeFields = deprecated))
+      assert(LiteralValueProtoConverter.getDataType(literal) == dt)
+      assert(LiteralValueProtoConverter.toScalaValue(literal) == expected)
     }
   }
 

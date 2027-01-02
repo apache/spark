@@ -632,8 +632,10 @@ trait Row extends Serializable {
       if (value == null) {
         JNull
       } else {
+        // A public Row holds external values such as java.time.LocalTime for TIME.
         TypeApiOps(dataType)
-          .map(ops => JString(ops.format(value)))
+          .flatMap(_.formatExternal(value))
+          .map(JString(_))
           .getOrElse(toJsonDefault(value, dataType))
       }
 
