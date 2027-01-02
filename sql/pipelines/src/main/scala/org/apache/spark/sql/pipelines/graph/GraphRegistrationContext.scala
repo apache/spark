@@ -20,12 +20,16 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.pipelines.util.SparkSessionUtils
 
 /**
  * A mutable context for registering tables, views, and flows in a dataflow graph.
  *
  * @param defaultCatalog The pipeline's default catalog.
  * @param defaultDatabase The pipeline's default schema.
+ * @param defaultSqlConf The pipeline's `configuration`. The pairs the session can modify are
+ *                       applied to each of its flows; see `modifiableDefaultSqlConf`.
  */
 class GraphRegistrationContext(
     val defaultCatalog: String,
@@ -37,6 +41,13 @@ class GraphRegistrationContext(
   protected val views = new mutable.ListBuffer[View]
   protected val sinks = new mutable.ListBuffer[Sink]
   protected val flows = new mutable.ListBuffer[UnresolvedFlow]
+
+  /**
+   * The pipeline-level confs that the active session can modify, decided once per graph so that
+   * each ignored conf is reported once; see [[SparkSessionUtils.modifiablePipelineConfs]].
+   */
+  private[pipelines] lazy val modifiableDefaultSqlConf: Map[String, String] =
+    SparkSessionUtils.modifiablePipelineConfs(SparkSession.active, defaultSqlConf)
 
   def registerTable(tableDef: Table): Unit = {
     tables += tableDef
@@ -59,7 +70,7 @@ class GraphRegistrationContext(
   }
 
   def registerFlow(flowDef: UnresolvedFlow): Unit = {
-    flows += flowDef.withSqlConf(defaultSqlConf ++ flowDef.sqlConf)
+    flows += flowDef.withSqlConf(modifiableDefaultSqlConf ++ flowDef.sqlConf)
   }
 
   private def isEmpty: Boolean = {
