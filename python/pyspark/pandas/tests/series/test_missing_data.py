@@ -24,6 +24,34 @@ from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
 class SeriesMissingDataMixin:
+    def test_categorical_missing_values(self):
+        # SPARK-63354: a missing category is stored as code -1, even in a non-null column.
+        for ansi in ("true", "false"):
+            with self.subTest(ansi=ansi), self.sql_conf({"spark.sql.ansi.enabled": ansi}):
+                pdf = pd.DataFrame({"id": [-1, 2, 3], "size": ["S", None, "M"]})
+                psdf = ps.from_pandas(pdf)
+                pdf["size"] = pdf["size"].astype("category")
+                psdf["size"] = psdf["size"].astype("category")
+                pser, psser = pdf["size"], psdf["size"]
+
+                self.assert_eq(psdf.isna(), pdf.isna())
+                self.assert_eq(psdf.dropna(), pdf.dropna())
+                self.assert_eq(psser.count(), pser.count())
+                self.assert_eq(psser.nunique(), pser.nunique())
+                self.assert_eq(psser.nunique(dropna=False), pser.nunique(dropna=False))
+                self.assert_eq(psser.fillna("M"), pser.fillna("M"))
+                self.assert_eq(psser.dropna().fillna("M"), pser.dropna().fillna("M"))
+
+    def test_categorical_fillna(self):
+        dtype = pd.CategoricalDtype(categories=[3, -1, 2], ordered=True)
+        pser = pd.Series([None, -1, None, None, 3], dtype=dtype)
+        psser = ps.from_pandas(pser)
+        self.assert_eq(psser.fillna(-1), pser.fillna(-1))
+        self.assert_eq(psser.fillna(2), pser.fillna(2))
+        self.assert_eq(psser.ffill().cat.codes, pser.ffill().cat.codes)
+        with self.assertRaises(TypeError):
+            psser.fillna(0)
+
     def test_fillna(self):
         pdf = pd.DataFrame({"x": [np.nan, 2, 3, 4, np.nan, 6], "y": [np.nan, 2, 3, 4, np.nan, 6]})
         psdf = ps.from_pandas(pdf)

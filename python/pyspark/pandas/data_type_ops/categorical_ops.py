@@ -53,6 +53,10 @@ class CategoricalOps(DataTypeOps):
         """Prepare column when from_pandas."""
         return col.cat.codes
 
+    def isnull(self, index_ops: IndexOpsLike) -> IndexOpsLike:
+        # Missing categories are encoded as -1, but Spark can also produce SQL nulls.
+        return index_ops._with_new_scol(F.nullif(index_ops.spark.column, F.lit(-1)).isNull())
+
     def astype(self, index_ops: IndexOpsLike, dtype: Union[str, type, Dtype]) -> IndexOpsLike:
         dtype, _ = pandas_on_spark_type(dtype)
 
