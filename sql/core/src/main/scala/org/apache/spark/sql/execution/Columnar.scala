@@ -139,9 +139,9 @@ case class ColumnarToRowExec(child: SparkPlan)
       code"""
         boolean $isNullVar = $columnVar.isNullAt($ordinal);
         $javaType $valueVar = $isNullVar ? ${CodeGenerator.defaultValue(dataType)} : ($value);
-      """
+      """.asColumnRead
     } else {
-      code"$javaType $valueVar = $value;"
+      code"$javaType $valueVar = $value;".asColumnRead
     })
     ExprCode(code, isNullVar, JavaCode.variable(valueVar, dataType))
   }

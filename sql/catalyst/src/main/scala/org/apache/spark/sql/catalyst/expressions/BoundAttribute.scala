@@ -57,9 +57,9 @@ case class BoundReference(ordinal: Int, dataType: DataType, nullable: Boolean)
              |boolean ${ev.isNull} = ${ctx.INPUT_ROW}.isNullAt($ordinal);
              |$javaType ${ev.value} = ${ev.isNull} ?
              |  ${CodeGenerator.defaultValue(dataType)} : ($value);
-           """.stripMargin)
+           """.stripMargin.asColumnRead)
       } else {
-        ev.copy(code = code"$javaType ${ev.value} = $value;", isNull = FalseLiteral)
+        ev.copy(code = code"$javaType ${ev.value} = $value;".asColumnRead, isNull = FalseLiteral)
       }
     }
   }
