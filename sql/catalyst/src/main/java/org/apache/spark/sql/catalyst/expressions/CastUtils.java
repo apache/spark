@@ -118,7 +118,7 @@ public final class CastUtils {
   // ----- string -> floating point (ANSI: throw on invalid input) -----
   // Mirrors castToFloatCode / castToDoubleCode: parse the string, and on a
   // NumberFormatException fall back to the special-literal forms handled by
-  // Cast.processFloatingPointSpecialLiterals (inf / +inf / -inf / infinity / nan,
+  // Cast.processFloatingPointSpecialLiterals (inf / +inf / -inf / infinity / nan / +nan / -nan,
   // case-insensitive). If that also yields no value, throw the ANSI
   // CAST_INVALID_INPUT error citing the original (untrimmed) input string.
 

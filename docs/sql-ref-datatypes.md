@@ -288,7 +288,7 @@ Spark SQL supports several special floating point values in a case-insensitive m
  * -Inf/-Infinity: negative infinity
    * ```FloatType```: equivalent to Scala <code>Float.NegativeInfinity</code>.
    * ```DoubleType```: equivalent to Scala <code>Double.NegativeInfinity</code>.
- * NaN: not a number
+ * NaN/+NaN/-NaN: not a number
    * ```FloatType```: equivalent to Scala <code>Float.NaN</code>.
    * ```DoubleType```:  equivalent to Scala <code>Double.NaN</code>.
 
