@@ -19,6 +19,8 @@ import unittest
 
 from pyspark.sql.types import (
     ArrayType,
+    DoubleType,
+    FloatType,
     IntegerType,
     MapType,
     Row,
@@ -40,7 +42,9 @@ if have_pandas:
     from pyspark.sql.pandas.types import _create_converter_from_pandas, _create_converter_to_pandas
 
 if have_pyarrow:
-    import pyarrow as pa  # noqa: F401
+    import pyarrow as pa
+
+    from pyspark.sql.pandas.types import to_arrow_type
 
 
 @unittest.skipIf(
@@ -123,6 +127,41 @@ class ConverterTests(unittest.TestCase):
                 [[{"a": 1}, {"a": 2}, {"a": 3}, None], [{"a": 4}, {"a": 5}, None], None, 100]
             ),
         )
+
+    def test_converter_from_pandas_array_floating_point_nulls(self):
+        # NULLs in an array of floating-point values are NaN in the NumPy array.
+        for element_type, dtype in [
+            (FloatType(), "float32"),
+            (DoubleType(), "float64"),
+            (DoubleType(), "float32"),
+        ]:
+            for ignore_unexpected in [False, True]:
+                with self.subTest(
+                    element_type=element_type, dtype=dtype, ignore_unexpected=ignore_unexpected
+                ):
+                    value = np.array([1.5, np.nan], dtype=dtype)
+
+                    data_type = ArrayType(element_type)
+                    conv = _create_converter_from_pandas(
+                        data_type, ignore_unexpected_complex_type_values=ignore_unexpected
+                    )
+                    self.assertEqual(
+                        pa.Array.from_pandas(
+                            conv(pd.Series([value, None])), type=to_arrow_type(data_type)
+                        ).to_pylist(),
+                        [[1.5, None], None],
+                    )
+
+                    data_type = ArrayType(ArrayType(element_type))
+                    conv = _create_converter_from_pandas(
+                        data_type, ignore_unexpected_complex_type_values=ignore_unexpected
+                    )
+                    self.assertEqual(
+                        pa.Array.from_pandas(
+                            conv(pd.Series([[value, None]])), type=to_arrow_type(data_type)
+                        ).to_pylist(),
+                        [[[1.5, None], None]],
+                    )
 
     def test_converter_to_pandas_map(self):
         # _key_conv is None and _value_conv is None

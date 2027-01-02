@@ -1624,6 +1624,7 @@ def _create_converter_from_pandas(
     -------
     The converter of `pandas.Series`
     """
+    import numpy as np
     import pandas as pd
 
     if isinstance(data_type, (TimestampType, TimestampLTZNanosType)):
@@ -1657,6 +1658,14 @@ def _create_converter_from_pandas(
         else:
             return lambda pser: pser
 
+    def _to_list(value: Iterable) -> list:
+        # NULLs in an array of floating-point values are NaN in the NumPy array. PyArrow reads NaN
+        # as NULL only if it is a Python float. np.float64 is a subclass of float, but np.float32
+        # is not, so list(value) would keep the NaN.
+        if isinstance(value, np.ndarray) and value.dtype.kind == "f":
+            return value.tolist()
+        return list(value)
+
     def _converter(dt: DataType) -> Optional[Callable[[Any], Any]]:
         if isinstance(dt, ArrayType):
             _element_conv = _converter(dt.elementType)
@@ -1666,7 +1675,7 @@ def _create_converter_from_pandas(
 
                     def convert_array(value: Any) -> Any:
                         if isinstance(value, Iterable):
-                            return list(value)
+                            return _to_list(value)
                         else:
                             return value
 
@@ -1683,7 +1692,7 @@ def _create_converter_from_pandas(
                 if _element_conv is None:
 
                     def convert_array(value: Any) -> Any:
-                        return list(value)
+                        return _to_list(value)
 
                 else:
                     assert _element_conv is not None
