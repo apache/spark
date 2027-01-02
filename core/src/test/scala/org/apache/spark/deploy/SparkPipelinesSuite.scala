@@ -54,9 +54,9 @@ class SparkPipelinesSuite extends SparkSubmitTestUtils {
 
   test("only pipelines args") {
     val args = Array(
-      "run",
-      "--spec",
-      "spark-pipeline.yml"
+      "init",
+      "--name",
+      "myproject"
     )
     assert(
       SparkPipelines.constructSparkSubmitArgs(
@@ -67,9 +67,9 @@ class SparkPipelinesSuite extends SparkSubmitTestUtils {
         "--remote",
         "local",
         "abc/python/pyspark/pipelines/cli.py",
-        "run",
-        "--spec",
-        "spark-pipeline.yml"
+        "init",
+        "--name",
+        "myproject"
       )
     )
   }
@@ -77,7 +77,7 @@ class SparkPipelinesSuite extends SparkSubmitTestUtils {
   test("spark-submit and pipelines args") {
     val args = Array(
       "--remote",
-      "local[2]",
+      "sc://localhost:15002",
       "run",
       "--supervise",
       "--spec",
@@ -95,7 +95,7 @@ class SparkPipelinesSuite extends SparkSubmitTestUtils {
         "--conf",
         "spark.api.mode=connect",
         "--remote",
-        "local[2]",
+        "sc://localhost:15002",
         "abc/python/pyspark/pipelines/cli.py",
         "run",
         "--spec",
@@ -208,5 +208,30 @@ class SparkPipelinesSuite extends SparkSubmitTestUtils {
           "myproject"
         )
     )
+  }
+
+  test("SPARK-61826: run and dry-run need a Spark Connect server") {
+    val cliFile = "abc/python/pyspark/pipelines/cli.py"
+    Seq("run", "dry-run").foreach { command =>
+      Seq(Array(command), Array("--remote", "local", command)).foreach { args =>
+        intercept[SparkUserAppException] {
+          SparkPipelines.constructSparkSubmitArgs(pipelinesCliFile = cliFile, args = args)
+        }
+      }
+      assert(
+        SparkPipelines.constructSparkSubmitArgs(
+          pipelinesCliFile = cliFile, args = Array("--remote", "sc://localhost:15002", command)) ==
+          Seq("--conf", "spark.api.mode=connect", "--remote", "sc://localhost:15002", cliFile,
+            command))
+    }
+    // Help needs no server, and an option value that is the word "run" is not the command.
+    assert(
+      SparkPipelines.constructSparkSubmitArgs(pipelinesCliFile = cliFile, args = Array("run", "-h"))
+        == Seq("--conf", "spark.api.mode=connect", "--remote", "local", cliFile, "run", "--help"))
+    assert(
+      SparkPipelines.constructSparkSubmitArgs(
+        pipelinesCliFile = cliFile, args = Array("init", "--name", "run")) ==
+        Seq("--conf", "spark.api.mode=connect", "--remote", "local", cliFile, "init", "--name",
+          "run"))
   }
 }

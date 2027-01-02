@@ -19,17 +19,19 @@
 Implementation of spark-pipelines CLI.
 
 Example usage:
-    $ bin/spark-pipelines run --spec /path/to/pipeline.yaml
+    $ bin/spark-pipelines run --remote sc://localhost:15002 --spec /path/to/pipeline.yaml
 """
 
 import argparse
 import glob
 import importlib.util
 import os
+import shlex
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Generator, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Generator, List, Mapping, Optional, Sequence
 
 import yaml
 
@@ -283,6 +285,68 @@ def change_dir(path: Path) -> Generator[None, None, None]:
         os.chdir(prev)
 
 
+def apply_configuration_to_remote_session(
+    spark: SparkSession, configuration: Mapping[str, str]
+) -> Dict[str, str]:
+    """Sets the spec's configuration on the session of the Spark Connect server.
+
+    A static SQL setting or a core Spark setting in the spec cannot change a running server, which
+    keeps its own value and refuses the write. Those settings are reported once, with the server's
+    start command as the place for them, and the run goes on. Any other refusal is an error.
+
+    Returns the settings that were applied, without `spark.remote` and the refused ones, so that
+    the flows, which set the graph's SQL configuration again, run without the refused settings.
+    """
+    applied = {}
+    refused = []
+    for key, value in configuration.items():
+        if key == "spark.remote":
+            continue
+        try:
+            spark.conf.set(key, value)
+        except PySparkException as e:
+            if e.getCondition() not in ("CANNOT_MODIFY_STATIC_CONFIG", "CANNOT_MODIFY_CONFIG"):
+                raise
+            refused.append((key, value))
+        else:
+            applied[key] = value
+    if refused:
+        lines = [
+            "The following settings of the pipeline spec cannot be applied to a running Spark "
+            "Connect server, which keeps its own values:"
+        ]
+        lines.extend(f"  {key}: {value}" for key, value in refused)
+        lines.append("Pass them to the command that starts the server instead, for example:")
+        confs = " ".join(f"--conf {shlex.quote(f'{key}={value}')}" for key, value in refused)
+        lines.append(f"  sbin/start-connect-server.sh {confs}")
+        print("\n".join(lines), file=sys.stderr)
+    return applied
+
+
+def warn_if_tables_are_not_kept(spark: SparkSession, catalog: Optional[str]) -> None:
+    """Prints a message when the catalog the pipeline writes to keeps its tables only while the
+    Spark Connect server runs.
+
+    That is the session catalog, `spark_catalog`, when the server's
+    `spark.sql.catalogImplementation` is `in-memory`. Both values are read from the server through
+    the session. Catalog names are compared regardless of case, as Spark resolves them.
+    """
+    if (catalog or spark.catalog.currentCatalog()).lower() != "spark_catalog":
+        return
+    if spark.conf.get("spark.sql.catalogImplementation") != "in-memory":
+        return
+    print(
+        "The pipeline writes to the session catalog, spark_catalog, and the server keeps that "
+        "catalog's table metadata in memory (spark.sql.catalogImplementation is in-memory). The "
+        "tables this run creates are kept only while this Spark Connect server runs. To keep them "
+        "across server restarts, start the server with a catalog that keeps metadata, for example "
+        "with --conf spark.sql.catalogImplementation=hive, or with a connector catalog under "
+        "--conf spark.sql.catalog.<name>=<catalog class> and "
+        "--conf spark.sql.defaultCatalog=<name>.",
+        file=sys.stderr,
+    )
+
+
 def run(
     spec_path: Path,
     full_refresh: Sequence[str],
@@ -292,10 +356,14 @@ def run(
 ) -> None:
     """Run the pipeline defined with the given spec.
 
+    `run` and `dry-run` need `--remote` because a local server's in-memory catalog forgets the
+    tables while their storage stays.
+
     :param spec_path: Path to the pipeline specification file.
     :param full_refresh: List of datasets to reset and recompute.
     :param full_refresh_all: Perform a full graph reset and recompute.
     :param refresh: List of datasets to update.
+    :param dry: Whether to only validate the graph, without reading or writing data.
     """
     # Validate conflicting arguments
     if full_refresh_all:
@@ -317,42 +385,73 @@ def run(
     log_with_curr_timestamp(f"Loading pipeline spec from {spec_path}...")
     spec = load_pipeline_spec(spec_path)
 
-    log_with_curr_timestamp("Creating Spark session...")
-    spark_builder = SparkSession.builder.config(
-        "spark.sql.connect.serverStacktrace.enabled", "false"
-    )
-    for key, value in spec.configuration.items():
-        spark_builder = spark_builder.config(key, value)
+    # spark.remote is not read. The server is the one in SPARK_REMOTE, which spark-submit sets
+    # from --remote.
+    if "spark.remote" in spec.configuration:
+        print(
+            "The pipeline spec sets spark.remote, which is ignored; the run uses the Spark Connect "
+            "server given with --remote.",
+            file=sys.stderr,
+        )
 
-    spark = spark_builder.getOrCreate()
+    log_with_curr_timestamp("Creating Spark session...")
+    spark = SparkSession.builder.config(
+        "spark.sql.connect.serverStacktrace.enabled", "false"
+    ).getOrCreate()
     # Stop the session even if graph creation, registration, or the run itself fails, so a failure
     # after the session is created does not leak it.
     try:
-        log_with_curr_timestamp("Creating dataflow graph...")
-        dataflow_graph_id = create_dataflow_graph(
+        run_in_session(
             spark,
-            default_catalog=spec.catalog,
-            default_database=spec.database,
-            sql_conf=spec.configuration,
-        )
-
-        log_with_curr_timestamp("Registering graph elements...")
-        registry = SparkConnectGraphElementRegistry(spark, dataflow_graph_id)
-        register_definitions(spec_path, registry, spec, spark, dataflow_graph_id)
-
-        log_with_curr_timestamp("Starting run...")
-        result_iter = start_run(
-            spark,
-            dataflow_graph_id,
+            spec_path,
+            spec,
             full_refresh=full_refresh,
             full_refresh_all=full_refresh_all,
             refresh=refresh,
             dry=dry,
-            storage=spec.storage,
         )
-        handle_pipeline_events(result_iter)
     finally:
         spark.stop()
+
+
+def run_in_session(
+    spark: SparkSession,
+    spec_path: Path,
+    spec: PipelineSpec,
+    full_refresh: Sequence[str],
+    full_refresh_all: bool,
+    refresh: Sequence[str],
+    dry: bool,
+) -> None:
+    """Runs the pipeline on a session of its Spark Connect server: the steps of `run` after the
+    session is created. The other parameters are those of `run`, with the loaded spec.
+    """
+    sql_conf = apply_configuration_to_remote_session(spark, spec.configuration)
+    warn_if_tables_are_not_kept(spark, spec.catalog)
+
+    log_with_curr_timestamp("Creating dataflow graph...")
+    dataflow_graph_id = create_dataflow_graph(
+        spark,
+        default_catalog=spec.catalog,
+        default_database=spec.database,
+        sql_conf=sql_conf,
+    )
+
+    log_with_curr_timestamp("Registering graph elements...")
+    registry = SparkConnectGraphElementRegistry(spark, dataflow_graph_id)
+    register_definitions(spec_path, registry, spec, spark, dataflow_graph_id)
+
+    log_with_curr_timestamp("Starting run...")
+    result_iter = start_run(
+        spark,
+        dataflow_graph_id,
+        full_refresh=full_refresh,
+        full_refresh_all=full_refresh_all,
+        refresh=refresh,
+        dry=dry,
+        storage=spec.storage,
+    )
+    handle_pipeline_events(result_iter)
 
 
 def parse_table_list(value: str) -> List[str]:

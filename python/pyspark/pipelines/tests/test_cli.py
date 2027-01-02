@@ -15,10 +15,17 @@
 # limitations under the License.
 #
 
+import io
+import os
+import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
+import warnings
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from pyspark.errors import PySparkException
 from pyspark.testing.connectutils import (
@@ -32,12 +39,15 @@ if should_test_connect and have_yaml:
     from pyspark.pipelines.cli import (
         LibrariesGlob,
         PipelineSpec,
+        apply_configuration_to_remote_session,
         change_dir,
         find_pipeline_spec,
         load_pipeline_spec,
         register_definitions,
         run,
+        run_in_session,
         unpack_pipeline_spec,
+        warn_if_tables_are_not_kept,
     )
     from pyspark.pipelines.tests.local_graph_element_registry import LocalGraphElementRegistry
 
@@ -47,6 +57,14 @@ if should_test_connect and have_yaml:
     connect_requirement_message or yaml_requirement_message,
 )
 class CLIUtilityTests(ReusedConnectTestCase):
+    @classmethod
+    def conf(cls):
+        # The catalog tests read the server's static catalog setting, so it is pinned here rather
+        # than left to the default.
+        conf = super().conf()
+        conf.set("spark.sql.catalogImplementation", "in-memory")
+        return conf
+
     def test_load_pipeline_spec(self):
         with tempfile.NamedTemporaryFile(mode="w") as tmpfile:
             tmpfile.write("""
@@ -441,6 +459,279 @@ class CLIUtilityTests(ReusedConnectTestCase):
             self.assertEqual(
                 context.exception.getCondition(), "CONFLICTING_PIPELINE_REFRESH_OPTIONS"
             )
+
+    @unittest.skipIf("SPARK_HOME" not in os.environ, "SPARK_HOME is not set")
+    def test_run_without_spark_connect_server_is_refused(self):
+        self.check_refused_without_spark_connect_server("run")
+
+    @unittest.skipIf("SPARK_HOME" not in os.environ, "SPARK_HOME is not set")
+    def test_dry_run_without_spark_connect_server_is_refused(self):
+        self.check_refused_without_spark_connect_server("dry-run")
+
+    def check_refused_without_spark_connect_server(self, command):
+        # SPARK-61826: the launcher refuses the command before the Python process starts, so the
+        # project is left as it was. It refuses the command when --remote is missing, even if
+        # SPARK_REMOTE is set.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project = Path(temp_dir)
+            storage = project / "pipeline-storage"
+            (project / "spark-pipeline.yml").write_text(
+                textwrap.dedent(
+                    f"""
+                    name: refused
+                    storage: file://{storage}
+                    libraries:
+                      - glob:
+                          include: transformations/**
+                    """
+                )
+            )
+            (project / "transformations").mkdir()
+            (project / "transformations" / "one_row.sql").write_text(
+                "CREATE MATERIALIZED VIEW one_row AS SELECT 1 AS id"
+            )
+            files = sorted(project.rglob("*"))
+
+            result = subprocess.run(
+                [os.path.join(os.environ["SPARK_HOME"], "bin", "spark-pipelines"), command],
+                cwd=project,
+                env={
+                    **os.environ,
+                    "PYSPARK_PYTHON": sys.executable,
+                    "SPARK_REMOTE": "sc://localhost:15002",
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            # The launcher logs the refusal; under SPARK_TESTING its JVM logs to
+            # target/unit-tests.log in the current directory instead of the console.
+            test_log_file = project / "target" / "unit-tests.log"
+            output = result.stdout
+            if test_log_file.exists():
+                output += test_log_file.read_text()
+            self.assertIn(
+                "A pipeline run needs a Spark Connect server, and only --remote chooses it", output
+            )
+            self.assertIn("sbin/start-connect-server.sh", output)
+            self.assertIn("--remote sc://host:port", output)
+            self.assertFalse(storage.exists())
+            # That log file is the one file the command leaves.
+            test_log = {project / "target", test_log_file}
+            written = [path for path in sorted(project.rglob("*")) if path not in test_log]
+            self.assertEqual(written, files)
+
+    def test_spec_spark_remote_is_ignored(self):
+        # SPARK-61826: --remote wins over spark.remote in the spec. The spec's value is not passed
+        # to the session builder, and one line says it is ignored, whatever the value is.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            spec_path = Path(temp_dir) / "spark-pipeline.yaml"
+            for spec_remote in ["local", "sc://a:15002"]:
+                spec_path.write_text(
+                    f'{{"name": "test_pipeline", "storage": "storage_path", '
+                    f'"configuration": {{"spark.remote": "{spec_remote}"}}}}'
+                )
+                stderr = io.StringIO()
+                # SparkSession is patched so the builder's options can be read without connecting
+                # to the two servers, which do not exist.
+                with (
+                    patch.dict(os.environ, {"SPARK_REMOTE": "sc://b:15002"}),
+                    patch("pyspark.pipelines.cli.SparkSession") as session,
+                    patch("pyspark.pipelines.cli.run_in_session") as run_in_session_mock,
+                    redirect_stderr(stderr),
+                ):
+                    run(
+                        spec_path=spec_path,
+                        full_refresh=[],
+                        full_refresh_all=False,
+                        refresh=[],
+                        dry=False,
+                    )
+                for _, args, kwargs in session.mock_calls:
+                    self.assertNotIn("spark.remote", args)
+                    self.assertNotIn("spark.remote", kwargs.get("map", {}))
+                run_in_session_mock.assert_called_once()
+                ignored = (
+                    "The pipeline spec sets spark.remote, which is ignored; the run uses the Spark "
+                    "Connect server given with --remote."
+                )
+                self.assertEqual(stderr.getvalue().count(ignored), 1, stderr.getvalue())
+
+    IN_MEMORY_CATALOG_MESSAGE = "spark.sql.catalogImplementation is in-memory"
+    SERVER_ADVICE = "kept only while this Spark Connect server runs"
+
+    def test_in_memory_session_catalog_gets_message_once(self):
+        # SPARK-61826: the in-memory session catalog keeps tables only while the Spark Connect
+        # server runs, so a run that writes to it says so once, whether the spec names the catalog
+        # or not, and advises starting the server with a catalog that keeps metadata.
+        spark = self.session_with(
+            catalog_implementation="in-memory", current_catalog="spark_catalog"
+        )
+        # Spark resolves catalog names regardless of case.
+        mixed_case = self.session_with(
+            catalog_implementation="in-memory", current_catalog="Spark_Catalog"
+        )
+        cases = [
+            (spark, None),
+            (spark, "spark_catalog"),
+            (spark, "SPARK_CATALOG"),
+            (mixed_case, None),
+        ]
+        for session, catalog in cases:
+            output = self.catalog_message(session, catalog)
+            self.assertEqual(output.count(self.IN_MEMORY_CATALOG_MESSAGE), 1, output)
+            self.assertIn(self.SERVER_ADVICE, output)
+            self.assertIn("--conf spark.sql.catalogImplementation=hive", output)
+            self.assertIn("spark.sql.catalog.<name>", output)
+            self.assertIn("--conf spark.sql.defaultCatalog=<name>", output)
+
+    def test_in_memory_session_catalog_is_read_through_the_session(self):
+        # SPARK-61826: both values come from the server through the session. The suite's server
+        # is started with spark.sql.catalogImplementation set to in-memory; see conf().
+        self.assertEqual(self.spark.conf.get("spark.sql.catalogImplementation"), "in-memory")
+        self.assertEqual(self.spark.catalog.currentCatalog(), "spark_catalog")
+        output = self.catalog_message(self.spark, None)
+        self.assertEqual(output.count(self.IN_MEMORY_CATALOG_MESSAGE), 1, output)
+        self.assertIn(self.SERVER_ADVICE, output)
+
+    def test_hive_session_catalog_gets_no_message(self):
+        # SPARK-61826: a Hive metastore keeps the session catalog's metadata across server restarts.
+        spark = self.session_with(catalog_implementation="hive", current_catalog="spark_catalog")
+        self.assertEqual(self.catalog_message(spark, None), "")
+        self.assertEqual(self.catalog_message(spark, "spark_catalog"), "")
+
+    def test_connector_catalog_gets_no_message(self):
+        # SPARK-61826: a connector catalog named in the spec, or current in the session, keeps its
+        # own metadata, so the session catalog's setting does not matter.
+        spark = self.session_with(
+            catalog_implementation="in-memory", current_catalog="spark_catalog"
+        )
+        self.assertEqual(self.catalog_message(spark, "lakehouse"), "")
+        spark = self.session_with(catalog_implementation="in-memory", current_catalog="lakehouse")
+        self.assertEqual(self.catalog_message(spark, None), "")
+
+    def session_with(self, catalog_implementation, current_catalog):
+        # Stands in for a Spark Connect session so a test can choose the server's catalog settings,
+        # which are static and cannot be changed on the running test server.
+        spark = Mock()
+        spark.conf.get.return_value = catalog_implementation
+        spark.catalog.currentCatalog.return_value = current_catalog
+        return spark
+
+    def catalog_message(self, spark, catalog):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            warn_if_tables_are_not_kept(spark, catalog)
+        return stderr.getvalue()
+
+    STATIC_SETTING_MESSAGE = "cannot be applied to a running Spark Connect server"
+
+    def test_remote_server_keeps_its_static_settings(self):
+        # SPARK-61826: a server that is already running refuses a static setting from the spec. The
+        # run reports that once, in its own words rather than through the session builder's generic
+        # warning, applies the other settings and goes on.
+        configuration = {
+            "spark.remote": "sc://localhost:15002",
+            "spark.sql.catalogImplementation": "hive",
+            "spark.sql.warehouse.dir": "/tmp/spark warehouse",
+            "spark.sql.shuffle.partitions": "7",
+            "spark.sql.catalog.lakehouse": "org.example.LakehouseCatalog",
+        }
+        stderr = io.StringIO()
+        with warnings.catch_warnings(record=True) as caught, redirect_stderr(stderr):
+            warnings.simplefilter("always")
+            try:
+                applied = apply_configuration_to_remote_session(self.spark, configuration)
+                self.assertEqual(
+                    applied,
+                    {
+                        "spark.sql.shuffle.partitions": "7",
+                        "spark.sql.catalog.lakehouse": "org.example.LakehouseCatalog",
+                    },
+                )
+                self.assertEqual(self.spark.conf.get("spark.sql.shuffle.partitions"), "7")
+                self.assertEqual(
+                    self.spark.conf.get("spark.sql.catalog.lakehouse"),
+                    "org.example.LakehouseCatalog",
+                )
+                self.assertEqual(
+                    self.spark.conf.get("spark.sql.catalogImplementation"), "in-memory"
+                )
+            finally:
+                self.spark.conf.unset("spark.sql.shuffle.partitions")
+                self.spark.conf.unset("spark.sql.catalog.lakehouse")
+        self.assertEqual([str(w.message) for w in caught], [])
+        output = stderr.getvalue()
+        self.assertEqual(output.count(self.STATIC_SETTING_MESSAGE), 1, output)
+        self.assertIn("spark.sql.catalogImplementation: hive", output)
+        self.assertIn("spark.sql.warehouse.dir: /tmp/spark warehouse", output)
+        # One server start command lists every refused setting, each quoted for the shell.
+        self.assertIn(
+            "  sbin/start-connect-server.sh --conf spark.sql.catalogImplementation=hive "
+            "--conf 'spark.sql.warehouse.dir=/tmp/spark warehouse'\n",
+            output,
+        )
+        self.assertNotIn("spark.sql.shuffle.partitions", output)
+        self.assertNotIn("spark.sql.catalog.lakehouse", output)
+
+    def test_remote_server_rejects_other_settings_as_errors(self):
+        # SPARK-61826: only a setting the server owns is reported and skipped; any other refusal,
+        # such as a value the server does not accept, fails the run with the server's error.
+        with self.assertRaises(PySparkException) as context:
+            apply_configuration_to_remote_session(
+                self.spark, {"spark.sql.shuffle.partitions": "not a number"}
+            )
+        self.assertEqual(context.exception.getCondition(), "INVALID_CONF_VALUE.TYPE_MISMATCH")
+
+    def test_flows_run_without_the_settings_the_server_refuses(self):
+        # SPARK-61826: a setting the server refuses is left out of the graph's SQL configuration,
+        # which every flow sets again, so the flows run instead of failing with
+        # CANNOT_MODIFY_STATIC_CONFIG.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project = Path(temp_dir)
+            spec_path = project / "spark-pipeline.yml"
+            spec_path.write_text(
+                textwrap.dedent(
+                    f"""
+                    name: static_setting
+                    storage: file://{project / "pipeline-storage"}
+                    configuration:
+                      spark.sql.catalogImplementation: hive
+                      spark.sql.shuffle.partitions: "7"
+                    libraries:
+                      - glob:
+                          include: transformations/**
+                    """
+                )
+            )
+            (project / "transformations").mkdir()
+            (project / "transformations" / "one_row.sql").write_text(
+                "CREATE MATERIALIZED VIEW static_setting_one_row AS SELECT 1 AS id"
+            )
+            stderr = io.StringIO()
+            # run() builds its own session through the builder, so the steps of `run` after the
+            # session is created are driven on the suite's session.
+            try:
+                with redirect_stderr(stderr):
+                    run_in_session(
+                        self.spark,
+                        spec_path,
+                        load_pipeline_spec(spec_path),
+                        full_refresh=[],
+                        full_refresh_all=False,
+                        refresh=[],
+                        dry=False,
+                    )
+                rows = self.spark.table("static_setting_one_row").collect()
+                self.assertEqual([row.id for row in rows], [1])
+            finally:
+                self.spark.sql("DROP TABLE IF EXISTS static_setting_one_row")
+                self.spark.conf.unset("spark.sql.shuffle.partitions")
+        output = stderr.getvalue()
+        self.assertEqual(output.count(self.STATIC_SETTING_MESSAGE), 1, output)
+        self.assertIn("spark.sql.catalogImplementation: hive", output)
 
     def test_parse_table_list_single_table(self):
         """Test parsing a single table name."""
