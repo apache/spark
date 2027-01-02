@@ -146,6 +146,47 @@ class SeriesComputeMixin:
 
         self.assert_eq(psser.shift(periods=0), pser.shift(periods=0))
 
+    def test_shift_missing_values(self):
+        # SPARK-63355: fill_value is only for the rows introduced by the shift.
+        for pser, fill_value in [
+            (pd.Series([1.0, np.nan, 3.0, 4.0], name="x"), 0),
+            (pd.Series([1, None, 3, 4], dtype="Int64", name="x"), 0),
+            (pd.Series(["a", None, "c", "d"], name="x"), "z"),
+        ]:
+            psser = ps.from_pandas(pser)
+            for periods in [1, -2, 5]:
+                with self.subTest(dtype=pser.dtype, periods=periods):
+                    self.assert_eq(psser.shift(periods), pser.shift(periods))
+                    self.assert_eq(
+                        psser.shift(periods, fill_value=fill_value),
+                        pser.shift(periods, fill_value=fill_value),
+                    )
+
+        # NaN in Spark, which from_pandas would convert to null.
+        pser = pd.Series([1.0, np.nan, 3.0, 4.0], name="x")
+        psser = self.spark.createDataFrame([(x,) for x in pser], "x double").pandas_api()["x"]
+        self.assert_eq(psser.shift(1, fill_value=9), pser.shift(1, fill_value=9))
+        self.assert_eq(psser.shift(1, fill_value=9).sum(), pser.shift(1, fill_value=9).sum())
+
+    def test_shift_non_numeric(self):
+        # SPARK-63280: isnan does not accept these types.
+        for pser, fill_value in [
+            (
+                pd.Series([pd.Timestamp("2024-01-01"), pd.NaT, pd.Timestamp("2024-01-03")]),
+                pd.Timestamp("2020-01-01"),
+            ),
+            (pd.Series(pd.to_timedelta([1, None, 3], unit="D")), pd.Timedelta(5, "D")),
+            (pd.Series([True, None, False], dtype="boolean"), False),
+        ]:
+            psser = ps.from_pandas(pser)
+            for periods in [1, -1]:
+                with self.subTest(dtype=pser.dtype, periods=periods):
+                    self.assert_eq(psser.shift(periods), pser.shift(periods))
+                    self.assert_eq(
+                        psser.shift(periods, fill_value=fill_value),
+                        pser.shift(periods, fill_value=fill_value),
+                    )
+
     def test_diff(self):
         pser = pd.Series([10, 20, 15, 30, 45], name="x")
         psser = ps.Series(pser)

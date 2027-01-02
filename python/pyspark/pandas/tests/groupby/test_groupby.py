@@ -254,6 +254,29 @@ class GroupByTestsMixin:
             pdf.groupby([("x", "a"), ("x", "b")]).shift(periods=-1, fill_value=0).sort_index(),
         )
 
+    def test_shift_missing_values(self):
+        pdf = pd.DataFrame(
+            {
+                "a": ["x", "x", "x", "y", "y"],
+                "b": [1.0, np.nan, 3.0, 4.0, np.nan],
+                "c": pd.to_datetime(["2024-01-01", None, "2024-01-03", "2024-01-04", None]),
+            }
+        )
+        psdf = ps.from_pandas(pdf)
+
+        for periods in [1, -1]:
+            with self.subTest(periods=periods):
+                # SPARK-63355: fill_value is only for the rows introduced by the shift.
+                self.assert_eq(
+                    psdf.groupby("a").b.shift(periods, fill_value=0).sort_index(),
+                    pdf.groupby("a").b.shift(periods, fill_value=0).sort_index(),
+                )
+                # SPARK-63280: isnan does not accept timestamps.
+                self.assert_eq(
+                    psdf.groupby("a").shift(periods).sort_index(),
+                    pdf.groupby("a").shift(periods).sort_index(),
+                )
+
     @staticmethod
     def test_is_multi_agg_with_relabel():
         assert is_multi_agg_with_relabel(a="max") is False
