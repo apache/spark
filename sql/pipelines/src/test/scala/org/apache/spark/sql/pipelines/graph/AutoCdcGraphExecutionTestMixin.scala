@@ -37,6 +37,7 @@ import org.apache.spark.sql.pipelines.common.RunState
 import org.apache.spark.sql.pipelines.logging.RunProgress
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.StructType
 
 /**
  * Shared helpers for AutoCDC end-to-end graph-execution test suites.
@@ -249,9 +250,14 @@ trait AutoCdcGraphExecutionTestMixin extends BeforeAndAfterEach {
       columnSelection: Option[ColumnSelection] = None,
       deleteCondition: Option[Column] = None,
       scdType: ScdType = ScdType.Type1,
-      trackHistorySelection: Option[ColumnSelection] = None): TestGraphRegistrationContext =
+      trackHistorySelection: Option[ColumnSelection] = None,
+      specifiedSchema: Option[StructType] = None): TestGraphRegistrationContext =
     new TestGraphRegistrationContext(spark) {
-      registerTable(target, catalog = Some(catalog), database = Some(namespace))
+      registerTable(
+        target,
+        specifiedSchema = specifiedSchema,
+        catalog = Some(catalog),
+        database = Some(namespace))
       registerFlow(autoCdcFlow(
         name = flowName,
         target = target,

@@ -44,13 +44,20 @@ case class Scd1BatchProcessor(
     resolvedSequencingType: DataType,
     reconciliationStrategy: Scd1ReconciliationStrategy = Scd1RowLevelReconciliation) {
 
+  /**
+   * [[resolvedSequencingType]] with all nested fields nullable, the type that the intermediate
+   * DataFrames use for sequences. Aggregates and tables don't always keep NOT NULL of the fields
+   * of a struct sequence, and a cast can't add it back.
+   */
+  private val nullableSequencingType: DataType = resolvedSequencingType.asNullable
+
   /** Reconciles a validated CDC microbatch into the form consumed by the table merges. */
   private[autocdc] def reconcileMicrobatch(
       validatedBatchDf: DataFrame,
       auxiliaryTableDf: DataFrame): DataFrame =
     reconciliationStrategy.reconcileMicrobatch(
       changeArgs = changeArgs,
-      resolvedSequencingType = resolvedSequencingType,
+      resolvedSequencingType = nullableSequencingType,
       validatedBatchDf = validatedBatchDf,
       auxiliaryTableDf = auxiliaryTableDf
     )
