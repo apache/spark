@@ -184,6 +184,21 @@ class SeriesMissingDataMixin:
         with self.assertRaisesRegex(NotImplementedError, msg):
             psser.replace(regex=unsupported_regex, value="new")
 
+    def test_replace_fractional_keys(self):
+        # SPARK-63335: do not truncate fractional search keys to match integers.
+        pser = pd.Series([1, 2, 3, -1])
+        psser = ps.from_pandas(pser)
+        for ansi in [True, False]:
+            with self.sql_conf({"spark.sql.ansi.enabled": ansi}):
+                for args in [
+                    (1.7, 9),
+                    ([-1.7, 2.0], 9),
+                    ({1.7: 9, 2: 8},),
+                    ([1.7, 2], [9, 8]),
+                ]:
+                    with self.subTest(ansi=ansi, args=args):
+                        self.assert_eq(psser.replace(*args), pser.replace(*args))
+
     def test_bfill(self):
         pdf = pd.DataFrame({"x": [np.nan, 2, 3, 4, np.nan, 6], "y": [np.nan, 2, 3, 4, np.nan, 6]})
         psdf = ps.from_pandas(pdf)

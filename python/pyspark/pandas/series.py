@@ -135,6 +135,7 @@ from pyspark.sql.types import (
     DoubleType,
     FloatType,
     IntegerType,
+    IntegralType,
     LongType,
     NullType,
     NumericType,
@@ -5326,6 +5327,21 @@ class Series(Frame, IndexOpsMixin, Generic[T]):
         spark_session = self._internal.spark_frame.sparkSession
         ansi_mode = is_ansi_mode_enabled(spark_session)
         col_type = self.spark.data_type
+
+        if isinstance(col_type, IntegralType):
+            # SPARK-63335: casting a fractional key to an integer can create a false
+            # match. Keep NaN keys for the missing-value handling below.
+            def can_match(key: Any) -> bool:
+                return not isinstance(key, (float, np.floating)) or pd.isna(key) or key.is_integer()
+
+            if isinstance(to_replace, dict):
+                to_replace = {k: v for k, v in to_replace.items() if can_match(k)}
+            elif isinstance(to_replace, list):
+                to_replace = [k for k in to_replace if can_match(k)]
+                if not to_replace:
+                    return self.copy()
+            elif not can_match(to_replace):
+                return self.copy()
 
         if isinstance(to_replace, dict):
             is_start = True
