@@ -731,6 +731,11 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
     if (substring.numBytes == 0) {
       return true;
     }
+    if (substring.numBytes == 1) {
+      // Single-byte needle (e.g. `LIKE '%x%'` with an ASCII character): a word-at-a-time byte
+      // search beats the byte-by-byte single-byte fallback of `indexOf` below.
+      return ByteArrayMethods.containsByte(base, offset, numBytes, substring.getByte(0));
+    }
 
     return ByteArrayMethods.indexOf(
         base, offset, numBytes, substring.base, substring.offset, substring.numBytes, 0) >= 0;
