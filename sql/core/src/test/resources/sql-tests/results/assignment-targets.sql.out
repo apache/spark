@@ -449,7 +449,14 @@ org.apache.spark.sql.AnalysisException
   "sqlState" : "42608",
   "messageParameters" : {
     "target" : "`s`.`a`"
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 15,
+    "stopIndex" : 21,
+    "fragment" : "DEFAULT"
+  } ]
 }
 
 
@@ -464,7 +471,14 @@ org.apache.spark.sql.AnalysisException
   "sqlState" : "42608",
   "messageParameters" : {
     "target" : "`s`.`a`"
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 15,
+    "stopIndex" : 19,
+    "fragment" : "UNSET"
+  } ]
 }
 
 
@@ -479,7 +493,14 @@ org.apache.spark.sql.AnalysisException
   "sqlState" : "42608",
   "messageParameters" : {
     "target" : "`i`"
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 13,
+    "stopIndex" : 17,
+    "fragment" : "UNSET"
+  } ]
 }
 
 

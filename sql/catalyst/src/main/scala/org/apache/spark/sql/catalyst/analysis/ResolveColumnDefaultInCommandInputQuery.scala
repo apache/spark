@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, VariableReference}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_ATTRIBUTE
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{containsExplicitDefaultColumn, getDefaultValueExprOrNullLit, isExplicitDefaultColumn}
 import org.apache.spark.sql.connector.catalog.CatalogManager
@@ -90,10 +91,10 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
         // The assignment to the variable checks the nested NOT NULL fields.
         val field = StructField(v.identifier.name, v.dataType.asNullable, v.nullable)
           .withCurrentDefaultValue(v.varDef.defaultValueSQL)
-        () => getDefaultValueExprOrNullLit(field)
+        (_: Origin) => getDefaultValueExprOrNullLit(field)
       case part =>
-        () => throw QueryCompilationErrors.invalidDefaultAssignmentTargetError(
-          AssignmentTargetResolution.writtenVariable(part))
+        (origin: Origin) => throw QueryCompilationErrors.invalidDefaultAssignmentTargetError(
+          AssignmentTargetResolution.writtenVariable(part), origin)
     }
     // We match the query schema with the SET variable schema by position. If the n-th
     // column of the query is the DEFAULT column, we should get the default value expression
@@ -105,8 +106,8 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
     target.isInstanceOf[VariableReference] ||
       (target.resolved && AssignmentTargetResolution.isPart(target))
 
-  private def defaultValues(schema: Seq[StructField]): Seq[() => Expression] =
-    schema.map(field => () => getDefaultValueExprOrNullLit(field))
+  private def defaultValues(schema: Seq[StructField]): Seq[Origin => Expression] =
+    schema.map(field => (_: Origin) => getDefaultValueExprOrNullLit(field))
 
   /**
    * Resolves the column "DEFAULT" in [[Project]] and [[UnresolvedInlineTable]]. A column is a
@@ -124,11 +125,12 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
    *    [[Project]], or [[Aggregate]], or [[SubqueryAlias]].
    *
    * @param defaultValues the default value of each expected column. It is computed only for a
-   *                      "DEFAULT" column, and fails if the target has no default value.
+   *                      "DEFAULT" column, from its position in the query for error messages,
+   *                      and fails if the target has no default value.
    */
   private def resolveColumnDefault(
       plan: LogicalPlan,
-      defaultValues: Seq[() => Expression],
+      defaultValues: Seq[Origin => Expression],
       acceptProject: Boolean = true,
       acceptInlineTable: Boolean = true): LogicalPlan = {
     plan match {
@@ -145,7 +147,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
           p.projectList.length <= defaultValues.length =>
         val newProjectList = p.projectList.zipWithIndex.map {
           case (u: UnresolvedAttribute, i) if isExplicitDefaultColumn(u) =>
-            Alias(defaultValues(i)(), u.name)()
+            Alias(defaultValues(i)(u.origin), u.name)()
           case (other, _) if containsExplicitDefaultColumn(other) =>
             throw QueryCompilationErrors
               .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()
@@ -165,7 +167,7 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
         val newRows = inlineTable.rows.map { exprs =>
           exprs.zipWithIndex.map {
             case (u: UnresolvedAttribute, i) if isExplicitDefaultColumn(u) =>
-              defaultValues(i)()
+              defaultValues(i)(u.origin)
             case (other, _) if containsExplicitDefaultColumn(other) =>
               throw QueryCompilationErrors
                 .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()

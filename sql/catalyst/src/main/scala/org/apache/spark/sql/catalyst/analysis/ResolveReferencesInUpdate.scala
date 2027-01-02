@@ -18,10 +18,9 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
+import org.apache.spark.sql.catalyst.expressions.{Expression, LambdaFunction}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, UpdateTable}
-import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.resolveColumnDefaultInAssignmentValue
-import org.apache.spark.sql.catalyst.util.StringUtils
 import org.apache.spark.sql.connector.catalog.CatalogManager
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
@@ -82,7 +81,8 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
       resolved
     }
 
-    if (checkValues) {
+    // `CheckAnalysis` reports a name in a value that is not resolved.
+    if (checkValues && !newAssignments.exists(a => hasUnresolvedName(a.value))) {
       AssignmentTargetResolution.checkOverlappingKeys(newAssignments)
     }
 
@@ -100,22 +100,19 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
    */
   private def resolveKeys(u: UpdateTable): Seq[Assignment] = u.assignments.map { assign =>
     val resolved = AssignmentTargetResolution.resolveKey(assign)(resolveExprInAssignment(_, u))
-    if (!u.skipSchemaResolution) {
-      resolved.key match {
-        case name: UnresolvedAttribute => failUnresolvedKey(name.nameParts, name.origin, u)
-        case target: UnresolvedAssignmentTarget =>
-          failUnresolvedKey(target.nameParts, target.origin, u)
-        case _ =>
-      }
+    resolved.key match {
+      case _: UnresolvedAttribute if u.skipSchemaResolution =>
+      case key if !key.resolved =>
+        AssignmentTargetResolution.failColumnNotFound(key, u.table.output)
+      case _ =>
     }
     resolved
   }
 
-  private def failUnresolvedKey(nameParts: Seq[String], origin: Origin, u: UpdateTable): Nothing = {
-    val name = UnresolvedAttribute(nameParts).sql
-    val candidates = StringUtils.orderSuggestedIdentifiersBySimilarity(
-      name, u.inputSet.toSeq.map(attr => attr.qualifier :+ attr.name))
-    throw QueryCompilationErrors.unresolvedAttributeError(
-      "UNRESOLVED_COLUMN", name, candidates, origin)
+  // The names in a lambda function are resolved by another rule.
+  private def hasUnresolvedName(value: Expression): Boolean = value match {
+    case _: UnresolvedAttribute => true
+    case _: LambdaFunction => false
+    case other => other.children.exists(hasUnresolvedName)
   }
 }

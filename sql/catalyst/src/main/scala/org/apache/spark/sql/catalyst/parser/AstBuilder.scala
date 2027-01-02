@@ -8750,11 +8750,9 @@ class AstBuilder extends DataTypeAstBuilder
         }
         val varNamedExpr = assignmentValue(assign.value) match {
           case n: NamedExpression => n
-          case e =>
-            val alias = Alias(e, visitMultipartIdentifier(assign.key.name).last)()
-            if (assignmentTargetsEnabled) AssignmentTargetResolution.markAssignedValue(alias)
-            alias
+          case e => Alias(e, visitMultipartIdentifier(assign.key.name).last)()
         }
+        if (assignmentTargetsEnabled) AssignmentTargetResolution.markAssignedValue(varNamedExpr)
         (target, varNamedExpr)
       }.toSeq.unzip
       SetVariable(variables, Project(values, OneRowRelation()))

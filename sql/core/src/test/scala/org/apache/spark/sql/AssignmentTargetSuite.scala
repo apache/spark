@@ -67,11 +67,19 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     checkTargetError(
       statement, "OVERLAPPING_ASSIGNMENTS", Map("target1" -> target1, "target2" -> target2))
 
-  /** Runs the test once with each analyzer. The single-pass one does not fall back. */
+  // By default, tests try the single-pass analyzer first, and fall back to the fixed-point one.
+  private def withAnalyzer(singlePass: Boolean)(body: => Unit): Unit =
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString,
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false")(body)
+
+  /** Runs the test once with each analyzer. */
   private def testSet(name: String)(body: => Unit): Unit = {
-    Seq("fixed-point" -> "false", "single-pass" -> "true").foreach { case (analyzer, enabled) =>
+    Seq("fixed-point" -> false, "single-pass" -> true).foreach { case (analyzer, singlePass) =>
       test(s"$name ($analyzer)") {
-        withSessionVariable("s", "p", "i", "arr", "sa", "m", "nn", "d", "session") {
+        withSessionVariable(
+            "s", "p", "i", "arr", "sa", "m", "nn", "d", "session", "a", "b", "x", "t") {
           sql("DECLARE VARIABLE s DEFAULT " +
             "named_struct('a', 1, 'b', 'one', 'c', named_struct('x', 10, 'y', 20))")
           sql("DECLARE VARIABLE p STRUCT<a INT, b INT>")
@@ -79,7 +87,7 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
           sql("DECLARE VARIABLE arr ARRAY<INT> DEFAULT array(1, 2)")
           sql("DECLARE VARIABLE sa DEFAULT array(named_struct('f', 1))")
           sql("DECLARE VARIABLE m MAP<STRING, INT> DEFAULT map('a', 1)")
-          withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> enabled)(body)
+          withAnalyzer(singlePass)(body)
         }
       }
     }
@@ -91,19 +99,19 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
       sql("DECLARE VARIABLE s DEFAULT " +
         "named_struct('a', 1, 'b', 'one', 'c', named_struct('x', 10, 'y', 20))")
       sql("DECLARE VARIABLE i INT DEFAULT 0")
-      withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false")(body)
+      withAnalyzer(singlePass = false)(body)
     }
   }
 
   // The single-pass analyzer does not support the deserializer that reads the rows.
   private def checkQuery(query: String, expected: Row): Unit =
-    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
+    withAnalyzer(singlePass = false) {
       checkAnswer(sql(query), expected)
     }
 
   private def declare(variable: String): Unit =
-    withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false") {
-      sql(s"DECLARE VARIABLE $variable")
+    withAnalyzer(singlePass = false) {
+      sql(s"DECLARE OR REPLACE VARIABLE $variable")
     }
 
   private def checkS(a: Any, b: Any, c: Any): Unit =
@@ -152,6 +160,21 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     sql("SET VAR s['a'] = 1, s['b'] = 'two', i = s.a + 1")
     checkS(1, "two", Row(5, 20))
     checkQuery("SELECT i", Row(12))
+    // A value that is only a name.
+    declare("a INT DEFAULT 100")
+    declare("b INT DEFAULT 200")
+    declare("x INT")
+    declare("t DEFAULT named_struct('a', 7)")
+    sql("SET VAR x = s.a, b = a")
+    checkQuery("SELECT x, b", Row(1, 100))
+    sql("SET VAR b = s.a, a = s.c.x, x = b")
+    checkQuery("SELECT a, b, x", Row(5, 1, 100))
+    sql("SET VAR x = s.a, b = t.a, i = a")
+    checkQuery("SELECT x, b, i", Row(1, 7, 5))
+    sql("SET VAR x = s.a, b = a + identifier('a'), i = a + 1")
+    checkQuery("SELECT x, b, i", Row(1, 10, 6))
+    sql("SET VAR x = s.a, a = 50, arr = transform(array(1, 2), e -> e + a + x)")
+    checkQuery("SELECT x, a, arr", Row(1, 50, Seq(7, 8)))
     // The aliases in a query can be referenced as in any other query.
     sql("SET VAR (i, s.a) = (SELECT 3 AS i, i + 1)")
     checkS(4, "two", Row(5, 20))
@@ -166,8 +189,11 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     sql("SET VAR s.a = explode(array(8)), i = s.a")
     checkS(8, "one", Row(10, 20))
     checkQuery("SELECT i", Row(0))
+    sql("SET VAR i = explode(array(9)), s.c.x = element_at(transform(array(1), e -> e + i), 1)")
+    checkS(8, "one", Row(1, 20))
+    checkQuery("SELECT i", Row(9))
     sql("SET VAR s.a = explode(CAST(array() AS ARRAY<INT>))")
-    checkS(null, "one", Row(10, 20))
+    checkS(null, "one", Row(1, 20))
   }
 
   testSet("SET VAR checks NOT NULL fields") {
@@ -233,6 +259,33 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     checkS(null, "one", Row(10, 7))
   }
 
+  testSet("SET VAR with a query keeps the other fields of any type") {
+    Seq(
+      "STRING" -> "'x'",
+      "STRING COLLATE UTF8_LCASE" -> "'x' COLLATE UTF8_LCASE",
+      "CHAR(3)" -> "'x  '",
+      "VARCHAR(3)" -> "'x'",
+      "BINARY" -> "X'01'",
+      "DECIMAL(10, 2)" -> "1.50BD",
+      "DATE" -> "DATE'2026-01-02'",
+      "TIME" -> "TIME'10:11:12'",
+      "TIMESTAMP_NTZ" -> "TIMESTAMP_NTZ'2026-01-02 03:04:05'",
+      "INTERVAL" -> "make_interval(1, 2)",
+      "INTERVAL DAY TO SECOND" -> "INTERVAL '1 02:03:04' DAY TO SECOND",
+      "VARIANT" -> "parse_json('[1]')",
+      "MAP<STRING, INT>" -> "map('k', 1)",
+      "STRUCT<f INT NOT NULL>" -> "named_struct('f', 1)"
+    ).foreach { case (dataType, value) => withClue(s"$dataType: ") {
+      declare(s"d STRUCT<v $dataType, w $dataType>")
+      sql(s"SET VAR d.w = $value")
+      sql(s"SET VAR (d.v) = (SELECT $value FROM range(1))")
+      checkQuery(s"SELECT to_json(named_struct('c', CAST(d.v AS STRING))) = " +
+        s"to_json(named_struct('c', CAST(d.w AS STRING))), d.v IS NULL", Row(true, false))
+      sql(s"SET VAR (d.v) = (SELECT $value WHERE false)")
+      checkQuery("SELECT d.v IS NULL, d.w IS NULL", Row(true, false))
+    } }
+  }
+
   testSet("SET VAR with a target that cannot be resolved") {
     checkTargetError("SET VAR nosuch.a = 1", "UNRESOLVED_VARIABLE",
       Map("variableName" -> "`nosuch`.`a`"))
@@ -249,6 +302,7 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     }
     checkCondition("SET VAR sa.f = 5", "INVALID_EXTRACT_FIELD")
     checkCondition("SET VAR sa['f'] = 5", "INVALID_EXTRACT_FIELD")
+    checkCondition("SET VAR sa.z = 5", "FIELD_NOT_FOUND")
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
       checkCondition("SET VAR s.A = 7", "FIELD_NOT_FOUND")
     }
@@ -349,6 +403,11 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     withSessionVariable("i") {
       sql("DECLARE VARIABLE i INT")
       checkDuplicate("EXECUTE IMMEDIATE 'SELECT 1, 2' INTO i, session.i", "`i`, `session`.`i`")
+      withSQLConf(SQLConf.SQL_SCRIPTING_CURSOR_ENABLED.key -> "true") {
+        checkDuplicate(
+          "BEGIN DECLARE c CURSOR FOR SELECT 1, 2; OPEN c; FETCH c INTO i, session.i; END",
+          "`i`, `session`.`i`")
+      }
     }
   }
 
@@ -426,12 +485,18 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
         checkCondition(
           statement("s.a = DEFAULT, nosuch.a = 1, s.z = 1"), "UNRESOLVED_COLUMN.WITH_SUGGESTION")
         checkCondition(statement("s.z = 1, nosuch = 1"), "FIELD_NOT_FOUND")
+        // These names are functions if there is no such column.
+        checkCondition(statement("user = 'x'"), "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+        checkCondition(statement("current_date['a'] = 1"), "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+        checkCondition(
+          statement("s.a = nosuch, s.a = 1"), "UNRESOLVED_COLUMN.WITH_SUGGESTION")
         checkCondition(statement("s['z'] = 1"), "FIELD_NOT_FOUND")
         checkCondition(statement("s[concat('a')] = 1"), "INVALID_EXTRACT_FIELD_TYPE")
         checkCondition(statement("n.x = 1"), "INVALID_EXTRACT_BASE_FIELD_TYPE")
         checkCondition(statement("n[0] = 1"), "INVALID_EXTRACT_BASE_FIELD_TYPE")
         checkCondition(statement("sa.f = 1"), "INVALID_EXTRACT_FIELD")
         checkCondition(statement("sa['f'] = 1"), "INVALID_EXTRACT_FIELD")
+        checkCondition(statement("sa.z = 1"), "FIELD_NOT_FOUND")
         checkCondition(statement("arr.f = 1"), "INVALID_EXTRACT_FIELD")
 
         checkUnsupportedTarget(statement("t.arr[t.n] = 5"), "`t`.`arr`[t.n]")
@@ -441,6 +506,17 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
       }
       checkUnsupportedTarget(merge("t.arr[u.v] = u.v"), "`t`.`arr`[u.v]")
       checkTable(Row(1, "one", Row(10, 20)), null)
+    }
+  }
+
+  test("UPDATE of a table that accepts any schema") {
+    withTable("cat.t") {
+      sql("CREATE TABLE cat.t (id INT, s STRUCT<a: INT>) " +
+        "TBLPROPERTIES ('accept-any-schema' = 'true')")
+      // The table can have its own rules for a new column, but not for a part of one.
+      checkCondition("UPDATE cat.t SET nosuch[0] = 1", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+      checkCondition("UPDATE cat.t SET nosuch = UNSET", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+      checkDuplicate("UPDATE cat.t SET s.a = 1, s['a'] = 2", "`s`.`a`, `s`['a']")
     }
   }
 

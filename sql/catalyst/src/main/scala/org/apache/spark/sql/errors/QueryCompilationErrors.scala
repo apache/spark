@@ -1287,16 +1287,18 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("target1" -> target1, "target2" -> target2))
   }
 
-  def invalidDefaultAssignmentTargetError(target: String): Throwable = {
+  def invalidDefaultAssignmentTargetError(target: String, origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "INVALID_DEFAULT_ASSIGNMENT_TARGET",
-      messageParameters = Map("target" -> target))
+      messageParameters = Map("target" -> target),
+      origin = origin)
   }
 
-  def invalidUnsetAssignmentTargetError(target: String): Throwable = {
+  def invalidUnsetAssignmentTargetError(target: String, origin: Origin): Throwable = {
     new AnalysisException(
       errorClass = "INVALID_UNSET_ASSIGNMENT_TARGET",
-      messageParameters = Map("target" -> target))
+      messageParameters = Map("target" -> target),
+      origin = origin)
   }
 
   def unsupportedAssignmentTargetError(

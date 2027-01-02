@@ -19,15 +19,15 @@ package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CreateNamedStruct, Expression, ExtractValue, GetArrayItem, GetArrayStructFields, GetStructField, Inline, Literal, NamedExpression, NonNullLiteral, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, CreateNamedStruct, Expression, ExtractValue, GetArrayStructFields, GetStructField, Inline, Literal, NamedExpression, VariableReference}
 import org.apache.spark.sql.catalyst.expressions.aggregate.CollectList
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Assignment, Generate, Limit, LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, TreeNodeTag}
+import org.apache.spark.sql.catalyst.util.{quoteNameParts, StringUtils}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{containsExplicitDefaultColumn, isExplicitDefaultColumn}
-import org.apache.spark.sql.catalyst.util.quoteNameParts
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{ArrayType, IntegerType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, IntegerType, StructType}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -40,7 +40,8 @@ import org.apache.spark.util.ArrayImplicits._
  * The errors are raised in this order: a target that cannot be resolved; then a value that the
  * target does not accept, which is `DEFAULT` for a part and `UNSET` for anything except a map key;
  * then two targets of which one is, or contains, the other. Within each step, the first target in
- * written order is reported.
+ * written order is reported. A name in a value that cannot be resolved is reported before the
+ * last step, but its order relative to the second step is not defined.
  */
 object AssignmentTargetResolution extends SQLConfHelper {
 
@@ -48,7 +49,7 @@ object AssignmentTargetResolution extends SQLConfHelper {
   // key can be an attribute that the plan shares, and on the resolved part of a variable.
   private val WRITTEN_TARGET = TreeNodeTag[String]("written_assignment_target")
 
-  // Marks the alias of a value in `SET VAR target = value, ...`.
+  // Marks a value in `SET VAR target = value, ...`.
   private val ASSIGNED_VALUE = TreeNodeTag[Unit]("assigned_value")
 
   def enabled: Boolean = conf.getConf(SQLConf.ASSIGNMENT_TARGETS_ENABLED)
@@ -86,17 +87,40 @@ object AssignmentTargetResolution extends SQLConfHelper {
       case _ => return assignment
     }
 
-    val resolvedName = resolveName(name)
-    if (resolvedName.isInstanceOf[UnresolvedAttribute]) {
-      assignment
-    } else {
-      checkPath(resolvedName, written, key.origin, withSchemaEvolution)
-      val newAssignment = assignment.copy(
-        key = resolveSteps(resolvedName, steps, written, key.origin))
-      newAssignment.copyTagsFrom(assignment)
-      newAssignment.setTagValue(WRITTEN_TARGET, written)
-      newAssignment
+    // The name can also resolve to a function such as `current_date`, which is not a column.
+    val (root, numFields) = rootAndNumSteps(resolveName(name))
+    root match {
+      case column: Attribute if column.resolved =>
+        val fields = name.nameParts.takeRight(numFields).map(AssignmentNameStep(_))
+        val newAssignment = assignment.copy(key = resolveSteps(
+          column, fields ++ steps, written, key.origin, withSchemaEvolution))
+        newAssignment.copyTagsFrom(assignment)
+        newAssignment.setTagValue(WRITTEN_TARGET, written)
+        newAssignment
+      case _ =>
+        assignment
     }
+  }
+
+  @scala.annotation.tailrec
+  private def rootAndNumSteps(target: Expression, numSteps: Int = 0): (Expression, Int) =
+    target match {
+      case e: ExtractValue => rootAndNumSteps(e.child, numSteps + 1)
+      case root => (root, numSteps)
+    }
+
+  /** Fails because the column of `key` is not found in `columns`. */
+  def failColumnNotFound(key: Expression, columns: Seq[Attribute]): Nothing = {
+    val nameParts = key match {
+      case target: UnresolvedAssignmentTarget => target.nameParts
+      case name: UnresolvedAttribute => name.nameParts
+      case other => throw SparkException.internalError("Unexpected key of an assignment: " + other)
+    }
+    val name = UnresolvedAttribute(nameParts).sql
+    val candidates = StringUtils.orderSuggestedIdentifiersBySimilarity(
+      name, columns.map(column => column.qualifier :+ column.name))
+    throw QueryCompilationErrors.unresolvedAttributeError(
+      "UNRESOLVED_COLUMN", name, candidates, key.origin)
   }
 
   /**
@@ -111,11 +135,13 @@ object AssignmentTargetResolution extends SQLConfHelper {
       value: Expression,
       invalidDefaultPlacement: => Throwable): Unit = value match {
     case _: UnsetAssignmentValue =>
-      throw QueryCompilationErrors.invalidUnsetAssignmentTargetError(written(assignment))
+      throw QueryCompilationErrors.invalidUnsetAssignmentTargetError(
+        written(assignment), value.origin)
     case _ if !isPart(assignment.key) || !conf.enableDefaultColumns =>
       // `ResolveDefaultColumns` handles the keyword DEFAULT for whole columns.
     case u: UnresolvedAttribute if isExplicitDefaultColumn(u) =>
-      throw QueryCompilationErrors.invalidDefaultAssignmentTargetError(written(assignment))
+      throw QueryCompilationErrors.invalidDefaultAssignmentTargetError(
+        written(assignment), u.origin)
     case other if containsExplicitDefaultColumn(other) =>
       throw invalidDefaultPlacement
     case _ =>
@@ -134,13 +160,15 @@ object AssignmentTargetResolution extends SQLConfHelper {
   // ---------------------------------------------------------------------------
 
   /**
-   * Marks the alias that the parser adds to a value in `SET VAR target = value, ...`. The values
-   * are computed before the first assignment, so in `SET VAR a = 1, b = a` the second value is the
-   * old value of the variable `a`, and not a lateral reference to the first value.
+   * Marks a value in `SET VAR target = value, ...`, which is the name of a variable or field, or
+   * the alias that the parser adds to another expression. The values are computed before the first
+   * assignment, so in `SET VAR a = 1, b = a` the second value is the old value of the variable `a`,
+   * and not a lateral reference to the first value. When a name is resolved, the mark is copied to
+   * the alias that is added then.
    */
-  def markAssignedValue(alias: Alias): Unit = alias.setTagValue(ASSIGNED_VALUE, ())
+  def markAssignedValue(value: NamedExpression): Unit = value.setTagValue(ASSIGNED_VALUE, ())
 
-  def isAssignedValue(alias: Alias): Boolean = alias.containsTag(ASSIGNED_VALUE)
+  def isAssignedValue(value: Expression): Boolean = value.containsTag(ASSIGNED_VALUE)
 
   /** Resolves a target of `SET VARIABLE`. The name of a variable takes the longest match. */
   def resolveVariableTarget(
@@ -150,7 +178,6 @@ object AssignmentTargetResolution extends SQLConfHelper {
       case u: UnresolvedAttribute => (u.nameParts, Nil, quoteNameParts(u.nameParts))
       case t: UnresolvedAssignmentTarget => (t.nameParts, t.steps, t.sql)
       case v: VariableReference => return v.copy(canFold = false)
-      case other if other.resolved && isPart(other) => return other
       case other => throw SparkException.internalError(
         "Unexpected target variable expression in SetVariable: " + other)
     }
@@ -179,18 +206,20 @@ object AssignmentTargetResolution extends SQLConfHelper {
   def checkAssignedKeywords(targets: Seq[Expression], source: LogicalPlan): Unit = source match {
     case Project(values, OneRowRelation()) if values.exists(isUnset) =>
       targets.zip(values).foreach {
-        case (target, value) if isUnset(value) =>
-          throw QueryCompilationErrors.invalidUnsetAssignmentTargetError(writtenVariable(target))
+        case (target, Alias(value: UnsetAssignmentValue, _)) =>
+          throw QueryCompilationErrors.invalidUnsetAssignmentTargetError(
+            writtenVariable(target), value.origin)
         case (target, u: UnresolvedAttribute) if isPart(target) && isExplicitDefaultColumn(u) =>
-          throw QueryCompilationErrors.invalidDefaultAssignmentTargetError(writtenVariable(target))
+          throw QueryCompilationErrors.invalidDefaultAssignmentTargetError(
+            writtenVariable(target), u.origin)
         case _ =>
       }
     case _ =>
   }
 
   private def isUnset(value: Expression): Boolean = value match {
-    case Alias(child, _) => isUnset(child)
-    case _ => value.isInstanceOf[UnsetAssignmentValue]
+    case Alias(_: UnsetAssignmentValue, _) => true
+    case _ => false
   }
 
   /** The resolved target of `SET VARIABLE` as the user wrote it. */
@@ -313,58 +342,28 @@ object AssignmentTargetResolution extends SQLConfHelper {
       base: Expression,
       steps: Seq[AssignmentPathStep],
       written: String,
-      origin: Origin): Expression = {
-    val part = CurrentOrigin.withOrigin(origin) {
-      steps.foldLeft(base)(resolveStep(_, _, written, origin))
-    }
-    checkPath(part, written, origin)
-    part
-  }
-
-  // The errors are those of reading the same part, except that `arr.f`, which reads the field `f`
-  // of all elements, is not a target.
-  private def resolveStep(
-      base: Expression,
-      step: AssignmentPathStep,
-      written: String,
-      origin: Origin): Expression = {
-    val subscript = step match {
-      case AssignmentNameStep(name) => Literal(name)
-      case AssignmentSubscriptStep(child, _) => child
-    }
-    (base.dataType, step, subscript) match {
-      case (_: ArrayType, AssignmentNameStep(name), _) =>
-        throw QueryCompilationErrors.literalTypeUnsupportedForSourceTypeError(name, base)
-      case (ArrayType(_: StructType, _), _, NonNullLiteral(name, _: StringType)) =>
-        throw QueryCompilationErrors.literalTypeUnsupportedForSourceTypeError(name.toString, base)
-      case (_: ArrayType | _: MapType, _, _) =>
-        throw QueryCompilationErrors.unsupportedAssignmentTargetError(written, origin)
-      case _ =>
-        ExtractValue(base, subscript, conf.resolver)
-    }
-  }
-
-  /**
-   * Checks that a target has only struct fields. The fields of other types that Spark stores like
-   * a struct cannot be assigned. Names with dots are resolved like names that are read, so the
-   * target can also have map values and fields of array elements.
-   */
-  @scala.annotation.tailrec
-  private def checkPath(
-      target: Expression,
-      written: String,
       origin: Origin,
-      withSchemaEvolution: Boolean = false): Unit = target match {
-    case _: Attribute | _: VariableReference =>
-    case GetStructField(child, _, _) if child.dataType.isInstanceOf[StructType] =>
-      checkPath(child, written, origin, withSchemaEvolution)
-    case GetArrayStructFields(child, field, _, _, _) =>
-      throw QueryCompilationErrors.literalTypeUnsupportedForSourceTypeError(field.name, child)
-    case GetArrayItem(child, NonNullLiteral(name, _: StringType), _) =>
-      throw QueryCompilationErrors.literalTypeUnsupportedForSourceTypeError(name.toString, child)
-    case _ =>
-      throw QueryCompilationErrors.unsupportedAssignmentTargetError(
-        written, origin, withSchemaEvolution)
+      withSchemaEvolution: Boolean = false): Expression = CurrentOrigin.withOrigin(origin) {
+    steps.foldLeft(base) { (base, step) =>
+      val subscript = step match {
+        case AssignmentNameStep(name) => Literal(name)
+        case AssignmentSubscriptStep(child, _) => child
+      }
+      // This raises the errors of reading the same part.
+      val part = ExtractValue(base, subscript, conf.resolver)
+      (part, base.dataType, step) match {
+        case (_: GetStructField, _: StructType, _) =>
+          part
+        // `arr.f` reads the field `f` of all elements, and cannot be assigned.
+        case (_: GetArrayStructFields, _, _) | (_, _: ArrayType, _: AssignmentNameStep) =>
+          throw QueryCompilationErrors.literalTypeUnsupportedForSourceTypeError(
+            subscript.toString, base)
+        // This includes the fields of other types that Spark stores like a struct.
+        case _ =>
+          throw QueryCompilationErrors.unsupportedAssignmentTargetError(
+            written, origin, withSchemaEvolution)
+      }
+    }
   }
 
   /** Splits a resolved target into the column or variable and the ordinals of the fields. */

@@ -2051,7 +2051,12 @@ class Analyzer(
 
       // Special case for Project as it supports lateral column alias.
       case p: Project =>
-        val resolvedBasic = p.projectList.map(resolveExpressionByPlanChildren(_, p))
+        val resolvedBasic = p.projectList.map {
+          // The values in SET VAR cannot reference the output of a generator in another value.
+          case value if AssignmentTargetResolution.isAssignedValue(value) =>
+            resolveExpressionByPlanChildren(value, Project(Nil, OneRowRelation()))
+          case other => resolveExpressionByPlanChildren(other, p)
+        }
         // Lateral column alias has higher priority than outer reference.
         val resolvedWithLCA = resolveLateralColumnAlias(resolvedBasic)
         val resolvedFinal = resolveSelectListColsLastResort(resolvedWithLCA)
@@ -2287,12 +2292,18 @@ class Analyzer(
         resolveAssignments(assignments, mergeInto, resolvePolicy, throws)
       } else {
         val withKeys = assignments.map { assignment =>
-          AssignmentTargetResolution.resolveKey(assignment, mergeInto.withSchemaEvolution) {
+          val withKey = AssignmentTargetResolution.resolveKey(
+            assignment, mergeInto.withSchemaEvolution) {
             resolveMergeExpr(_, Project(Nil, mergeInto.targetTable), throws)
           }
+          if (throws && !withKey.key.resolved) {
+            AssignmentTargetResolution.failColumnNotFound(
+              withKey.key, mergeInto.targetTable.output)
+          }
+          withKey
         }
         val resolved = resolveAssignments(
-          withKeys, mergeInto, resolvePolicy, throws, checkKeywords = true)
+          withKeys, mergeInto, resolvePolicy, throws, areKeysChecked = true)
         AssignmentTargetResolution.checkOverlappingKeys(resolved)
         resolved
       }
@@ -2303,10 +2314,10 @@ class Analyzer(
         mergeInto: MergeIntoTable,
         resolvePolicy: MergeResolvePolicy.Value,
         throws: Boolean,
-        checkKeywords: Boolean = false): Seq[Assignment] = {
+        areKeysChecked: Boolean = false): Seq[Assignment] = {
       assignments.map { assign =>
         val resolvedKey = assign.key match {
-          case c if !c.resolved =>
+          case c if !c.resolved && !areKeysChecked =>
             resolveMergeExpr(c, Project(Nil, mergeInto.targetTable), throws)
           case o => o
         }
@@ -2318,7 +2329,7 @@ class Analyzer(
               case MergeResolvePolicy.TARGET => Project(Nil, mergeInto.targetTable)
             }
             val resolvedExpr = resolveExprInAssignment(c, resolvePlan)
-            if (checkKeywords && resolvedKey.resolved) {
+            if (areKeysChecked && resolvedKey.resolved) {
               AssignmentTargetResolution.checkAssignedKeyword(
                 assign,
                 resolvedExpr,
