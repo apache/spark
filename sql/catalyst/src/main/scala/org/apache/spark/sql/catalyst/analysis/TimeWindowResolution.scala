@@ -182,6 +182,34 @@ object TimeWindowResolution {
   }
 
   /**
+   * Validates that `windowTime` reads a column produced by a time or session window and returns
+   * the metadata for the extracted timestamp: the window column metadata without the window
+   * markers. `errorContext` is the plan attached to the [[ExtendedAnalysisException]] thrown
+   * when a window-column metadata marker is missing.
+   */
+  def windowTimeMetadata(windowTime: WindowTime, errorContext: LogicalPlan): Metadata = {
+    val metadata = windowTime.windowColumn match {
+      case a: Attribute => a.metadata
+      case _ => Metadata.empty
+    }
+
+    if (!metadata.contains(TimeWindow.marker) &&
+      !metadata.contains(SessionWindow.marker)) {
+      throw new ExtendedAnalysisException(
+        new AnalysisException(
+          errorClass = "_LEGACY_ERROR_TEMP_3101",
+          messageParameters = Map("windowTime" -> windowTime.toString)),
+        plan = errorContext)
+    }
+
+    new MetadataBuilder()
+      .withMetadata(metadata)
+      .remove(TimeWindow.marker)
+      .remove(SessionWindow.marker)
+      .build()
+  }
+
+  /**
    * Synthesizes a [[Project]] sub-plan that exposes one extracted-time column per resolved
    * [[WindowTime]] in `windowTimeExpressions`, wrapping `child`. Returns the per-[[WindowTime]]
    * [[AttributeReference]] map and the new sub-plan. `errorContext` is the plan attached to the
@@ -192,25 +220,7 @@ object TimeWindowResolution {
       child: LogicalPlan,
       errorContext: LogicalPlan): (Map[WindowTime, AttributeReference], LogicalPlan) = {
     val windowTimeToAttrAndNewColumn = windowTimeExpressions.map { windowTime =>
-      val metadata = windowTime.windowColumn match {
-        case a: Attribute => a.metadata
-        case _ => Metadata.empty
-      }
-
-      if (!metadata.contains(TimeWindow.marker) &&
-        !metadata.contains(SessionWindow.marker)) {
-        throw new ExtendedAnalysisException(
-          new AnalysisException(
-            errorClass = "_LEGACY_ERROR_TEMP_3101",
-            messageParameters = Map("windowTime" -> windowTime.toString)),
-          plan = errorContext)
-      }
-
-      val newMetadata = new MetadataBuilder()
-        .withMetadata(metadata)
-        .remove(TimeWindow.marker)
-        .remove(SessionWindow.marker)
-        .build()
+      val newMetadata = windowTimeMetadata(windowTime, errorContext)
 
       val colName = windowTime.sql
 

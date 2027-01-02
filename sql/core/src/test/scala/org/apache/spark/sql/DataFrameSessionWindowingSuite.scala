@@ -554,6 +554,19 @@ class DataFrameSessionWindowingSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-63150: window_time of the grouping session window in the same aggregate") {
+    checkAnswer(
+      spark.sql(
+        """
+          |SELECT CAST(window_time(session_window) AS string) AS event_time, count(1) AS cnt
+          |FROM VALUES (TIMESTAMP '2024-01-01 00:00:00'),
+          |            (TIMESTAMP '2024-01-01 00:00:05') AS t(ts)
+          |GROUP BY session_window(ts, '10 seconds')
+          |""".stripMargin),
+      Seq(Row("2024-01-01 00:00:14.999999", 2))
+    )
+  }
+
   test("SPARK-49836 using window fn with window as parameter should preserve parent operator") {
     withTempView("clicks") {
       val df = Seq(
