@@ -20,7 +20,9 @@ package org.apache.spark.sql.pipelines.autocdc
 import org.apache.spark.sql.Column
 
 /**
- * The reconciled value and sequencing clock of one [[Scd1FieldToReconcile]].
+ * The reconciled value and sequencing clock of one [[Scd1FieldToReconcile]]. This is the
+ * reconciled state of the field lifecycle described in [[Scd1LeafLevelReconciliation]], before
+ * the field is reassembled into its column.
  *
  * Callers decide which authorship wins, and how the version map records it.
  *

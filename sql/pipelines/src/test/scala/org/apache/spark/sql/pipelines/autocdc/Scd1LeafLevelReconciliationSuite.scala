@@ -18,7 +18,6 @@
 package org.apache.spark.sql.pipelines.autocdc
 
 import org.apache.spark.sql.{functions => F, QueryTest, Row}
-import org.apache.spark.sql.catalyst.util.QuotingUtils
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
@@ -31,9 +30,11 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
   private def dataFrameOf(schema: StructType)(rows: Row*): DataFrame =
     spark.createDataFrame(spark.sparkContext.parallelize(rows), schema)
 
-  private def changeArgs(ignoreNullSelection: Option[ColumnSelection]): ChangeArgs =
+  private def changeArgs(
+      ignoreNullSelection: Option[ColumnSelection],
+      keys: Seq[UnqualifiedColumnName] = Seq(UnqualifiedColumnName("id"))): ChangeArgs =
     ChangeArgs(
-      keys = Seq(UnqualifiedColumnName("id")),
+      keys = keys,
       sequencing = F.col("seq"),
       storedAsScdType = ScdType.Type1,
       ignoreNullSelection = ignoreNullSelection
@@ -50,10 +51,25 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
       unalignedSchema = unalignedSchema.getOrElse(input.schema)
     )
 
-  private def metadataSchema: StructType =
-    Scd1BatchProcessor.cdcMetadataColSchema(LongType)
+  private def collapseMicrobatchRowsPerKey(
+      input: DataFrame,
+      sequencingType: DataType = LongType,
+      keys: Seq[UnqualifiedColumnName] = Seq(UnqualifiedColumnName("id")),
+      ignoreNullSelection: Option[ColumnSelection] =
+        Some(ColumnSelection.ExcludeColumns(Seq.empty))): DataFrame =
+    Scd1LeafLevelReconciliation.collapseMicrobatchRowsPerKey(
+      changeArgs = changeArgs(ignoreNullSelection = ignoreNullSelection, keys = keys),
+      resolvedSequencingType = sequencingType,
+      microbatchDf = input
+    )
 
-  private def encodedPath(parts: String*): String = QuotingUtils.quoteNameParts(parts)
+  private def metadataSchema: StructType =
+    metadataSchema(LongType)
+
+  private def metadataSchema(sequencingType: DataType): StructType =
+    Scd1BatchProcessor.cdcMetadataColSchema(sequencingType)
+
+  private def encodedPath(parts: String*): String = Scd1VersionMap.serializeKey(parts)
 
   test("extendMicrobatchRowsWithVersionMap is a no-op when ignore-null is disabled") {
     val schema = new StructType()
@@ -209,5 +225,570 @@ class Scd1LeafLevelReconciliationSuite extends QueryTest with SharedSparkSession
         Row(1, "Alice", Row("San Francisco", null), null, "new")
       )
     }
+  }
+
+  test("collapseMicrobatchRowsPerKey selects each leaf's latest authoring event") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("left", StringType)
+      .add("right", StringType)
+      .add(metadataColName, metadataSchema)
+    val left = encodedPath("left")
+    val right = encodedPath("right")
+    val input = dataFrameOf(schema)(
+      Row(1, null, "right-3", Row(null, 3L, Map(left -> null, right -> 3L))),
+      Row(1, "left-1", "right-1", Row(null, 1L, Map(left -> 1L, right -> 1L))),
+      Row(1, "left-2", null, Row(null, 2L, Map(left -> 2L, right -> null)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(input)
+
+    checkAnswer(
+      result,
+      Row(1, "left-2", "right-3", Row(null, 3L, Map(left -> 2L, right -> 3L)))
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey distinguishes unauthored and authored nulls") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("value", StringType)
+      .add(metadataColName, metadataSchema)
+    val value = encodedPath("value")
+    val input = dataFrameOf(schema)(
+      Row(1, null, Row(null, 1L, Map(value -> 1L))),
+      Row(1, null, Row(null, 2L, Map(value -> null))),
+      Row(1, null, Row(null, 3L, Map.empty[String, Any])),
+      Row(2, null, Row(null, 1L, null)),
+      Row(2, null, Row(null, 2L, Map(value -> null)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(input)
+
+    checkAnswer(
+      result.orderBy(F.col("id")),
+      Seq(
+        Row(1, null, Row(null, 3L, Map(value -> 1L))),
+        Row(2, null, Row(null, 2L, Map(value -> 1L)))
+      )
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey isolates keys and treats deletes as null-valued events") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("value", StringType)
+      .add(metadataColName, metadataSchema)
+    val value = encodedPath("value")
+    val input = dataFrameOf(schema)(
+      Row(1, "before", Row(null, 1L, Map(value -> 1L))),
+      Row(2, "other", Row(null, 1L, Map(value -> 1L))),
+      Row(1, null, Row(2L, null, null)),
+      Row(2, null, Row(null, 2L, Map(value -> null))),
+      Row(1, null, Row(null, 3L, Map(value -> null))),
+      Row(1, "after", Row(null, 4L, Map(value -> 4L))),
+      Row(1, null, Row(null, 5L, Map(value -> null))),
+      Row(3, "before", Row(null, 1L, Map(value -> 1L))),
+      Row(3, null, Row(2L, null, null)),
+      Row(3, null, Row(null, 3L, Map(value -> null)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(input)
+
+    checkAnswer(
+      result.orderBy(F.col("id")),
+      Seq(
+        Row(1, "after", Row(null, 5L, Map(value -> 4L))),
+        Row(2, "other", Row(null, 2L, Map(value -> 1L))),
+        Row(3, null, Row(null, 3L, Map(value -> 2L)))
+      )
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey collapses keys whose latest event is a delete into " +
+    "row-wide deletes") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("value", StringType)
+      .add(metadataColName, metadataSchema)
+    val value = encodedPath("value")
+    val input = dataFrameOf(schema)(
+      Row(1, "first", Row(null, 1L, Map(value -> 1L))),
+      Row(1, null, Row(3L, null, null)),
+      Row(1, "second", Row(null, 2L, Map(value -> 2L))),
+      Row(2, null, Row(2L, null, null))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(input)
+
+    checkAnswer(
+      result.orderBy(F.col("id")),
+      Seq(
+        Row(1, null, Row(3L, null, null)),
+        Row(2, null, Row(2L, null, null))
+      )
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey prefers upserts over deletes on sequencing ties") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("name", StringType, nullable = false)
+      .add("value", StringType, nullable = false)
+      .add("nickname", StringType)
+      .add(metadataColName, metadataSchema)
+    val name = encodedPath("name")
+    val value = encodedPath("value")
+    val nickname = encodedPath("nickname")
+    // The upsert leaves `nickname` unauthored, so the tied delete authors it.
+    val upsert = Row(1, "upsert-name", "upsert-value", null,
+      Row(null, 2L, Map(name -> 2L, value -> 2L, nickname -> null)))
+    val delete = Row(1, "delete-name", "delete-value", "delete-nickname", Row(2L, null, null))
+
+    // `name` and `nickname` are reconciled leaf by leaf and `value` as a whole column.
+    Seq(Seq(upsert, delete), Seq(delete, upsert)).foreach { rows =>
+      val result = collapseMicrobatchRowsPerKey(
+        dataFrameOf(schema)(rows: _*),
+        ignoreNullSelection = Some(ColumnSelection.IncludeColumns(
+          Seq(UnqualifiedColumnName("name"), UnqualifiedColumnName("nickname")))))
+
+      checkAnswer(
+        result,
+        Row(1, "upsert-name", "upsert-value", null,
+          Row(null, 2L, Map(name -> 2L, value -> 2L, nickname -> 2L))))
+    }
+  }
+
+  test("collapseMicrobatchRowsPerKey reconstructs nested structs from selected leaves") {
+    val profileType = new StructType()
+      .add("city", StringType)
+      .add("zip", StringType)
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("profile", profileType)
+      .add(metadataColName, metadataSchema)
+    val city = encodedPath("profile", "city")
+    val zip = encodedPath("profile", "zip")
+    val input = dataFrameOf(schema)(
+      Row(1, Row("San Francisco", "94107"),
+        Row(null, 1L, Map(city -> 1L, zip -> 1L))),
+      Row(1, Row(null, "10001"), Row(null, 2L, Map(city -> null, zip -> 2L))),
+      Row(2, null, Row(null, 1L, Map(city -> null, zip -> null)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(input)
+
+    checkAnswer(
+      result.orderBy(F.col("id")),
+      Seq(
+        Row(1, Row("San Francisco", "10001"),
+          Row(null, 2L, Map(city -> 1L, zip -> 2L))),
+        Row(2, Row(null, null), Row(null, 1L, Map(city -> null, zip -> null)))
+      )
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey rebuilds selected structs from null leaves") {
+    val locationType = new StructType()
+      .add("city", StringType)
+      .add("zip", StringType)
+    val profileType = new StructType()
+      .add("location", locationType)
+      .add("name", StringType)
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("profile", profileType)
+      .add(metadataColName, metadataSchema)
+    val city = encodedPath("profile", "location", "city")
+    val zip = encodedPath("profile", "location", "zip")
+    val name = encodedPath("profile", "name")
+    val unauthored = Map[String, Any](city -> null, zip -> null, name -> null)
+    val input = dataFrameOf(schema)(
+      // Structs provided with only null leaves author nothing, at any depth.
+      Row(1, Row(Row(null, null), null), Row(null, 1L, unauthored)),
+      Row(2, Row(Row(null, null), "Ada"), Row(null, 1L, unauthored + (name -> 1L))),
+      Row(3, Row(Row(null, "94107"), null), Row(null, 1L, unauthored + (zip -> 1L))),
+      // A microbatch delete authors null for every leaf.
+      Row(4, Row(Row("SF", null), null), Row(null, 1L, unauthored + (city -> 1L))),
+      Row(4, null, Row(2L, null, null)),
+      Row(4, Row(Row(null, null), "Ada"), Row(null, 3L, unauthored + (name -> 3L)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(input)
+
+    checkAnswer(
+      result.orderBy(F.col("id")),
+      Seq(
+        Row(1, Row(Row(null, null), null), Row(null, 1L, unauthored)),
+        Row(2, Row(Row(null, null), "Ada"), Row(null, 1L, unauthored + (name -> 1L))),
+        Row(3, Row(Row(null, "94107"), null), Row(null, 1L, unauthored + (zip -> 1L))),
+        Row(4, Row(Row(null, null), "Ada"),
+          Row(null, 3L, Map(city -> 2L, zip -> 2L, name -> 3L))))
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey reconciles columns outside the ignore-null selection whole") {
+    val locationType = new StructType()
+      .add("city", StringType)
+      .add("zip", StringType)
+    val profileType = new StructType()
+      .add("location", locationType)
+      .add("name", StringType)
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("profile", profileType)
+      .add("nickname", StringType)
+      .add(metadataColName, metadataSchema)
+    val city = encodedPath("profile", "location", "city")
+    val zip = encodedPath("profile", "location", "zip")
+    val name = encodedPath("profile", "name")
+    val nickname = encodedPath("nickname")
+    // Every upsert authors the unselected profile leaves, but only a non-null nickname.
+    def versionMap(sequence: Long, nicknameAuthoredAt: Any): Map[String, Any] =
+      Map(city -> sequence, zip -> sequence, name -> sequence, nickname -> nicknameAuthoredAt)
+    val input = dataFrameOf(schema)(
+      // The winning upsert's profile is kept whole, including structs of nulls.
+      Row(1, Row(Row(null, null), null), "Al", Row(null, 1L, versionMap(1L, 1L))),
+      // A later null profile replaces an earlier non-null one.
+      Row(2, Row(Row("SF", "94107"), "Ada"), "Bo", Row(null, 1L, versionMap(1L, 1L))),
+      Row(2, null, null, Row(null, 2L, versionMap(2L, null))),
+      Row(3, null, null, Row(null, 1L, versionMap(1L, null))),
+      Row(3, Row(Row(null, "94107"), null), null, Row(null, 2L, versionMap(2L, null))),
+      // An upsert after a delete authors the whole profile, but not its null nickname.
+      Row(4, Row(Row("SF", null), "Ada"), null, Row(null, 1L, versionMap(1L, null))),
+      Row(4, null, null, Row(2L, null, null)),
+      Row(4, Row(null, null), null, Row(null, 3L, versionMap(3L, null)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(
+      input,
+      ignoreNullSelection =
+        Some(ColumnSelection.IncludeColumns(Seq(UnqualifiedColumnName("nickname")))))
+
+    checkAnswer(
+      result.orderBy(F.col("id")),
+      Seq(
+        Row(1, Row(Row(null, null), null), "Al", Row(null, 1L, versionMap(1L, 1L))),
+        Row(2, null, "Bo", Row(null, 2L, versionMap(2L, 1L))),
+        Row(3, Row(Row(null, "94107"), null), null, Row(null, 2L, versionMap(2L, null))),
+        Row(4, Row(null, null), null, Row(null, 3L, versionMap(3L, 2L))))
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey reconciles every column whole when ignore-null is disabled") {
+    val cityMetadata = new MetadataBuilder().putString("description", "city").build()
+    val profileMetadata = new MetadataBuilder().putString("description", "profile").build()
+    val profileType = new StructType()
+      .add("city", StringType, nullable = true, cityMetadata)
+      .add("zip", StringType)
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("profile", profileType, nullable = true, profileMetadata)
+      .add("nickname", StringType)
+      .add(metadataColName, metadataSchema)
+    // Without ignore-null, version maps are null and every upsert authors every column.
+    val input = dataFrameOf(schema)(
+      Row(1, Row("SF", null), "Al", Row(null, 1L, null)),
+      Row(1, Row(null, null), null, Row(null, 2L, null))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(input, ignoreNullSelection = None)
+
+    val expectedVersionMap = Map(
+      encodedPath("profile", "city") -> 2L,
+      encodedPath("profile", "zip") -> 2L,
+      encodedPath("nickname") -> 2L)
+    assert(result.schema("profile") == schema("profile"))
+    checkAnswer(result, Row(1, Row(null, null), null, Row(null, 2L, expectedVersionMap)))
+  }
+
+  test("collapseMicrobatchRowsPerKey materializes version-map entries for row-level input") {
+    val cityMetadata = new MetadataBuilder().putString("description", "city").build()
+    val locationMetadata = new MetadataBuilder().putString("description", "location").build()
+    val profileMetadata = new MetadataBuilder().putString("description", "profile").build()
+    val locationType = StructType(
+      Seq(StructField("city", StringType, nullable = false, cityMetadata)))
+    val profileType = StructType(
+      Seq(StructField("location", locationType, nullable = false, locationMetadata)))
+    val schema = new StructType()
+      .add("id", IntegerType, nullable = false)
+      .add("value", StringType, nullable = false)
+      .add("profile", profileType, nullable = true, profileMetadata)
+      .add(metadataColName, metadataSchema, nullable = false)
+    val input = dataFrameOf(schema)(Row(1, "value", Row(Row("city")), Row(null, 1L, null)))
+
+    val result = collapseMicrobatchRowsPerKey(input)
+    val expectedVersionMap = Map(
+      encodedPath("value") -> 1L, encodedPath("profile", "location", "city") -> 1L)
+
+    assert(result.schema("profile") == schema("profile"))
+    checkAnswer(
+      result,
+      Row(1, "value", Row(Row("city")), Row(null, 1L, expectedVersionMap))
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey carries the latest delete event's values on net deletes") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("name", StringType, nullable = false)
+      .add("value", StringType, nullable = false)
+      .add("profile", new StructType().add("city", StringType))
+      .add(metadataColName, metadataSchema)
+    val authored = Map(
+      encodedPath("name") -> 1L, encodedPath("value") -> 1L, encodedPath("profile", "city") -> 1L)
+    val input = dataFrameOf(schema)(
+      Row(1, "name-1", "value-1", Row("SF"), Row(null, 1L, authored)),
+      Row(1, "name-2", "value-2", Row("LA"), Row(2L, null, null)),
+      Row(1, "name-3", "value-3", null, Row(3L, null, null)))
+
+    // `name` and `profile` are reconciled leaf by leaf and `value` as a whole column. `name` and
+    // `value` are non-nullable, so the nulls that the deletes authored cannot be carried. The
+    // latest delete's null `profile` stays null rather than becoming a struct of nulls.
+    val result = collapseMicrobatchRowsPerKey(
+      input,
+      ignoreNullSelection = Some(ColumnSelection.IncludeColumns(
+        Seq(UnqualifiedColumnName("name"), UnqualifiedColumnName("profile")))))
+
+    assert(result.schema("name") == schema("name"))
+    assert(result.schema("value") == schema("value"))
+    assert(result.schema("profile") == schema("profile"))
+    checkAnswer(result, Row(1, "name-3", "value-3", null, Row(3L, null, null)))
+  }
+
+  test("collapseMicrobatchRowsPerKey handles quoted paths and non-struct complex leaves") {
+    val profileType = new StructType().add("city", StringType)
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("profile.city", StringType)
+      .add("profile", profileType)
+      .add("tags", ArrayType(StringType))
+      .add("properties", MapType(StringType, StringType))
+      .add(metadataColName, metadataSchema)
+    val dottedCity = encodedPath("profile.city")
+    val nestedCity = encodedPath("profile", "city")
+    val tags = encodedPath("tags")
+    val properties = encodedPath("properties")
+    val firstVersionMap = Map(dottedCity -> 1L, nestedCity -> 1L, tags -> 1L, properties -> 1L)
+    val secondVersionMap = Map[String, Any](
+      dottedCity -> 2L, nestedCity -> null, tags -> 2L, properties -> null)
+    val input = dataFrameOf(schema)(
+      Row(1, "dotted-1", Row("nested-1"), Seq("tag-1"), Map("key" -> "properties-1"),
+        Row(null, 1L, firstVersionMap)),
+      Row(1, "dotted-2", Row("nested-2"), Seq("tag-2"), Map("key" -> "properties-2"),
+        Row(null, 2L, secondVersionMap))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(input)
+    val expectedVersionMap = Map(dottedCity -> 2L, nestedCity -> 1L, tags -> 2L, properties -> 1L)
+
+    checkAnswer(
+      result,
+      Row(1, "dotted-2", Row("nested-1"), Seq("tag-2"), Map("key" -> "properties-1"),
+        Row(null, 2L, expectedVersionMap))
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey takes arrays and maps of structs whole") {
+    val addressType = new StructType()
+      .add("street", StringType, nullable = false)
+      .add("zip", IntegerType)
+    val contactType = new StructType().add("phone", StringType).add("email", StringType)
+    val officeType = new StructType().add("city", StringType)
+    val workType = new StructType().add("offices", ArrayType(officeType))
+    val profileType = new StructType()
+      .add("name", StringType)
+      .add("addresses", ArrayType(addressType))
+      .add("contacts", MapType(StringType, contactType))
+      .add("work", workType)
+    val eventType = new StructType().add("event", StringType).add("at", LongType)
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("profile", profileType)
+      .add("history", ArrayType(eventType))
+      .add(metadataColName, metadataSchema)
+    val name = encodedPath("profile", "name")
+    val addresses = encodedPath("profile", "addresses")
+    val contacts = encodedPath("profile", "contacts")
+    val offices = encodedPath("profile", "work", "offices")
+    val history = encodedPath("history")
+    // Each array and map is one leaf, taken whole from its latest authoring event: the structs
+    // inside it are never merged across events, and an empty array is authored.
+    val input = dataFrameOf(schema)(
+      Row(1,
+        Row("name-1", Seq(Row("street-1", 1)), Map("home" -> Row("phone-1", "email-1")),
+          Row(Seq(Row("city-1")))),
+        Seq(Row("event-1", 1L)),
+        Row(null, 1L,
+          Map(name -> 1L, addresses -> 1L, contacts -> 1L, offices -> 1L, history -> 1L))),
+      Row(1,
+        Row(null, Seq(Row("street-2", null)), null, Row(null)),
+        Seq(Row("event-2", 2L)),
+        Row(null, 2L, Map[String, Any](
+          name -> null, addresses -> 2L, contacts -> null, offices -> null, history -> 2L))),
+      Row(1,
+        Row(null, null, Map("work" -> Row(null, "email-3")), Row(Seq.empty)),
+        Seq(Row("event-3", null)),
+        Row(null, 3L, Map[String, Any](
+          name -> null, addresses -> null, contacts -> 3L, offices -> 3L, history -> 3L)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(
+      input,
+      ignoreNullSelection =
+        Some(ColumnSelection.IncludeColumns(Seq(UnqualifiedColumnName("profile")))))
+    val expectedVersionMap =
+      Map(name -> 1L, addresses -> 2L, contacts -> 3L, offices -> 3L, history -> 3L)
+
+    assert(result.schema("profile") == schema("profile"))
+    assert(result.schema("history") == schema("history"))
+    checkAnswer(
+      result,
+      Row(1,
+        Row("name-1", Seq(Row("street-2", null)), Map("work" -> Row(null, "email-3")),
+          Row(Seq.empty)),
+        Seq(Row("event-3", null)),
+        Row(null, 3L, expectedVersionMap))
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey does not read quoted column names as regexes") {
+    withSQLConf(SQLConf.SUPPORT_QUOTED_REGEX_COLUMN_NAME.key -> "true") {
+      val schema = new StructType()
+        .add("id", IntegerType)
+        .add("profile.city", StringType)
+        .add("profile_city", StringType)
+        .add(metadataColName, metadataSchema)
+      val dottedCity = encodedPath("profile.city")
+      val underscoredCity = encodedPath("profile_city")
+      val input = dataFrameOf(schema)(
+        Row(1, "dotted-1", "underscored-1",
+          Row(null, 1L, Map(dottedCity -> 1L, underscoredCity -> 1L))),
+        Row(1, null, "underscored-2",
+          Row(null, 2L, Map[String, Any](dottedCity -> null, underscoredCity -> 2L))),
+        Row(2, "dotted-1", "underscored-1",
+          Row(null, 1L, Map(dottedCity -> 1L, underscoredCity -> 1L))),
+        Row(2, "dotted-delete", "underscored-delete", Row(2L, null, null))
+      )
+
+      val result = collapseMicrobatchRowsPerKey(input)
+
+      checkAnswer(
+        result,
+        Seq(
+          Row(1, "dotted-1", "underscored-2",
+            Row(null, 2L, Map(dottedCity -> 1L, underscoredCity -> 2L))),
+          Row(2, "dotted-delete", "underscored-delete", Row(2L, null, null))
+        )
+      )
+    }
+  }
+
+  test("collapseMicrobatchRowsPerKey orders composite sequencing values") {
+    val sequencingType = new StructType()
+      .add("timestamp", LongType, nullable = false)
+      .add("tieBreaker", IntegerType, nullable = false)
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("value", StringType)
+      .add(metadataColName, metadataSchema(sequencingType))
+    val value = encodedPath("value")
+    val firstSequence = Row(10L, 1)
+    val secondSequence = Row(10L, 2)
+    val input = dataFrameOf(schema)(
+      Row(1, "first", Row(null, firstSequence, Map(value -> firstSequence))),
+      Row(1, "second", Row(null, secondSequence, Map(value -> secondSequence)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(input, sequencingType)
+
+    checkAnswer(result, Row(1, "second", Row(null, secondSequence, Map(value -> secondSequence))))
+  }
+
+  test("collapseMicrobatchRowsPerKey uses the session resolver to identify key columns") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
+      val schema = new StructType()
+        .add("ID", IntegerType)
+        .add("value", StringType)
+        .add(metadataColName, metadataSchema)
+      val value = encodedPath("value")
+      val input = dataFrameOf(schema)(
+        Row(1, "first", Row(null, 1L, Map(value -> 1L))),
+        Row(1, "second", Row(null, 2L, Map(value -> 2L)))
+      )
+
+      val result = collapseMicrobatchRowsPerKey(input)
+
+      assert(result.schema.fieldNames.toSeq == Seq("ID", "value", metadataColName))
+      checkAnswer(result, Row(1, "second", Row(null, 2L, Map(value -> 2L))))
+    }
+
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      val schema = new StructType()
+        .add("ID", IntegerType)
+        .add("id", StringType)
+        .add(metadataColName, metadataSchema)
+      val lowerCaseId = encodedPath("id")
+      val input = dataFrameOf(schema)(
+        Row(1, "first", Row(null, 1L, Map(lowerCaseId -> 1L))),
+        Row(1, "second", Row(null, 2L, Map(lowerCaseId -> 2L)))
+      )
+
+      val result =
+        collapseMicrobatchRowsPerKey(input, keys = Seq(UnqualifiedColumnName("ID")))
+
+      checkAnswer(result, Row(1, "second", Row(null, 2L, Map(lowerCaseId -> 2L))))
+    }
+  }
+
+  test("collapseMicrobatchRowsPerKey groups by composite keys with quoted names") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("region.code", StringType)
+      .add("value", StringType)
+      .add(metadataColName, metadataSchema)
+    val value = encodedPath("value")
+    val input = dataFrameOf(schema)(
+      Row(1, "us", "first", Row(null, 1L, Map(value -> 1L))),
+      Row(1, "us", "second", Row(null, 2L, Map(value -> 2L))),
+      Row(1, "eu", "other", Row(null, 1L, Map(value -> 1L)))
+    )
+
+    val result = collapseMicrobatchRowsPerKey(
+      input,
+      keys = Seq(UnqualifiedColumnName(Seq("id")), UnqualifiedColumnName(Seq("region.code"))))
+
+    assert(result.schema.fieldNames.sameElements(schema.fieldNames))
+    checkAnswer(
+      result,
+      Seq(
+        Row(1, "eu", "other", Row(null, 1L, Map(value -> 1L))),
+        Row(1, "us", "second", Row(null, 2L, Map(value -> 2L)))
+      )
+    )
+  }
+
+  test("collapseMicrobatchRowsPerKey supports schemas with no user-data leaves") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add(metadataColName, metadataSchema)
+    val input = dataFrameOf(schema)(Row(1, Row(null, 1L, null)))
+
+    val result = collapseMicrobatchRowsPerKey(input)
+
+    checkAnswer(result, Row(1, Row(null, 1L, Map.empty[String, Long])))
+  }
+
+  test("collapseMicrobatchRowsPerKey preserves an empty microbatch") {
+    val schema = new StructType()
+      .add("id", IntegerType)
+      .add("value", StringType)
+      .add(metadataColName, metadataSchema)
+    val input = dataFrameOf(schema)()
+
+    val result = collapseMicrobatchRowsPerKey(input)
+
+    assert(result.schema.fieldNames.sameElements(schema.fieldNames))
+    assert(result.isEmpty)
   }
 }
