@@ -22,11 +22,11 @@ import scala.reflect.ClassTag
 import org.apache.spark.AccumulatorSuite
 import org.apache.spark.internal.config.EXECUTOR_MEMORY
 import org.apache.spark.sql.{QueryTest, Row}
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BitwiseAnd, BitwiseOr, Cast, Expression, Literal, ShiftLeft}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, BitwiseAnd, BitwiseOr, Cast, Expression, Literal, ShiftLeft, StructsToXml}
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.BROADCAST
-import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, PartitioningCollection}
+import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, PartitioningCollection, UnknownPartitioning}
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.execution.{DummySparkPlan, SparkPlan, WholeStageCodegenExec}
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanHelper, DisableAdaptiveExecutionSuite, EnableAdaptiveExecutionSuite}
@@ -34,7 +34,7 @@ import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
 import org.apache.spark.sql.execution.exchange.{EnsureRequirements, ShuffleExchangeExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{LongType, ShortType}
+import org.apache.spark.sql.types.{LongType, ShortType, StructType}
 import org.apache.spark.tags.ExtendedSQLTest
 
 /**
@@ -613,6 +613,62 @@ abstract class BroadcastJoinSuiteBase extends QueryTest
       HashPartitioning(Seq(r1, l2), 1),
       HashPartitioning(Seq(r2, l2), 1)))
     assert(bhj.outputPartitioning === expected)
+  }
+
+  test("SPARK-63133: broadcast partitioning skips substitutions that invalidate coalesce") {
+    withSQLConf(SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "2") {
+      val data = spark.range(0, 4, 1, 2).selectExpr(
+        "if(id % 2 = 0, null, named_struct('a', id)) AS k",
+        "named_struct('a', id + 1) AS alt")
+      val dim = spark.range(4).selectExpr("named_struct('b', id) AS dk")
+      val df = data.repartition(5, coalesce($"k", $"alt"))
+        .join(broadcast(dim), $"k" === $"dk")
+        .select("dk", "alt")
+
+      val plan = stripAQEPlan(df.queryExecution.executedPlan)
+      val joins = collect(plan) { case j: BroadcastHashJoinExec => j }
+      assert(joins.size == 1, plan)
+      val join = joins.head
+      assert(join.left.outputPartitioning.isInstanceOf[HashPartitioning], plan)
+      assert(join.outputPartitioning == join.left.outputPartitioning, plan)
+      // Only coalesce(dk, alt) would survive the projection, but its field names differ.
+      assert(plan.outputPartitioning == UnknownPartitioning(5), plan)
+      checkAnswer(df.localCheckpoint(), Seq(Row(Row(1L), Row(2L)), Row(Row(3L), Row(4L))))
+    }
+  }
+
+  test("SPARK-63133: broadcast partitioning respects field names in a grouping expression") {
+    withSQLConf(SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "2") {
+      val data = spark.range(20).selectExpr("named_struct('a', id) AS k")
+        .repartition(5, variant_get(to_variant_object($"k"), "$.a", "long"))
+      val dim = spark.range(20).selectExpr("named_struct('b', id) AS dk")
+      val counts = broadcast(dim).join(data, $"dk" === $"k")
+        .groupBy(variant_get(to_variant_object($"dk"), "$.a", "long")).count()
+
+      // Only k has field a, so the lookup on dk is null for every row.
+      checkAnswer(counts, Seq(Row(null, 20L)))
+    }
+  }
+
+  test("SPARK-63133: broadcast partitioning preserves field names inside to_xml") {
+    withSQLConf(SQLConf.BROADCAST_HASH_JOIN_OUTPUT_PARTITIONING_EXPAND_LIMIT.key -> "4") {
+      val k = AttributeReference("k", new StructType().add("a", LongType))()
+      val dk = AttributeReference("dk", new StructType().add("b", LongType))()
+      val xml = StructsToXml(Map.empty, k, Some("UTC"))
+      // Use the same attribute in both positions. Only the first can be replaced by dk.
+      val original = HashPartitioning(Seq(k, xml), 5)
+      val join = BroadcastHashJoinExec(
+        leftKeys = Seq(k),
+        rightKeys = Seq(dk),
+        Inner,
+        BuildRight,
+        None,
+        left = DummySparkPlan(outputPartitioning = original),
+        right = DummySparkPlan())
+
+      assert(join.outputPartitioning === PartitioningCollection(Seq(
+        original, HashPartitioning(Seq(dk, xml), 5))))
+    }
   }
 
   test("BroadcastHashJoinExec output partitioning size should be limited with a config") {
