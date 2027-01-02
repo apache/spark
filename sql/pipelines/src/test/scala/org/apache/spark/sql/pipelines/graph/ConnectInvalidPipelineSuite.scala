@@ -491,6 +491,51 @@ class ConnectInvalidPipelineSuite extends PipelineTest with SharedSparkSession {
     )
   }
 
+  // Each case registers a materialized view "mv" plus the given readers, and gives the name of the
+  // flow expected to perform the streaming read of "mv" and whether it is a temporary view.
+  Seq[(String, TestGraphRegistrationContext => Unit, String, Boolean)](
+    (
+      "directly",
+      ctx => ctx.registerTable("st", query = Option(ctx.readStreamFlowFunc("mv"))),
+      "st",
+      false
+    ),
+    (
+      "through a temporary view",
+      ctx => {
+        ctx.registerTemporaryView("v", query = ctx.readStreamFlowFunc("mv"))
+        ctx.registerTable("st", query = Option(ctx.readStreamFlowFunc("v")))
+      },
+      // The view's flow is the one that performs the streaming read.
+      "v",
+      true
+    )
+  ).foreach { case (shape, registerReaders, expectedFlow, expectedFlowIsTemporaryView) =>
+    test(s"SPARK-62025: Streaming read of a materialized view $shape fails validation") {
+      val session = spark
+      import session.implicits._
+
+      val ctx = new TestGraphRegistrationContext(spark)
+      ctx.registerMaterializedView("mv", query = ctx.dfFlowFunc(Seq(1, 2).toDF("x")))
+      registerReaders(ctx)
+      val graph = ctx.resolveToDataflowGraph()
+
+      val ex = intercept[AnalysisException] {
+        validateGraph(graph)
+      }
+
+      checkError(
+        exception = ex,
+        condition = "INVALID_FLOW_QUERY_TYPE.STREAMING_READ_OF_MATERIALIZED_VIEW",
+        parameters = Map(
+          "flowIdentifier" -> fullyQualifiedIdentifier(
+            expectedFlow, isTemporaryView = expectedFlowIsTemporaryView).quotedString,
+          "tableIdentifier" -> fullyQualifiedIdentifier("mv").quotedString
+        )
+      )
+    }
+  }
+
   test("Once flow backed by streaming relation fails validation") {
     val session = spark
     import session.implicits._

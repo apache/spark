@@ -185,6 +185,28 @@ trait GraphValidations extends Logging {
     }
   }
 
+  /**
+   * Rejects streaming reads of materialized views defined in this graph, which are rewritten on
+   * every update. Tables outside the graph are not checked.
+   */
+  protected[graph] def validateNoStreamingReadOfMaterializedView(): Unit = {
+    resolvedFlows.foreach { flow =>
+      flow.funcResult.streamingInputs.toSeq
+        .map(_.input.identifier)
+        .sortBy(_.unquotedString)
+        .find(inputIdentifier => table.get(inputIdentifier).exists(!_.isStreamingTable))
+        .foreach { materializedViewIdentifier =>
+          throw new AnalysisException(
+            errorClass = "INVALID_FLOW_QUERY_TYPE.STREAMING_READ_OF_MATERIALIZED_VIEW",
+            messageParameters = Map(
+              "flowIdentifier" -> flow.identifier.quotedString,
+              "tableIdentifier" -> materializedViewIdentifier.quotedString
+            )
+          )
+        }
+    }
+  }
+
   /** Throws an exception if the flows in this graph are not topologically sorted. */
   protected[graph] def validateGraphIsTopologicallySorted(): Unit = {
     val visitedNodes = mutable.Set.empty[TableIdentifier] // Set of visited nodes
