@@ -60,12 +60,28 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
   private lazy val keyNormalizer: Any => Any =
     ArrayBasedMapBuilder.keyNormalizerOpt(keyType).getOrElse[Any => Any](identity)
 
+  // Whether `keyNormalizer` changed a key, such as -0.0 to 0.0. It compares the bits, since
+  // -0.0 == 0.0.
+  private lazy val isChangedByNormalizer: (Any, Any) => Boolean = keyType match {
+    case FloatType => (key, normalized) =>
+      java.lang.Float.floatToRawIntBits(key.asInstanceOf[Float]) !=
+        java.lang.Float.floatToRawIntBits(normalized.asInstanceOf[Float])
+    case DoubleType => (key, normalized) =>
+      java.lang.Double.doubleToRawLongBits(key.asInstanceOf[Double]) !=
+        java.lang.Double.doubleToRawLongBits(normalized.asInstanceOf[Double])
+    case _ => (_, _) => false
+  }
+
+  // Whether `put` has changed a key by normalizing it since the last reset.
+  private var hasNormalizedKey = false
+
   def put(key: Any, value: Any): Unit = {
     if (key == null) {
       throw QueryExecutionErrors.nullAsMapKeyNotAllowedError()
     }
 
     val keyNormalized = keyNormalizer(key)
+    hasNormalizedKey ||= isChangedByNormalizer(key, keyNormalized)
     // A new key past the size limit must not enter the index, so only a full builder looks the key
     // up before inserting it.
     if (size >= ByteArrayMethods.MAX_ROUNDED_ARRAY_LENGTH &&
@@ -133,6 +149,7 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
     }
     keys.clear()
     values.clear()
+    hasNormalizedKey = false
     largestSize = math.max(largestSize, mapSize)
   }
 
@@ -161,9 +178,11 @@ class ArrayBasedMapBuilder(keyType: DataType, valueType: DataType) extends Seria
         reset()
         throw e
     }
-    if (keyToIndex.size == keyArray.numElements()) {
-      // If there is no duplicated map keys, creates the MapData with the input key and value array,
-      // as they might already in unsafe format and are more efficient.
+    if (keyToIndex.size == keyArray.numElements() && !hasNormalizedKey) {
+      // If no map key is duplicated or changed by normalization, creates the MapData with the
+      // input key and value arrays, as they might already be in unsafe format and are more
+      // efficient. A changed key must not be kept: -0.0 would make maps that are equal as maps
+      // differ in their bytes, which GROUP BY compares.
       reset()
       new ArrayBasedMapData(keyArray, valueArray)
     } else {
