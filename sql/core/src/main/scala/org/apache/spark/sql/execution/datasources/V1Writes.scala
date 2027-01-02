@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.catalog.BucketSpec
 import org.apache.spark.sql.catalyst.catalog.CatalogTypes.TablePartitionSpec
 import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, Attribute, AttributeMap, AttributeSet, BitwiseAnd, Empty2Null, Expression, HiveHash, Literal, NamedExpression, Pmod, SortOrder}
 import org.apache.spark.sql.catalyst.optimizer.{EliminateSorts, FoldablePropagation}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, Sort}
+import org.apache.spark.sql.catalyst.plans.logical.{CollectMetrics, Filter, GlobalLimit, LocalLimit, LogicalPlan, Offset, Project, RebalancePartitions, RepartitionOperation, Sort}
 import org.apache.spark.sql.catalyst.plans.physical.HashPartitioning
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.SparkPlan
@@ -98,19 +98,79 @@ object V1Writes extends Rule[LogicalPlan] {
     assert(empty2NullPlan.output.length == query.output.length)
     val attrMap = AttributeMap(query.output.zip(empty2NullPlan.output))
 
+    val rebalancedPlan = rebalanceIfNeeded(write, query, empty2NullPlan, attrMap)
     // Rewrite the attribute references in the required ordering to use the new output,
     // then eliminate foldable ordering.
     val requiredOrdering = {
       val ordering = write.requiredOrdering.map(_.transform {
         case a: Attribute => attrMap.getOrElse(a, a)
       }.asInstanceOf[SortOrder])
-      eliminateFoldableOrdering(ordering, empty2NullPlan).outputOrdering
+      eliminateFoldableOrdering(ordering, rebalancedPlan).outputOrdering
     }
-    if (isOrderingMatched(requiredOrdering.map(_.child), empty2NullPlan.outputOrdering)) {
-      empty2NullPlan
+    if (isOrderingMatched(requiredOrdering.map(_.child), rebalancedPlan.outputOrdering)) {
+      rebalancedPlan
     } else {
-      Sort(requiredOrdering, global = false, empty2NullPlan)
+      Sort(requiredOrdering, global = false, rebalancedPlan)
     }
+  }
+
+  /**
+   * Adds a [[RebalancePartitions]] on the dynamic partition columns on top of the query when
+   * [[SQLConf.REBALANCE_BEFORE_WRITE_ENABLED]] is on. The rows of one table partition then go to
+   * one task, or to a few when AQE splits a large table partition, instead of every task writing
+   * a file into every table partition.
+   *
+   * `plan` is `query` with the empty2null projection on top, and `attrMap` maps the output of
+   * `query` to the output of `plan`.
+   *
+   * Without AQE partition coalescing in the final stage the rebalance would be a plain shuffle
+   * into `spark.sql.shuffle.partitions` partitions, so it is only added when that is enabled.
+   * A write with no dynamic partition column is left alone: there the number of files after a
+   * rebalance depends on how far AQE coalesces the partitions, which is not always further than
+   * the query does on its own.
+   */
+  private def rebalanceIfNeeded(
+      write: V1WriteCommand,
+      query: LogicalPlan,
+      plan: LogicalPlan,
+      attrMap: AttributeMap[Attribute]): LogicalPlan = {
+    val enabled = conf.rebalanceBeforeWriteEnabled && conf.adaptiveExecutionEnabled &&
+      conf.coalesceShufflePartitionsEnabled &&
+      conf.getConf(SQLConf.ADAPTIVE_EXECUTION_APPLY_FINAL_STAGE_SHUFFLE_OPTIMIZATIONS)
+    if (!enabled || write.bucketSpec.isDefined || query.maxRows.exists(_ <= 1) ||
+        decidesOutputLayout(query)) {
+      plan
+    } else {
+      val dynamicPartitionColumns = write.partitionColumns
+        .filterNot(c => write.staticPartitions.keys.exists(conf.resolver(_, c.name)))
+      // Whether a column is constant is checked on the query, where empty2null is not applied
+      // to it yet.
+      val rebalanceKeys = eliminateFoldableAttributes(dynamicPartitionColumns, query)
+        .map(c => attrMap.getOrElse(c, c))
+      if (rebalanceKeys.isEmpty) {
+        plan
+      } else {
+        RebalancePartitions(
+          rebalanceKeys,
+          plan,
+          optAdvisoryPartitionSize = conf.rebalanceBeforeWriteAdvisoryPartitionSize)
+      }
+    }
+  }
+
+  /**
+   * Whether the query already decides how its output is partitioned or ordered, which the
+   * rebalance would undo. It looks through the operators that keep both. A query for which this
+   * cannot be told, e.g. with a repartition below a typed operator or a union, is rebalanced.
+   */
+  private def decidesOutputLayout(plan: LogicalPlan): Boolean = plan match {
+    case _: RepartitionOperation | _: RebalancePartitions | _: Sort => true
+    case _: GlobalLimit | _: LocalLimit => true
+    case p: Project => decidesOutputLayout(p.child)
+    case f: Filter => decidesOutputLayout(f.child)
+    case o: Offset => decidesOutputLayout(o.child)
+    case c: CollectMetrics => decidesOutputLayout(c.child)
+    case _ => plan.outputOrdering.nonEmpty
   }
 }
 
@@ -208,6 +268,19 @@ object V1WritesUtils {
   // fake Sort node with the input query, then remove the foldable sort ordering expressions.
   def eliminateFoldableOrdering(ordering: Seq[SortOrder], query: LogicalPlan): LogicalPlan =
     EliminateSorts(FoldablePropagation(Sort(ordering, global = false, query)))
+
+  // Removes the attributes that the query produces as constants, such as a dynamic partition
+  // column that is given a literal. Hashing on them would send every row to one partition.
+  def eliminateFoldableAttributes(
+      attributes: Seq[Attribute],
+      query: LogicalPlan): Seq[Attribute] = {
+    FoldablePropagation(Sort(attributes.map(SortOrder(_, Ascending)), global = false, query))
+      match {
+        case s: Sort if s.order.length == attributes.length =>
+          attributes.zip(s.order).filterNot(_._2.child.foldable).map(_._1)
+        case _ => attributes
+      }
+  }
 
   // The comparison ignores SortDirection and NullOrdering since it doesn't matter
   // for writing cases.
