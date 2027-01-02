@@ -74,6 +74,27 @@ class GroupTestsMixin:
 
     @unittest.skipIf(not have_pandas, pandas_requirement_message)
     @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
+    def test_agg_dict_method_aliases(self):
+        df = self.spark.createDataFrame([(1, 1.0), (1, 3.0), (2, 5.0)], "k int, v double")
+        for method, name, value in [
+            ("avg", "avg(v)", 3.0),
+            ("average", "avg(v)", 3.0),
+            ("mean", "avg(v)", 3.0),
+            ("MEAN", "avg(v)", 3.0),
+            ("stddev", "stddev(v)", 2.0),
+            ("std", "stddev(v)", 2.0),
+            ("count", "count(v)", 3),
+            ("size", "count(v)", 3),
+            ("max", "max(v)", 5.0),
+        ]:
+            with self.subTest(method=method):
+                for result in [df.agg({"v": method}), df.groupBy().agg({"v": method})]:
+                    self.assertEqual(result.columns, [name])
+                    self.assertEqual(result.first()[0], value)
+
+                result = df.groupBy("k").agg({"v": method})
+                self.assertEqual(result.columns, ["k", name])
+
     def test_group_by_ordinal(self):
         spark = self.spark
         df = spark.createDataFrame(

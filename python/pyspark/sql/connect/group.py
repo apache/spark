@@ -54,6 +54,21 @@ if TYPE_CHECKING:
     from pyspark.sql.connect.dataframe import DataFrame
 
 
+def _to_agg_col(col_name: str, method: str) -> Column:
+    # Map the aggregate method names the same way as `RelationalGroupedDataset.toAggCol` in
+    # Scala, so that `agg` with a dict gives the same result as in classic PySpark.
+    col = F.col(col_name)
+    name = method.lower()
+    if name in ("avg", "average", "mean"):
+        return F.avg(col)
+    elif name in ("stddev", "std"):
+        return F.stddev(col)
+    elif name in ("count", "size"):
+        return F.count(col)
+    else:
+        return F._invoke_function(method, col)
+
+
 class GroupedData:
     def __init__(
         self,
@@ -129,7 +144,7 @@ class GroupedData:
         assert exprs, "exprs should not be empty"
         if len(exprs) == 1 and isinstance(exprs[0], dict):
             # Convert the dict into key value pairs
-            aggregate_cols = [F._invoke_function(exprs[0][k], F.col(k)) for k in exprs[0]]
+            aggregate_cols = [_to_agg_col(k, v) for k, v in exprs[0].items()]
         else:
             # Columns
             assert all(isinstance(c, Column) for c in exprs), "all exprs should be Column"
