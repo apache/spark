@@ -376,7 +376,13 @@ class TorchDistributorBaselineUnitTestsMixin:
                             raise
                 else:
                     # Partition 0's output batch, yielded after the finally.
-                    next(gen)
+                    from pyspark import cloudpickle
+
+                    batch = next(gen)
+                    self.assertEqual(batch.schema.names, ["chunk"])
+                    self.assertEqual(
+                        cloudpickle.loads(b"".join(batch.column(0).to_pylist())), "done"
+                    )
                     bind_master_port()
                     self.assertEqual(list(gen), [])
 
@@ -469,6 +475,13 @@ class TorchDistributorBaselineUnitTestsMixin:
 
 @unittest.skipIf(not have_torch, torch_requirement_message)
 class TorchDistributorBaselineUnitTests(TorchDistributorBaselineUnitTestsMixin, unittest.TestCase):
+    def test_distributed_training_output(self) -> None:
+        def train():
+            return "output" * 2048
+
+        output = TorchDistributor(num_processes=1, local_mode=False, use_gpu=False).run(train)
+        self.assertEqual(output, "output" * 2048)
+
     @classmethod
     def setUpClass(cls):
         conf = SparkConf()
