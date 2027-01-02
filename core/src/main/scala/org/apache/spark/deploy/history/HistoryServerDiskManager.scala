@@ -30,7 +30,7 @@ import org.apache.spark.internal.config.History._
 import org.apache.spark.internal.config.History.HybridStoreDiskBackend.ROCKSDB
 import org.apache.spark.status.KVUtils
 import org.apache.spark.status.KVUtils._
-import org.apache.spark.util.{Clock, Utils}
+import org.apache.spark.util.{Clock, ShutdownHookManager, Utils}
 import org.apache.spark.util.kvstore.KVStore
 
 /**
@@ -381,6 +381,7 @@ private class HistoryServerDiskManager(
         if (!tmpPath.renameTo(dst)) {
           throw new IOException(s"Failed to move the store from $tmpPath to $dst")
         }
+        ShutdownHookManager.removeShutdownDeleteDir(tmpPath)
         updateUsage(newSize, committed = true)
         updateApplicationStoreInfo(appId, attemptId, newSize)
         active(appId -> attemptId) = newSize
