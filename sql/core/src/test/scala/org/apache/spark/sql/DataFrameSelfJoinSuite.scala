@@ -564,4 +564,82 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
           .count() == 1)
     }
   }
+
+  private def withOrdersAndTotals(f: (DataFrame, DataFrame) => Unit): Unit = {
+    val orders = Seq((1, 10), (2, 20), (3, 5)).toDF("id", "amount")
+    // The third order has no total, so the "id" columns differ in the result of an outer join.
+    f(orders, orders.where($"amount" > 9).groupBy("id").agg(sum("amount").as("total")))
+  }
+
+  test("SPARK-63331: drop the column of the Dataset it was taken from after a self-join") {
+    withOrdersAndTotals { (orders, totals) =>
+      val withoutRight = Seq(Row(1, 10, 10), Row(2, 20, 20), Row(3, 5, null))
+      val withoutLeft = Seq(Row(10, 1, 10), Row(20, 2, 20), Row(5, null, null))
+      val joined = orders.join(totals, orders("id") === totals("id"), "left")
+      checkAnswer(joined.drop(totals("id")), withoutRight)
+      checkAnswer(joined.drop(orders("id")), withoutLeft)
+      checkAnswer(joined.drop(orders("id"), totals("id")),
+        Seq(Row(10, 10), Row(20, 20), Row(5, null)))
+      // Other operators above the join, or between the join and the Dataset.
+      checkAnswer(joined.filter($"amount" > 0).drop(totals("id")), withoutRight)
+      checkAnswer(
+        orders.join(totals.filter($"total" > 0), orders("id") === totals("id"), "left")
+          .drop(totals("id")),
+        withoutRight)
+      // Both sides contain `orders`, but only the right side is `orders`.
+      checkAnswer(
+        totals.join(orders, totals("id") === orders("id"), "right").drop(orders("id")),
+        Seq(Row(1, 10, 10), Row(2, 20, 20), Row(null, null, 5)))
+    }
+  }
+
+  test("SPARK-63331: drop a column that was dropped before is a no-op after a self-join") {
+    withOrdersAndTotals { (orders, totals) =>
+      val dropped = orders.join(totals, orders("id") === totals("id"), "left").drop(totals("id"))
+      assert(dropped.drop(totals("id")).columns === Array("id", "amount", "total"))
+    }
+  }
+
+  test("SPARK-63331: drop a column after joins with other Datasets and a self-join") {
+    withOrdersAndTotals { (orders, totals) =>
+      val names = Seq((1, "a"), (2, "b"), (3, "c")).toDF("order", "name")
+      val joined = orders.join(names, $"id" === $"order").filter($"name" =!= "")
+        .join(totals, orders("id") === totals("id"), "left")
+      checkAnswer(joined.drop(orders("id")).select("amount", "id"),
+        Seq(Row(10, 1), Row(20, 2), Row(5, null)))
+      checkAnswer(joined.drop(totals("id")).select("amount", "id"),
+        Seq(Row(10, 1), Row(20, 2), Row(5, 3)))
+    }
+  }
+
+  test("SPARK-63331: drop a column of a Dataset that is joined more than once") {
+    withOrdersAndTotals { (orders, totals) =>
+      // Both sides are the same Dataset, and the reference keeps its meaning: the left side.
+      assert(orders.crossJoin(orders).drop(orders("id")).columns ===
+        Array("amount", "id", "amount"))
+      // Neither copy of `totals` has the expression ID of the reference.
+      val twice = orders.join(totals, orders("id") === totals("id"), "left").crossJoin(totals)
+      assertAmbiguousSelfJoin(twice.drop(totals("id")))
+    }
+  }
+
+  test("SPARK-63331: drop a metadata column of a Dataset") {
+    withTempPath { path =>
+      spark.range(1).write.parquet(path.getCanonicalPath)
+      val df = spark.read.parquet(path.getCanonicalPath)
+      val withMetadata = df.select($"id", $"_metadata")
+      assert(withMetadata.drop(df("_metadata")).columns === Array("id"))
+    }
+  }
+
+  test("SPARK-63331: drop uses the expression ID if the ambiguity check is disabled") {
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "false") {
+      withOrdersAndTotals { (orders, totals) =>
+        val joined = orders.join(totals, orders("id") === totals("id"), "left")
+        checkAnswer(
+          joined.drop(totals("id")),
+          Seq(Row(10, 1, 10), Row(20, 2, 20), Row(5, null, null)))
+      }
+    }
+  }
 }
