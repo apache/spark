@@ -2505,6 +2505,7 @@ class FilterPushdownSuite extends PlanTest {
       originMicros = 0L,
       distributeColumns = Seq(value),
       scaledDistributeColumns = Seq(scaledValue),
+      outputColumns = BinBy.buildOutputColumns(child.output, Seq(value), Seq(scaledValue)),
       appendedAttributes = Seq(binStart, binEnd, binRatio),
       child = child,
       timeZoneId = Some("UTC"))

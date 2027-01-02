@@ -20,12 +20,20 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 import java.util.HashSet
 
 import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  Attribute,
   Expression,
   ExprId,
   NamedExpression,
   OuterReference
 }
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  BinBy,
+  BinByScaledColumn,
+  LogicalPlan,
+  Project
+}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.util._
@@ -54,12 +62,14 @@ object PruneMetadataColumns extends Rule[LogicalPlan] {
    * @param plan Operator for which we are pruning columns.
    * @param neededAttributes A set of [[ExprId]]s that is required by operators above [[plan]].
    *
-   * We distinguish three separate cases here, based on the type of operator node:
+   * We distinguish four separate cases here, based on the type of operator node:
    *  - For [[Aggregate]] nodes we only need to propagate attributes from aggregate and grouping
    *  expressions as needed attributes to the lower operators. This is because in single-pass
    *  we are not adding metadata columns to [[Aggregate]] operators.
    *  - For [[Project]] nodes we prune away all metadata columns that are either not required by
    *  operators above or they are duplicated in the project list.
+   *  - For [[BinBy]] nodes we prune away the output columns that only pass through a metadata
+   *  column that operators above do not require, as for a [[Project]] list.
    *  - For all other operators we collect references, add them to [[neededAttributes]] and
    *  recursively call [[pruneMetadataColumns]] for children.
    */
@@ -73,6 +83,8 @@ object PruneMetadataColumns extends Rule[LogicalPlan] {
       )
     case project: Project =>
       pruneMetadataColumnsInProject(project, neededAttributes)
+    case binBy: BinBy =>
+      pruneMetadataColumnsInBinBy(binBy, neededAttributes)
     case other =>
       pruneMetadataColumnsGenerically(other, neededAttributes)
   }
@@ -115,7 +127,32 @@ object PruneMetadataColumns extends Rule[LogicalPlan] {
   }
 
   /**
-   * Prune unnecessary metadata column in operators that are not [[Project]] or [[Aggregate]].
+   * Prune unnecessary columns for a [[BinBy]] node and recursively do it for its child.
+   * [[BinBy.outputColumns]] has an entry for every child column, so [[BinBy]] references the
+   * qualified access only columns that single-pass adds to its child, and the generic case would
+   * keep them. Like the [[Project]] case, we keep an entry when the child column it reads (the
+   * DISTRIBUTE column inside a scaled entry) is not qualified access only, or when an operator
+   * above needs its [[ExprId]]. Fixed-point gives [[BinBy]] no entry for such a column. Then the
+   * child is pruned with the references of the pruned [[BinBy]].
+   */
+  private def pruneMetadataColumnsInBinBy(binBy: BinBy, neededAttributes: HashSet[ExprId]) = {
+    val newOutputColumns = binBy.outputColumns.filter { column =>
+      val input = column match {
+        case Alias(BinByScaledColumn(input: Attribute), _) => input
+        case other => other.toAttribute
+      }
+      !input.qualifiedAccessOnly || neededAttributes.contains(column.exprId)
+    }
+    val prunedBinBy = CurrentOrigin.withOrigin(binBy.origin) {
+      binBy.copy(outputColumns = newOutputColumns)
+    }
+    prunedBinBy.copyTagsFrom(binBy)
+    pruneMetadataColumnsGenerically(prunedBinBy, neededAttributes)
+  }
+
+  /**
+   * Prune unnecessary metadata column in operators that are not [[Project]] or [[Aggregate]], and
+   * in the child of a [[BinBy]] after its own columns are pruned.
    */
   private def pruneMetadataColumnsGenerically(
       operator: LogicalPlan,

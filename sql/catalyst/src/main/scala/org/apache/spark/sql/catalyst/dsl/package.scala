@@ -534,7 +534,10 @@ package object dsl extends SQLConfHelper {
         originMicros: Long = 0L,
         timeZoneId: Option[String] = Some("UTC")): LogicalPlan =
         BinBy(binWidthMicros, rangeStart, rangeEnd, originMicros, distributeColumns,
-          scaledDistributeColumns, appendedAttributes, logicalPlan, timeZoneId)
+          scaledDistributeColumns,
+          BinBy.buildOutputColumns(
+            logicalPlan.output, distributeColumns, scaledDistributeColumns),
+          appendedAttributes, logicalPlan, timeZoneId)
 
       def insertInto(tableName: String): LogicalPlan = insertInto(table(tableName))
 

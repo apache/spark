@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.expressions.{Attribute, ExprId, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  BinBy,
   ExposesMetadataColumns,
   Join,
   LeafNode,
@@ -169,6 +170,8 @@ trait InsertsMetadataColumns extends SQLConfHelper {
         insertMetadataColumnsIntoLeaf(exposesMetadata, metadataColumns)
       case join: Join =>
         insertMetadataColumnsIntoJoin(join, metadataColumns)
+      case binBy: BinBy =>
+        insertMetadataColumnsIntoBinBy(binBy, metadataColumns)
       case unaryNode: UnaryNode =>
         insertMetadataColumnsIntoUnaryNode(unaryNode, metadataColumns)
       case _ =>
@@ -261,6 +264,24 @@ trait InsertsMetadataColumns extends SQLConfHelper {
       metadataColumns = metadataColumns
     )
     (join.withNewChildren(Seq(updatedLeft, updatedRight)), leftAccepted ++ rightAccepted)
+  }
+
+  /**
+   * [[BinBy]] lists its output columns, so it passes through the metadata columns that its child
+   * adds.
+   */
+  private def insertMetadataColumnsIntoBinBy(
+      binBy: BinBy,
+      metadataColumns: Seq[Attribute]): (LogicalPlan, Seq[Attribute]) = {
+    val (updatedChild, acceptedColumns) = insertReferencedMetadataColumnsIntoChild(
+      operator = binBy.child,
+      metadataColumns = metadataColumns
+    )
+    if (updatedChild eq binBy.child) {
+      (binBy, acceptedColumns)
+    } else {
+      (binBy.withAddedChildColumns(updatedChild), acceptedColumns)
+    }
   }
 
   private def insertMetadataColumnsIntoUnaryNode(

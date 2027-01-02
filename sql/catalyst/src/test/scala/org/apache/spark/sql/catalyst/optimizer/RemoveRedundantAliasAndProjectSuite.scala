@@ -24,7 +24,7 @@ import org.apache.spark.sql.catalyst.plans.{Inner, PlanTest}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{IntegerType, MetadataBuilder}
+import org.apache.spark.sql.types.{DoubleType, IntegerType, MetadataBuilder, TimestampNTZType}
 
 class RemoveRedundantAliasAndProjectSuite extends PlanTest {
 
@@ -702,6 +702,64 @@ class RemoveRedundantAliasAndProjectSuite extends PlanTest {
         case p: Project => p.projectList.exists(_.exprId == innerAlias.exprId)
         case _ => false
       })
+    }
+  }
+
+  private val binByStart = AttributeReference("ts_start", TimestampNTZType)()
+  private val binByEnd = AttributeReference("ts_end", TimestampNTZType)()
+  private val binByValue = AttributeReference("value", DoubleType)()
+
+  // A BinBy over `projectList` of a relation, which scales `distributeColumn`.
+  private def binBy(projectList: Seq[NamedExpression], distributeColumn: Attribute): LogicalPlan =
+    Project(projectList, LocalRelation(binByStart, binByEnd, binByValue)).binBy(
+      rangeStart = binByStart,
+      rangeEnd = binByEnd,
+      distributeColumns = Seq(distributeColumn),
+      scaledDistributeColumns = Seq(AttributeReference(distributeColumn.name, DoubleType)()),
+      appendedAttributes = Seq(
+        AttributeReference("bin_start", TimestampNTZType)(),
+        AttributeReference("bin_end", TimestampNTZType)(),
+        AttributeReference("bin_distribute_ratio", DoubleType)()),
+      timeZoneId = None)
+
+  // Two copies of `value` named `copyName`, with one ExprId, and BinBy scales both of them.
+  private def binByOverTwoCopies(copyName: String, upperCaseCopy: Boolean = false): LogicalPlan = {
+    val copy = Alias(binByValue, copyName)()
+    val secondName = if (upperCaseCopy) copyName.toUpperCase(java.util.Locale.ROOT) else copyName
+    val secondCopy = Alias(binByValue, secondName)(exprId = copy.exprId)
+    binBy(Seq(binByStart, binByEnd, copy, secondCopy), copy.toAttribute)
+  }
+
+  // A copy of `value` named `copyName` and a new column `newName`, and BinBy scales only the copy.
+  private def binByOverCopyAndNewColumn(copyName: String, newName: String): LogicalPlan = {
+    val copy = Alias(binByValue, copyName)()
+    binBy(Seq(binByStart, binByEnd, copy, Alias(binByValue, newName)()), copy.toAttribute)
+  }
+
+  test("BinBy keeps the output columns that it scales when the aliases below it are removed") {
+    def scaledOutputColumns(plan: LogicalPlan): Seq[Boolean] = {
+      val binBy = Optimize.execute(plan).collectFirst { case b: BinBy => b }.get
+      binBy.outputColumns.map(_.exists(_.isInstanceOf[BinByScaledColumn]))
+    }
+    // RemoveRedundantAliases removes the alias `value`, keeps the alias `VALUE` and gives the
+    // copies two ExprIds.
+    assert(scaledOutputColumns(binByOverTwoCopies("value", upperCaseCopy = true)) ==
+      Seq(false, false, true, true))
+    // RemoveRedundantAliases removes the alias of the new column, which then has the ExprId of the
+    // DISTRIBUTE column.
+    assert(scaledOutputColumns(binByOverCopyAndNewColumn("value", "value")) ==
+      Seq(false, false, true, false))
+  }
+
+  test("BinBy over two copies of a column is not the same result as over a new column") {
+    // Before BinBy listed its output columns, the ("x", "x2") pair wrongly compared equal: its
+    // names differ from the name of the input, so its aliases stay. The ("value", "value2") pair
+    // compared unequal then, as RemoveRedundantAliases removes its aliases. It guards against a
+    // fix that keeps them.
+    Seq(("value", "value2"), ("x", "x2")).foreach { case (copyName, newName) =>
+      val twoCopies = Optimize.execute(binByOverTwoCopies(copyName))
+      val copyAndNewColumn = Optimize.execute(binByOverCopyAndNewColumn(copyName, newName))
+      assert(!twoCopies.sameResult(copyAndNewColumn), s"copyName=$copyName")
     }
   }
 }

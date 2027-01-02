@@ -1714,6 +1714,15 @@ object ColumnPruning extends Rule[LogicalPlan] {
         }.map(_._1)
       }
       a.copy(child = Expand(newProjects, newOutput, grandChild))
+    // Prunes the child columns that neither BinBy nor the Project reads, with the output columns
+    // of BinBy that pass them through.
+    case p @ Project(_, b: BinBy) if !b.child.outputSet.subsetOf(binByReferences(b, p)) =>
+      val references = binByReferences(b, p)
+      val newBinBy = b.copy(
+        outputColumns = b.outputColumns.filter(_.references.subsetOf(references)),
+        child = prunedChild(b.child, references))
+      newBinBy.copyTagsFrom(b)
+      p.copy(child = newBinBy)
 
     // Prune and drop AttachDistributedSequence if the produced attribute is not referred.
     case p @ Project(_, a @ AttachDistributedSequence(_, grandChild, _))
@@ -1871,6 +1880,12 @@ object ColumnPruning extends Rule[LogicalPlan] {
     } else {
       references ++ AttributeSet(addedEventTimeAttributes)
     }
+  }
+
+  /** The child columns that `binBy` reads, or that `p` reads through it. */
+  private def binByReferences(binBy: BinBy, p: Project): AttributeSet = {
+    val readColumns = binBy.outputColumns.filter(c => p.references.contains(c.toAttribute))
+    AttributeSet(Seq(binBy.rangeStart, binBy.rangeEnd) ++ binBy.distributeColumns ++ readColumns)
   }
 
   /** Applies a projection only when the child is producing unnecessary attributes */

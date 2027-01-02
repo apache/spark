@@ -85,6 +85,9 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
             case g: Generate =>
               (newExprs, g.copy(unrequiredChildIndex = Nil, child = newChild))
 
+            case b: BinBy =>
+              (newExprs, b.withAddedChildColumns(newChild))
+
             case _ =>
               (newExprs, u.withNewChildren(Seq(newChild)))
           }

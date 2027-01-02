@@ -33,6 +33,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  BinBy,
   Distinct,
   LogicalPlan,
   Project,
@@ -260,6 +261,8 @@ trait ResolvesNameByHiddenOutput extends SQLConfHelper {
               operatorOutput = aggregate.aggregateExpressions,
               missingExpressions = missingExpressions
             )
+          case binBy: BinBy =>
+            binBy.withAddedChildColumns(insertMissingExpressions(binBy.child, missingExpressions))
           case other =>
             other.withNewChildren(
               Seq(insertMissingExpressions(expandableOperator.child, missingExpressions))

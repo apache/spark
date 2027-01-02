@@ -824,5 +824,16 @@ class ColumnPruningSuite extends PlanTest {
       .select(binStart)
 
     comparePlans(optimized, correctAnswer, checkAnalysis = false)
+
+    // The pruned BinBy keeps the tags, such as the plan id of Spark Connect.
+    query.collectFirst { case b: BinBy => b }.get.setTagValue(LogicalPlan.PLAN_ID_TAG, 7L)
+    val prunedBinBy = Optimize.execute(query).collectFirst { case b: BinBy => b }.get
+    assert(prunedBinBy.getTagValue(LogicalPlan.PLAN_ID_TAG).contains(7L))
+
+    // A pass-through column that the Project reads stays.
+    val readsLabel = relation
+      .binBy(tsStart, tsEnd, Seq(value), Seq(scaledValue), Seq(binStart, binEnd, binRatio))
+      .select(label, binStart)
+    comparePlans(Optimize.execute(readsLabel), readsLabel, checkAnalysis = false)
   }
 }
