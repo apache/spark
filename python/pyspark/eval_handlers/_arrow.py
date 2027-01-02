@@ -18,7 +18,7 @@
 """Handlers for the Arrow-native UDF eval types (the UDF exchanges ``pa.Array`` /
 ``pa.RecordBatch`` values directly, without a pandas conversion).
 
-pyarrow is imported lazily (inside ``run`` and the type-checking block) so the module
+pyarrow is imported lazily (inside methods and the type-checking block) so the module
 stays importable and its handlers register without pyarrow installed. Each handler
 calls ``require_minimum_pyarrow_version`` in ``__init__``, so a missing or too-old
 pyarrow surfaces a clear error when the handler runs rather than leaving the eval type
@@ -60,7 +60,7 @@ from pyspark.sql.conversion import (
 )
 from pyspark.sql.pandas.types import to_arrow_schema, to_arrow_type
 from pyspark.sql.pandas.utils import require_minimum_pyarrow_version
-from pyspark.sql.types import StructField, StructType
+from pyspark.sql.types import DataType, StructField, StructType
 from pyspark.util import PythonEvalType, fail_on_stopiteration
 
 if TYPE_CHECKING:
@@ -815,6 +815,51 @@ class ArrowScalarUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
             yield output_batch
 
 
+class ArrowBatchedUDFConversion:
+    """The Arrow batched UDF's input and result conversions, one per input column and per UDF."""
+
+    def __init__(
+        self, runner_conf: RunnerConf, input_types: list[DataType], return_types: list[DataType]
+    ) -> None:
+        self._result_converters = [
+            (
+                to_arrow_type(
+                    t, timezone="UTC", prefers_large_types=runner_conf.use_large_var_types
+                ),
+                LocalDataToArrowConversion._create_converter(
+                    t,
+                    none_on_identity=True,
+                    int_to_decimal_coercion_enabled=runner_conf.int_to_decimal_coercion_enabled,
+                ),
+            )
+            for t in return_types
+        ]
+        self._input_converters = [
+            ArrowTableToRowsConversion._create_converter(
+                t, none_on_identity=True, binary_as_bytes=runner_conf.binary_as_bytes
+            )
+            for t in input_types
+        ]
+        self._safecheck = runner_conf.safecheck
+
+    def convert_input(self, column: pa.Array, column_index: int) -> list[Any]:
+        """Convert an input column to the values the UDFs take."""
+        values = ArrowTableToRowsConversion._to_pylist(column)
+        converter = self._input_converters[column_index]
+        return [converter(v) for v in values] if converter is not None else values
+
+    def convert_result(self, values: list[Any], udf_index: int) -> pa.Array:
+        """Convert a UDF's results to an Arrow array of its return type."""
+        import pyarrow as pa
+
+        arrow_type, converter = self._result_converters[udf_index]
+        converted = [converter(v) for v in values] if converter is not None else values
+        try:
+            return pa.array(converted, type=arrow_type)
+        except pa.lib.ArrowInvalid:
+            return pa.array(converted).cast(target_type=arrow_type, safe=self._safecheck)
+
+
 class ArrowBatchedUDFArrowHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
     """SQL_ARROW_BATCHED_UDF (Arrow-optimized ``@udf``) with the Arrow conversion: convert each
     input RecordBatch to Python values, invoke each UDF row by row, and convert the results
@@ -838,32 +883,16 @@ class ArrowBatchedUDFArrowHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
             wrapped_func, args_kwargs_offsets = wrap_kwargs_support(
                 func, udf.args_offsets, udf.kwargs_offsets
             )
-            self._udf_infos.append(
-                (
-                    wrapped_func,
-                    args_kwargs_offsets,
-                    to_arrow_type(
-                        udf.return_type,
-                        timezone="UTC",
-                        prefers_large_types=runner_conf.use_large_var_types,
-                    ),
-                    LocalDataToArrowConversion._create_converter(
-                        udf.return_type,
-                        none_on_identity=True,
-                        int_to_decimal_coercion_enabled=runner_conf.int_to_decimal_coercion_enabled,
-                    ),
-                )
-            )
+            self._udf_infos.append((wrapped_func, args_kwargs_offsets))
         assert self._udf_infos, "At least one Arrow UDF expected here."
         self._col_names = [f"_{i}" for i in range(len(udf_descs))]
 
-        # --- Input preparation ---
-        self._arrow_to_py_converters = [
-            ArrowTableToRowsConversion._create_converter(
-                f.dataType, none_on_identity=True, binary_as_bytes=runner_conf.binary_as_bytes
-            )
-            for f in eval_conf.input_type  # type: ignore[union-attr]
-        ]
+        # --- Conversion preparation ---
+        self._conversion = ArrowBatchedUDFConversion(
+            runner_conf,
+            [f.dataType for f in eval_conf.input_type],  # type: ignore[union-attr]
+            [udf.return_type for udf in udf_descs],
+        )
 
     def run(self, split_index: int, data: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
         import pyarrow as pa
@@ -903,17 +932,13 @@ class ArrowBatchedUDFArrowHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
 
                 # --- Input: Arrow -> Python columns ---
                 columns = [
-                    (
-                        [conv(v) for v in ArrowTableToRowsConversion._to_pylist(col)]
-                        if conv is not None
-                        else ArrowTableToRowsConversion._to_pylist(col)
-                    )
-                    for col, conv in zip(input_batch.itercolumns(), self._arrow_to_py_converters)
+                    self._conversion.convert_input(col, i)
+                    for i, col in enumerate(input_batch.itercolumns())
                 ]
 
                 # --- Process: evaluate each UDF row-by-row ---
                 output_arrays: list[pa.Array] = []
-                for udf_func, offsets, arrow_return_type, result_conv in self._udf_infos:
+                for i, (udf_func, offsets) in enumerate(self._udf_infos):
                     if self._detailed_timing_enabled and output_arrays:
                         # Reuse the batch start for the first UDF, avoiding another clock read.
                         # Later UDFs start input after the loop transition.
@@ -929,16 +954,7 @@ class ArrowBatchedUDFArrowHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                     verify_result_row_count(len(results), num_rows)
 
                     # --- Output: Python -> Arrow ---
-                    converted = (
-                        [result_conv(r) for r in results] if result_conv is not None else results
-                    )
-                    try:
-                        arr = pa.array(converted, type=arrow_return_type)
-                    except pa.lib.ArrowInvalid:
-                        arr = pa.array(converted).cast(
-                            target_type=arrow_return_type, safe=runner_conf.safecheck
-                        )
-                    output_arrays.append(arr)
+                    output_arrays.append(self._conversion.convert_result(results, i))
                     # All UDF results for this batch are ready; time its assembly as output.
                     if len(output_arrays) == num_udfs:
                         output_batch = pa.RecordBatch.from_arrays(output_arrays, self._col_names)
