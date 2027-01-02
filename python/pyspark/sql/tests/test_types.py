@@ -4847,6 +4847,14 @@ class DataTypeTests(unittest.TestCase, PySparkErrorTestUtils):
     def test_timestamp_microsecond(self):
         tst = TimestampType()
         self.assertEqual(tst.toInternal(datetime.datetime.max) % 1000000, 999999)
+        # SPARK-63353: the time in UTC is out of the range of datetime
+        for dt, hours, expected in [
+            (datetime.datetime.max, -5, 253402318799999999),
+            (datetime.datetime.min, 5, -62135614800000000),
+            (datetime.datetime(1969, 12, 31, 23, 59, 59, 999999), 0, -1),
+        ]:
+            tz = datetime.timezone(datetime.timedelta(hours=hours))
+            self.assertEqual(tst.toInternal(dt.replace(tzinfo=tz)), expected)
 
     def test_bare_timestamp_ltz_json_value(self):
         # SPARK-57462: bare "timestamp_ltz" is the LTZ spelling of the default TimestampType,

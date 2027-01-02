@@ -612,6 +612,96 @@ class ArrowTestsMixin:
             ]
             self.assertEqual(result_ny, result_la_corrected)
 
+    def test_createDataFrame_pandas_no_schema_respect_session_timezone(self):
+        for arrow_enabled in [True, False]:
+            with self.subTest(arrow_enabled=arrow_enabled):
+                self.check_createDataFrame_pandas_no_schema_respect_session_timezone(arrow_enabled)
+
+    def check_createDataFrame_pandas_no_schema_respect_session_timezone(
+        self, arrow_enabled, naive_ntz_type=TimestampNTZType()
+    ):
+        # SPARK-63353: the time zone of the Python process is America/Los_Angeles
+        pdf = pd.DataFrame(
+            {
+                "naive": [pd.Timestamp("2024-06-15 12:00"), pd.NaT],
+                "aware": [pd.Timestamp("2024-06-15 12:00", tz="UTC"), pd.NaT],
+            }
+        )
+        origin = pdf.copy()
+        with self.sql_conf(
+            {
+                "spark.sql.session.timeZone": "America/New_York",
+                "spark.sql.execution.arrow.pyspark.enabled": arrow_enabled,
+            }
+        ):
+            df = self.spark.createDataFrame(pdf)
+            self.assertEqual(
+                df.selectExpr("CAST(naive AS STRING)", "CAST(aware AS STRING)").collect(),
+                [Row("2024-06-15 12:00:00", "2024-06-15 08:00:00"), Row(None, None)],
+            )
+            with self.sql_conf({"spark.sql.timestampType": "TIMESTAMP_NTZ"}):
+                df = self.spark.createDataFrame(pdf)
+                self.assertEqual(df.schema["naive"].dataType, naive_ntz_type)
+                self.assertEqual(df.schema["aware"].dataType, TimestampType())
+                self.assertEqual(
+                    df.selectExpr("CAST(naive AS STRING)", "CAST(aware AS STRING)").collect(),
+                    [Row("2024-06-15 12:00:00", "2024-06-15 08:00:00"), Row(None, None)],
+                )
+        assert_frame_equal(origin, pdf)
+
+    def test_createDataFrame_pandas_fallback_respect_session_timezone(self):
+        # SPARK-63353: Arrow can neither convert a column of tuples with mixed types, nor a time
+        # that a clock change skips
+        times = [pd.Timestamp("2024-06-15 12:00"), pd.Timestamp("2024-07-15 12:00")]
+        mixed = pd.DataFrame({"time": times, "code": [("A", 7), ("B", 8)]})
+        skipped = pd.DataFrame({"time": [pd.Timestamp("2024-03-10 02:30")]})
+        with self.sql_conf(
+            {
+                "spark.sql.session.timeZone": "America/New_York",
+                "spark.sql.execution.arrow.pyspark.fallback.enabled": True,
+            }
+        ):
+            for pdf, expected in [
+                (mixed, ["2024-06-15 12:00:00", "2024-07-15 12:00:00"]),
+                (skipped, ["2024-03-10 03:30:00"]),
+            ]:
+                with self.assertWarnsRegex(UserWarning, "Attempting non-optimization"):
+                    df = self.spark.createDataFrame(pdf)
+                self.assertEqual(
+                    df.selectExpr("CAST(time AS STRING)").collect(), [Row(t) for t in expected]
+                )
+            self.assertEqual(
+                self.spark.sql("SELECT CAST(TIMESTAMP'2024-03-10 02:30:00' AS STRING)").collect(),
+                [Row("2024-03-10 03:30:00")],
+            )
+
+            with self.sql_conf({"spark.sql.execution.arrow.pyspark.enabled": False}):
+                df = self.spark.createDataFrame(pd.DataFrame([times], columns=["t", "t"]))
+            self.assertEqual(
+                df.toDF("a", "b").selectExpr("CAST(a AS STRING)", "CAST(b AS STRING)").collect(),
+                [Row("2024-06-15 12:00:00", "2024-07-15 12:00:00")],
+            )
+
+    def test_createDataFrame_pandas_no_arrow_session_timezones(self):
+        # SPARK-63353: Python doesn't know some of these time zones
+        times = ["2024-06-15 12:00:00", "2024-11-03 01:30:00", None]
+        times += ["0001-01-01 00:00:00", "9999-12-31 23:59:59"]
+        expected = [Row(t) for t in times]
+        for unit in ["us", "s"]:
+            pdf = pd.DataFrame({"time": pd.Series(times, dtype=f"datetime64[{unit}]")})
+            for timezone in ["America/New_York", "UTC", "GMT+8", "PST", "Z", "+8:00", "-08:00"]:
+                with (
+                    self.subTest(unit=unit, timezone=timezone),
+                    self.sql_conf(
+                        {
+                            "spark.sql.session.timeZone": timezone,
+                            "spark.sql.execution.arrow.pyspark.enabled": False,
+                        }
+                    ),
+                ):
+                    df = self.spark.createDataFrame(pdf)
+                    self.assertEqual(df.selectExpr("CAST(time AS STRING)").collect(), expected)
+
     def test_createDataFrame_arrow_respect_session_timezone(self):
         from datetime import timedelta
 

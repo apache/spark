@@ -564,6 +564,49 @@ class PandasConversionMixin:
         return batches
 
 
+def _to_aware_datetimes(s: "pd.Series", timezone: Optional[str] = None) -> "pd.Series":
+    """
+    Convert timestamps to Python datetimes with a time zone, and missing values to None.
+
+    Parameters
+    ----------
+    s : pandas.Series
+        with a datetime64 dtype, with or without a time zone
+    timezone : str, optional
+        the time zone of the timestamps if the dtype has none: the ID of a region, an offset such
+        as +08:00, or Z
+
+    Returns
+    -------
+    pandas.Series
+        `pandas.Series` of datetime.datetime with the dtype object
+    """
+    from datetime import datetime, tzinfo
+    from datetime import timezone as fixed_offset
+    from zoneinfo import ZoneInfo
+
+    import pandas as pd
+
+    tz: Optional[tzinfo] = None
+    if timezone is not None:
+        is_offset = timezone == "Z" or timezone[0] in "+-"
+        tz = datetime.strptime(timezone, "%z").tzinfo if is_offset else ZoneInfo(timezone)
+
+    def convert(value: Any) -> Any:
+        if value is pd.NaT:
+            return None
+        if tz is None:
+            return value
+        # The two offsets are different if a clock change repeats or skips this time. The smaller
+        # one gives the later of two repeated times as in Arrow, and moves a skipped time by the
+        # length of the gap as in the JVM.
+        offset = min(value.replace(tzinfo=tz, fold=fold).utcoffset() for fold in (0, 1))
+        return value.replace(tzinfo=fixed_offset(offset))
+
+    values = [convert(value) for value in pd.DatetimeIndex(s).to_pydatetime()]
+    return pd.Series(values, index=s.index, name=s.name, dtype="object")
+
+
 class SparkConversionMixin:
     """
     Min-in for the conversion from pandas and PyArrow to Spark. Currently, only
@@ -727,7 +770,7 @@ class SparkConversionMixin:
 
         if timezone is not None:
             import pandas as pd
-            from pandas.core.dtypes.common import is_timedelta64_dtype
+            from pandas.core.dtypes.common import is_datetime64_dtype, is_timedelta64_dtype
 
             from pyspark.sql.pandas.types import (
                 _check_series_convert_timestamps_tz_local,
@@ -828,22 +871,27 @@ class SparkConversionMixin:
                     )
                     copied = True
             else:
-                should_localize = not prefer_timestamp_ntz
-                for column, series in pdf.items():
+                jvm_zone = None
+                for i, (_, series) in enumerate(pdf.items()):
                     s = series
-                    if (
-                        should_localize
-                        and isinstance(s.dtype, pd.DatetimeTZDtype)
-                        and s.dt.tz is not None
-                    ):
-                        s = _check_series_convert_timestamps_tz_local(series, timezone)
+                    if isinstance(s.dtype, pd.DatetimeTZDtype):
+                        s = _to_aware_datetimes(series)
+                    elif is_datetime64_dtype(s.dtype) and not prefer_timestamp_ntz:
+                        if jvm_zone is None:
+                            assert self._jvm is not None
+                            # Python doesn't know all IDs of time zones that the JVM knows, such
+                            # as GMT+8 or PST. This is the ID of a region, an offset or Z.
+                            jvm_utils = self._jvm.org.apache.spark.sql.catalyst.util.DateTimeUtils
+                            jvm_zone = jvm_utils.getZoneId(timezone).normalized().toString()
+                        s = _to_aware_datetimes(series, jvm_zone)
                     if s is not series:
                         if not copied:
                             # Copy once if the series is modified to prevent the original
                             # Pandas DataFrame from being updated
                             pdf = pdf.copy()
                             copied = True
-                        pdf[column] = s
+                        # By position, as column names can occur more than once
+                        pdf.isetitem(i, cast(Any, s))
 
             for column, series in pdf.items():
                 if is_timedelta64_dtype(series):

@@ -515,15 +515,17 @@ class TimeType(AnyTimeType):
 class TimestampType(DatetimeType, metaclass=DataTypeSingleton):
     """Timestamp (datetime.datetime) data type."""
 
+    _EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
     def needConversion(self) -> bool:
         return True
 
     def toInternal(self, dt: datetime.datetime) -> int:
         if dt is not None:
-            seconds = (
-                calendar.timegm(dt.utctimetuple()) if dt.tzinfo else time.mktime(dt.timetuple())
-            )
-            return int(seconds) * 1000000 + dt.microsecond
+            if dt.tzinfo:
+                # Unlike dt.utctimetuple(), this works if the time in UTC is in the year 0 or 10000
+                return (dt - self._EPOCH) // datetime.timedelta(microseconds=1)
+            return int(time.mktime(dt.timetuple())) * 1000000 + dt.microsecond
 
     def fromInternal(self, ts: int) -> datetime.datetime:
         if ts is not None:
