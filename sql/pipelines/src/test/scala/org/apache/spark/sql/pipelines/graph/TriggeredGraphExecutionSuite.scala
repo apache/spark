@@ -735,7 +735,9 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
 
     runUpdate(fullRefresh = false)
 
+    // scalastyle:off hadoopconfiguration
     val hadoopConf = spark.sparkContext.hadoopConfiguration
+    // scalastyle:on hadoopconfiguration
     hadoopConf.set("fs.otherfs.impl", classOf[OtherSchemeLocalFileSystem].getName)
     try {
       withTempDir { dir =>
