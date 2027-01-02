@@ -32,7 +32,7 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, ResultQueryStageExec,
   ShuffleQueryStageExec, TableCacheQueryStageExec}
 import org.apache.spark.sql.execution.columnar.{InMemoryTableScanExec, InMemoryTableScanLike}
-import org.apache.spark.sql.execution.datasources.v2.GroupPartitionsExec
+import org.apache.spark.sql.execution.datasources.v2.{ExpectedKeySpec, GroupPartitionsExec, KeyAlignment}
 import org.apache.spark.sql.execution.joins.{ShuffledHashJoinExec, ShuffledJoin, SortMergeJoinExec}
 import org.apache.spark.sql.internal.SQLConf
 
@@ -159,12 +159,11 @@ case class EnsureRequirements(
                 val sortedGroupedKeys = satisfyingKeyedPartitioning.partitionKeys
                   .groupBy(identity).view.mapValues(_.size)
                   .toSeq.sortBy(_._1)(satisfyingKeyedPartitioning.keyOrderingFor(o))
-                GroupPartitionsExec(child,
-                  expectedPartitionKeys = Some(sortedGroupedKeys),
-                  // The keys stay ungrouped so that the ordering the operator reads is the one
-                  // derived from them, which is no side of a pairing.
-                  ungroupingOrigin = Some(SPLIT_FOR_ORDERING)
-                )
+                val specs = sortedGroupedKeys.map { case (_, count) =>
+                  ExpectedKeySpec(count, SPLIT_FOR_ORDERING)
+                }
+                GroupPartitionsExec(child, keyAlignment = Some(KeyAlignment(
+                  sortedGroupedKeys.map(_._1), Some(specs))))
               }
 
             // A KeyedPartitioning satisfies the distribution and a node would change nothing
@@ -176,7 +175,14 @@ case class EnsureRequirements(
             // cluster keys, or both. The positions to project to come from whichever member
             // of the child's partitioning leaves the most partitions.
             case (_, scala.Right((_, positions))) =>
-              GroupPartitionsExec(child, joinKeyPositions = positions)
+              distribution match {
+                case _: ClusteredDistribution =>
+                  standDownSkewSplit(child)
+                    .filter(_.outputPartitioning.satisfies(distribution))
+                    .getOrElse(GroupPartitionsExec(child, joinKeyPositions = positions))
+                case _ =>
+                  GroupPartitionsExec(child, joinKeyPositions = positions)
+              }
           }
 
         case None =>
@@ -674,13 +680,17 @@ case class EnsureRequirements(
     // Keeping what arrived is what makes the rule idempotent.
     //
     // Three terms. Nothing was peeled on a plan this rule has not seen, so the question is not even
-    // asked there and the pairing below decides as it always did. Partially clustered distribution
-    // is excluded because it pushes even for two children that line up, assigning per-key slot
-    // counts against skew, which only the push branch builds. And the pair has to be one this rule
-    // would settle on anyway.
+    // asked there and the pairing below decides as it always did. An arrived ungrouped pair whose
+    // per-partition origins complement each other (a skew split, a partially clustered spread) is
+    // kept as it stands: its slots and roles are already stamped, and re-deciding would regroup
+    // them away. Partially clustered distribution is excluded from the grouped term because it
+    // pushes even for two children that line up, assigning per-key slot counts against skew,
+    // which only the push branch builds. And the pair has to be one this rule would settle on
+    // anyway.
     val keepArrivedPairing = ((left ne rawLeft) || (right ne rawRight)) &&
-      !conf.v2BucketingPartiallyClusteredDistributionEnabled &&
-      alreadyCoPartitioned(left, leftRequired, right, rightRequired)
+      (arrivedUngroupedPairing(left, leftRequired, right, rightRequired) ||
+        (!conf.v2BucketingPartiallyClusteredDistributionEnabled &&
+          alreadyCoPartitioned(left, leftRequired, right, rightRequired)))
     if (keepArrivedPairing) {
       return Some(Seq(left, right))
     }
@@ -840,7 +850,6 @@ case class EnsureRequirements(
       var mergedPartitionKeys =
         mergeAndDedupPartitions(leftReducedKeys, rightReducedKeys, joinType, reducedKeyOrdering,
           filterPartitions = filtersKeys(leftPartitioning, rightPartitioning))
-          .map((_, 1))
       // A marked side's spec holds every merged key, because `filtersKeys` keeps the merge from
       // narrowing it and its partner's keys are a subset of its own. So the merge can take the
       // order that spec reports instead of the sorted one, and the sizes alone say it applies.
@@ -852,14 +861,14 @@ case class EnsureRequirements(
       Seq((leftPartitioning, leftReducers), (rightPartitioning, rightReducers)).collectFirst {
         case (p, None) if p.mayContainUnknownPartitionKeys &&
             p.numPartitions == mergedPartitionKeys.size => p.partitionKeys
-      }.foreach(keys => mergedPartitionKeys = keys.map((_, 1)))
+      }.foreach(keys => mergedPartitionKeys = keys)
 
       logInfo(log"After merging, there are " +
         log"${MDC(LogKeys.NUM_PARTITIONS, mergedPartitionKeys.size)} partitions")
 
       var replicateLeftSide = false
       var replicateRightSide = false
-      var applyPartialClustering = false
+      var splitCounts = Option.empty[Map[InternalRowComparableWrapper, Int]]
       var replicateSideChosen = false
 
       // This means we allow partitions that are not clustered on their values,
@@ -963,16 +972,11 @@ case class EnsureRequirements(
               .fold(originalKeyedPartitioning.partitionKeys)(
                 originalKeyedPartitioning.projectKeys(_)._2)
 
-            val numExpectedPartitions =
-              projectedOriginalPartitionKeys.groupBy(identity).view.mapValues(_.size)
-
-            mergedPartitionKeys = mergedPartitionKeys.map { case (key, numParts) =>
-              (key, numExpectedPartitions.getOrElse(key, numParts))
-            }
-
+            val counts = projectedOriginalPartitionKeys.groupMapReduce(identity)(_ => 1)(_ + _)
+            splitCounts = Some(counts)
+            val total = mergedPartitionKeys.iterator.map(k => counts.getOrElse(k, 1)).sum
             logInfo(log"After applying partially clustered distribution, there are " +
-              log"${MDC(LogKeys.NUM_PARTITIONS, mergedPartitionKeys.map(_._2).sum)} partitions.")
-            applyPartialClustering = true
+              log"${MDC(LogKeys.NUM_PARTITIONS, total)} partitions.")
           }
         }
       }
@@ -980,7 +984,7 @@ case class EnsureRequirements(
       // Push the common partition information to the sides that need it. An identity alignment
       // whose leaves are shuffle stages can keep its child instead (see `regroupOrIdentity` below).
       //
-      // Where `applyPartialClustering` holds, exactly one side repeats: `replicateRightSide` is
+      // Where `splitCounts` is defined, exactly one side repeats: `replicateRightSide` is
       // the negation of `replicateLeftSide`, and the branch above is taken only when the side it
       // picked may replicate for the join type and is deterministic, so every copy reads the same
       // rows. With that, the split is the whole of the pairing's soundness: for a key, a
@@ -989,7 +993,16 @@ case class EnsureRequirements(
       // `ValidateRequirements` cannot tell such a pair from two sides that split the key between
       // them. Each side stamps why it is left ungrouped (`UngroupingOrigin`), so a reader of the
       // finished plan judges the pair on the layouts it holds; the stamp also decides the node's
-      // routing (`GroupPartitionsExec.distributePartitions`).
+      // routing through the per-key modes (`GroupPartitionsExec.distributePartitions`).
+      def expectedKeys(replicate: Boolean): KeyAlignment = splitCounts match {
+        case None => KeyAlignment(mergedPartitionKeys)
+        case Some(counts) =>
+          val origin = if (replicate) { REPLICATED_FOR_JOIN } else { SPLIT_FOR_JOIN }
+          val specs = mergedPartitionKeys.map { key =>
+            ExpectedKeySpec(counts.getOrElse(key, 1), origin)
+          }
+          KeyAlignment(mergedPartitionKeys, Some(specs))
+      }
 
       def canSkipIdentityGroup(gpe: GroupPartitionsExec): Boolean = {
         val child = gpe.child
@@ -1012,9 +1025,7 @@ case class EnsureRequirements(
           reducers: Option[Seq[Option[KeyReducer]]],
           replicates: Boolean): SparkPlan = {
         val gpe = GroupPartitionsExec(child, spec.joinKeyPositions,
-          Some(mergedPartitionKeys), reducers,
-          ungroupingOrigin = Option.when(applyPartialClustering)(
-            if (replicates) REPLICATED_FOR_JOIN else SPLIT_FOR_JOIN))
+          Some(expectedKeys(replicates)), reducers)
         if (canSkipIdentityGroup(gpe)) {
           child
         } else {
@@ -1111,13 +1122,34 @@ case class EnsureRequirements(
     case scan: InMemoryTableScanExec =>
       scan.expressions.forall(_.deterministic) &&
         readsDeterministically(scan.relation.cachedPlan)
-    // Another cache scan hides the plan it caches: assume the worst.
+      // Another cache scan hides the plan it caches: assume the worst.
     case _: InMemoryTableScanLike => false
     case stage: TableCacheQueryStageExec => readsDeterministically(stage.plan)
     case adaptive: AdaptiveSparkPlanExec => readsDeterministically(adaptive.executedPlan)
     case result: ResultQueryStageExec => readsDeterministically(result.plan)
     case _ =>
       plan.expressions.forall(_.deterministic) && plan.children.forall(readsDeterministically)
+  }
+
+  /**
+   * Whether `left` and `right` are an arrived ungrouped alignment that pairs as it stands: each
+   * side reports a keyed layout with per-partition origins, and the origins complement each other
+   * index by index. `satisfies` refuses such a layout (on its own it does not hold a key's rows
+   * together); the pairing is admitted the way `ValidateRequirements` admits it.
+   */
+  private def arrivedUngroupedPairing(
+      left: SparkPlan,
+      leftRequired: ClusteredDistribution,
+      right: SparkPlan,
+      rightRequired: ClusteredDistribution): Boolean = {
+    def ungroupedSpecs(plan: SparkPlan, required: ClusteredDistribution): Seq[ShuffleSpec] =
+      PartitioningCollection.specsForPairing(plan.outputPartitioning, required).collect {
+        case s: KeyedShuffleSpec if s.partitioning.ungroupingOrigins.isDefined => s
+      }
+    val leftSpecs = ungroupedSpecs(left, leftRequired)
+    val rightSpecs = ungroupedSpecs(right, rightRequired)
+    leftSpecs.nonEmpty && rightSpecs.nonEmpty &&
+      leftSpecs.exists(l => rightSpecs.exists(l.isCompatibleWith))
   }
 
   private def checkShufflePartitionIdPassThroughCompatible(
@@ -1131,6 +1163,36 @@ case class EnsureRequirements(
       case _ =>
         false
     }
+  }
+
+  /** Whether the join's two sides are an arrived skew split (topmost grouping is skewed). */
+  private def isSkewSplitJoin(join: ShuffledJoin): Boolean = join.children.nonEmpty &&
+    join.children.forall { side =>
+      def topGrouping(plan: SparkPlan): Option[GroupPartitionsExec] = plan match {
+        case g: GroupPartitionsExec => Some(g)
+        case s: SortExec if !s.global => topGrouping(s.child)
+        case _ => None
+      }
+      topGrouping(side).exists(_.isSkew)
+    }
+
+  /**
+   * Stands an arrived skew split that a parent's `ClusteredDistribution` would otherwise
+   * coalesce from above down: the join's raw children are aligned plain and grouped again,
+   * instead of leaving the replication reads below a grouping node that merges the split slots
+   * back into one consumer task. Unary operators that hand the join's layout through are kept.
+   */
+  private def standDownSkewSplit(plan: SparkPlan): Option[SparkPlan] = plan match {
+    case j: ShuffledJoin if isSkewSplitJoin(j) =>
+      val rawChildren = j.children.map(peelGroupPartitions)
+      val newChildren = ensureDistributionAndOrdering(
+        Some(j), rawChildren, j.requiredChildDistribution, j.requiredChildOrdering,
+        ENSURE_REQUIREMENTS)
+      Some(j.withNewChildren(newChildren))
+    case u if u.children.length == 1 &&
+        u.outputPartitioning == u.children.head.outputPartitioning =>
+      standDownSkewSplit(u.children.head).map(child => u.withNewChildren(Seq(child)))
+    case _ => None
   }
 
   /**
@@ -1187,7 +1249,7 @@ case class EnsureRequirements(
       // Only a plain grouping is rebuilt. An aligned one carries a merged key count, a reducer or
       // a replication, none of which this rebuild reproduces, so it is wrapped below instead.
       case g: GroupPartitionsExec
-          if g.expectedKeyCount.isEmpty && g.reducers.isEmpty && !g.distributePartitions =>
+          if !g.isAligned && g.reducers.isEmpty =>
         // Rebuilt rather than copied: the positions are an input to the node's grouping, and a
         // `copy` would keep the grouping derived from the old ones.
         //

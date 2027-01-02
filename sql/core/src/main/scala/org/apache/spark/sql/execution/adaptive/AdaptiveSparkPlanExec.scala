@@ -166,10 +166,12 @@ case class AdaptiveSparkPlanExec(
       // decision under the same value the exchanges were planned against.
       new SnapshotUnionPreparationConf(unionConf),
       ensureRequirements,
+      // Split skewed key groups after EnsureRequirements aligns the join inputs.
+      OptimizeSkewedKeyGroups(requiredDistribution),
       // Must run after `EnsureRequirements`, whose exchanges it moves, and before
       // `StampUnionDecisions`, which would freeze a rebuilt union's partitioning before the
-      // rewrite can take it. It shares the instance above, which carries the root distribution
-      // the rewrite must keep.
+      // rewrite can take it. It shares the `ensureRequirements` instance, which carries the root
+      // distribution the rewrite must keep.
       PushDownShuffleExchangeThroughUnion(ensureRequirements),
       // Must run after `EnsureRequirements` and the shuffle push-down: it fixes each `UnionExec`'s
       // partitioning decision, so every rule below and the execution itself read the answer the

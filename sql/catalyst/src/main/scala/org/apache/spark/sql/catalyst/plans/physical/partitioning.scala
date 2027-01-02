@@ -538,14 +538,21 @@ case object ROUTING_LOST extends UnknownKeysOrigin
  *                           without the `InnerLike` half the merge would spread the spurious
  *                           state onto the accurate side; the `LeftSemi` half only drops a
  *                           marker the filtered output cannot back.
- * @param ungroupingOrigin Why the keys repeat on purpose, when a producer built them that way
- *                         rather than leaving them for the grouping node that would settle them.
- *                         A clustering refuses an ungrouped layout whatever this says: on its
- *                         own such a layout never holds a key's rows together. The two
- *                         alignment roles are read only where a pair is judged
- *                         (`KeyedPartitioning.pairsUngrouped`). An ordering pairs nothing,
- *                         which `None` and [[SPLIT_FOR_ORDERING]] answer.
- *                         See [[UngroupingOrigin]].
+ * @param ungroupingOrigins Why each partition's keys repeat on purpose, when a producer built
+ *                          them that way rather than leaving them for the grouping node that
+ *                          would settle them. One shared role, or one role per partition
+ *                          aligned with `partitionKeys` when roles differ. A
+ *                          producer that spreads one key and repeats another is one side of one
+ *                          alignment in neither role as a whole: which side spreads a key is the
+ *                          alignment's per-key decision, and the pairing is judged index by
+ *                          index, so the role is held where it is read.
+ *                          A clustering refuses an ungrouped layout whatever this says: on its
+ *                          own such a layout never holds a key's rows together. The two
+ *                          alignment roles are read only where a pair is judged
+ *                          (`KeyedPartitioning.pairsUngrouped`,
+ *                          `KeyedShuffleSpec.isCompatibleWith`). An ordering pairs nothing,
+ *                          which an empty claim and [[SPLIT_FOR_ORDERING]] answer.
+ *                          See [[UngroupingOrigin]].
  */
 
 case class KeyLayout(
@@ -554,7 +561,7 @@ case class KeyLayout(
     isGrouped: Boolean,
     isCollapsed: Boolean,
     unknownKeysOrigin: Option[UnknownKeysOrigin] = None,
-    ungroupingOrigin: Option[UngroupingOrigin] = None) {
+    ungroupingOrigins: Option[Seq[UngroupingOrigin]] = None) {
 
   // The rows carry the types they are compared at, so the pair is checked against itself rather
   // than argued about. One row is enough: a layout's rows come from one wrapper factory, and the
@@ -618,7 +625,7 @@ case class KeyLayout(
    */
   def describesSameLayoutState(other: KeyLayout): Boolean =
     isGrouped == other.isGrouped && isCollapsed == other.isCollapsed &&
-      ungroupingOrigin == other.ungroupingOrigin
+      ungroupingOrigins == other.ungroupingOrigins
 }
 
 /**
@@ -780,7 +787,7 @@ case class KeyedPartitioning(
   def mayContainUnknownPartitionKeys: Boolean = layout.mayContainUnknownPartitionKeys
   def unknownKeysOrigin: Option[UnknownKeysOrigin] = layout.unknownKeysOrigin
   def unknownKeysRouted: Boolean = layout.unknownKeysRouted
-  def ungroupingOrigin: Option[UngroupingOrigin] = layout.ungroupingOrigin
+  def ungroupingOrigins: Option[Seq[UngroupingOrigin]] = layout.ungroupingOrigins
 
   /** This partitioning over a changed layout, e.g. `withLayout(_.copy(isGrouped = false))`. */
   def withLayout(f: KeyLayout => KeyLayout): KeyedPartitioning = copy(layout = f(layout))
@@ -797,14 +804,15 @@ case class KeyedPartitioning(
    * would put a struct field name into a plan that appears nowhere in the query. The plan string
    * is the only place a reader sees why a marked partitioning still shuffles. Keys print as
    * values, so two keys that `equals` considers equal can print differently, e.g. `'a'` and `'A'`
-   * under `UTF8_LCASE`.
+   * under `UTF8_LCASE`. A shared role prints once; mixed roles take one sequence argument.
    */
   override def toString: String = simpleString(SQLConf.get.maxToStringFields)
 
   override def simpleString(maxFields: Int): String = {
-    val trailing = Seq[Any](isGrouped, isCollapsed) ++ unknownKeysOrigin ++ ungroupingOrigin
-    // The keys take the fields that the expressions and the trailing flags leave.
-    val keyBudget = maxFields - expressions.size - trailing.size
+    val trailing = Seq[Any](isGrouped, isCollapsed) ++ unknownKeysOrigin
+    // The keys take the fields that the expressions and the trailing flags leave, including the
+    // one slot the origins sequence occupies as an argument.
+    val keyBudget = maxFields - expressions.size - trailing.size - ungroupingOrigins.size
     val keys = if (keyBudget < 1) {
       Iterator.empty
     } else if (partitionKeys == null) {
@@ -812,11 +820,46 @@ case class KeyedPartitioning(
     } else if (partitionKeys.isEmpty) {
       Iterator.empty
     } else {
-      Iterator.single(truncatedString(partitionKeys, "[", ", ", "]", keyBudget))
+      Iterator.single(renderPartitions(partitionKeys.iterator, keyBudget))
     }
-    val args = expressions.map(_.toString) ++ keys ++ trailing.map(_.toString)
+    val origins = ungroupingOrigins.map {
+      case Seq(role) => role.toString
+      case roles => renderPartitions(roles.iterator, keyBudget, "List(", ")")
+    }
+    val args = expressions.map(_.toString) ++ keys ++ trailing.map(_.toString) ++ origins
     s"$prettyName" + truncatedString(args, "(", ", ", ")", maxFields)
   }
+
+  // Keys and mixed roles have one entry per partition. Format only the visible prefix.
+  private def renderPartitions(
+      values: Iterator[Any],
+      maxFields: Int,
+      start: String = "[",
+      end: String = "]"): String = {
+    val limit = math.max(0, maxFields)
+    val more = Option.when(numPartitions > limit)(s"... ${numPartitions - limit} more fields")
+    (values.take(limit) ++ more).mkString(start, ", ", end)
+  }
+
+  // TreeNode formats every element of a sequence before truncating it. Render the two large
+  // arguments here, keeping the per-argument budget and omitting children and empty sequences.
+  override def argString(maxFields: Int): String = {
+    val keys = Option.when(partitionKeys != null && partitionKeys.nonEmpty)(
+      renderPartitions(partitionKeys.iterator, maxFields))
+    val origins = ungroupingOrigins.filter(_.nonEmpty).map {
+      case Seq(role) => role.toString
+      case roles => renderPartitions(roles.iterator, maxFields)
+    }
+    (keys.iterator ++ Iterator(isGrouped, isCollapsed) ++ unknownKeysOrigin ++ origins)
+      .mkString(", ")
+  }
+
+  override protected def stringArgs: Iterator[Any] =
+    Iterator(expressions, partitionKeys, isGrouped, isCollapsed) ++ unknownKeysOrigin ++
+      ungroupingOrigins.map {
+        case Seq(role) => role
+        case roles => roles
+      }
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[Expression]): KeyedPartitioning =
@@ -918,7 +961,7 @@ case class KeyedPartitioning(
     val uniqueKeys = if (isGrouped) partitionKeys else partitionKeys.distinct
     // The keys are unique afterwards, so a reason to be ungrouped has been spent.
     withLayout(_.copy(partitionKeys = uniqueKeys.sorted(keyOrdering), isGrouped = true,
-      ungroupingOrigin = None,
+      ungroupingOrigins = None,
       unknownKeysOrigin = layout.unknownKeysRoutingLost))
   }
 
@@ -1021,10 +1064,13 @@ case class KeyedPartitioning(
     // asks: an ungrouped layout answers it on the keys alone, whether a producer stamped it for
     // the ordering or nothing stamped it at all. The keys, though, have to ascend, and no
     // producer vouches for that on an unstamped layout, so the check is here. The two pairing
-    // roles answer no: they were built for a clustering, not for an ordering.
+    // roles answer no, whichever partitions of the layout carry them: they were built for a
+    // clustering, not for an ordering.
     case o: OrderedDistribution =>
       super.satisfies0(o) ||
-        (ungroupingOrigin.forall(_ == SPLIT_FOR_ORDERING) &&
+        // An unclaimed layout answers here too: a grouped one has an ordering of its own, and
+        // the keys are checked against the ordering below.
+        (layout.ungroupingOrigins.forall(_.forall(_ == SPLIT_FOR_ORDERING)) &&
           keysSatisfy(o) && keysSortedFor(o))
     // A clustering asks that rows sharing a cluster key share a partition, which an ungrouped
     // layout never gives on its own. Not even an alignment side: its claim is about the pair it
@@ -1034,16 +1080,18 @@ case class KeyedPartitioning(
   }
 
   /**
-   * Whether this layout may pair as it stands despite being ungrouped: a producer stamped it as
-   * one side of an alignment, and the pairing being judged is the one the stamp vouches for. The
-   * caller holds the other side, and `KeyedShuffleSpec.isCompatibleWith` is where the two roles
-   * are asked to complement. `satisfies` refuses this layout, and rightly so: on its own it does
-   * not hold a key's rows together, so every consumer but that pairing needs the node that
-   * settles it. The count is asked here as it is asked there, since this is an admission of the
-   * member as it stands.
+   * Whether this layout may pair as it stands despite being ungrouped: a producer stamped every
+   * partition of it with one of the two join roles, so the keys repeat for a pairing rather than
+   * for want of a grouping node. A partly stamped layout is not one side: the keys it leaves
+   * unclaimed are ones no producer vouched for, and the pairing asks each side position by
+   * position. The caller holds the other side, and `KeyedShuffleSpec.isCompatibleWith` is where
+   * the two sides' roles are asked to complement each other, index by index. `satisfies` refuses
+   * such a layout, and rightly so: on its own it does not hold a key's rows together, so every
+   * consumer but that pairing needs the node that settles it. The count is asked here as it is
+   * asked there, since this is an admission of the member as it stands.
    */
   private[sql] def pairsUngrouped(required: ClusteredDistribution): Boolean =
-    ungroupingOrigin.exists(r => r == SPLIT_FOR_JOIN || r == REPLICATED_FOR_JOIN) &&
+    ungroupingOrigins.exists(_.forall(r => r == SPLIT_FOR_JOIN || r == REPLICATED_FOR_JOIN)) &&
       required.requiredNumPartitions.forall(_ == numPartitions) &&
       keysSatisfy(required)
 
@@ -1369,7 +1417,11 @@ object KeyedPartitioning {
    */
   def concat(kps: Seq[KeyedPartitioning]): KeyedPartitioning = {
     val concatenatedKeys = kps.flatMap(_.partitionKeys)
-    val ungroupingOrigin = PartitioningCollection.concatUngrouping(kps.map(_.ungroupingOrigin))
+    // The merged layout describes more partitions than any member does, so only a role every
+    // member held throughout has anywhere to go, and it goes over the merged keys.
+    val ungroupingOrigins = PartitioningCollection
+      .concatUngrouping(kps.map(_.ungroupingOrigins))
+      .filter(_.length == 1)
     // A child that has duplicates of its own puts them in the concatenation too, which answers
     // this without walking the keys.
     val grouped = kps.forall(_.isGrouped) &&
@@ -1381,7 +1433,7 @@ object KeyedPartitioning {
       case other => other
     }
     kps.head.withLayout(_.copy(
-      ungroupingOrigin = ungroupingOrigin,
+      ungroupingOrigins = ungroupingOrigins,
       partitionKeys = concatenatedKeys,
       isGrouped = grouped,
       isCollapsed = kps.exists(_.isCollapsed),
@@ -1800,16 +1852,21 @@ object PartitioningCollection {
     representativeOf(partitioning).map(_.numPartitions)
 
   /**
-   * The origin every one of `origins` carries, for a carrier merging them into one layout: the
-   * claim survives a merge only where all members make the same one. A disagreement, or no member
-   * at all, agrees on nothing.
+   * The claim every one of `claims` makes, for a carrier merging them into one layout: the claim
+   * survives a merge only where all members make the same one. A disagreement, or no member at
+   * all, agrees on nothing.
+   *
+   * `fromPartitionings` keeps matching claims over the same partitions. `KeyedPartitioning.concat`
+   * only keeps a shared singleton, since its members can have different numbers of partitions.
    */
   private[sql] def concatUngrouping(
-      origins: Seq[Option[UngroupingOrigin]]): Option[UngroupingOrigin] =
-    origins.distinct match {
-      case Seq(role) => role
-      case _ => None
+      claims: Seq[Option[Seq[UngroupingOrigin]]]): Option[Seq[UngroupingOrigin]] = {
+    // The same reference is the common case for shared layouts; comparing by identity keeps the
+    // sequence walk off their path.
+    claims.headOption.flatMap { first =>
+      first.filter(_ => claims.forall(c => (c eq first) || c == first))
     }
+  }
 
   /**
    * Whether `p` can serve `required` once a `GroupPartitionsExec` has projected a
@@ -1929,15 +1986,17 @@ object PartitioningCollection {
     // joins) O(1) per level.
     // Interning below retypes the members that disagree with the agreed origin, and a retyped
     // claim would be one nothing built.
-    val concatUngrouping =
-      PartitioningCollection.concatUngrouping(representatives.map(_.layout.ungroupingOrigin))
+    val agreedUngroupingOrigins =
+      PartitioningCollection.concatUngrouping(representatives.map(_.layout.ungroupingOrigins))
+    def sameUngroupingOrigins(claim: Option[Seq[UngroupingOrigin]]): Boolean =
+      (claim eq agreedUngroupingOrigins) || claim == agreedUngroupingOrigins
     val canonicalLayout = representatives.map(_.layout)
       .find(l => l.isCollapsed == anyCollapsed &&
         l.unknownKeysOrigin == anyRouting &&
-        l.ungroupingOrigin == concatUngrouping)
+        sameUngroupingOrigins(l.ungroupingOrigins))
       .orElse(representatives.headOption.map(_.layout.copy(
         isCollapsed = anyCollapsed, unknownKeysOrigin = anyRouting,
-        ungroupingOrigin = concatUngrouping)))
+        ungroupingOrigins = agreedUngroupingOrigins)))
       .orNull
 
     def intern(p: Partitioning): Partitioning = representativeOf(p) match {
@@ -2534,11 +2593,11 @@ case class KeyedShuffleSpec(
     // Here we check:
     //  1. both distributions have the same number of clustering keys
     //  2. both partitioning have the same number of partitions
-    //  3. where either side is ungrouped on purpose, the pair is one of each: the side that
-    //     spreads a key's splits (`SPLIT_FOR_JOIN`) and the side that repeats the group
-    //     (`REPLICATED_FOR_JOIN`). An unstamped ungrouped layout serves no clustering, so only
-    //     `compatibleAsIs` can offer one here, and its builder settles the side with a grouping
-    //     node.
+    //  3. where either side is ungrouped on purpose, the pair is one of each at every index: the
+    //     side that spreads that key's splits (`SPLIT_FOR_JOIN`) and the side that repeats its
+    //     group (`REPLICATED_FOR_JOIN`). An unstamped ungrouped layout serves no clustering, so
+    //     only `compatibleAsIs` can offer one here, and its builder settles the side with a
+    //     grouping node.
     //  4. partition expressions from both sides are compatible, which means:
     //    4.1 both sides have the same number of partition expressions
     //    4.2 for each pair of partition expressions at the same index, the corresponding
@@ -2555,10 +2614,12 @@ case class KeyedShuffleSpec(
     case otherSpec @ KeyedShuffleSpec(otherPartitioning, otherDistribution, _) =>
       distribution.clustering.length == otherDistribution.clustering.length &&
         numPartitions == otherSpec.numPartitions &&
-        ((partitioning.ungroupingOrigin, otherPartitioning.ungroupingOrigin) match {
+        ((partitioning.ungroupingOrigins, otherPartitioning.ungroupingOrigins) match {
           case (None, None) => true
-          case (Some(l), Some(r)) =>
-            Set(l, r) == Set(SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN)
+          case (Some(left), Some(right)) => left.corresponds(right) { (l, r) =>
+            (l == SPLIT_FOR_JOIN && r == REPLICATED_FOR_JOIN) ||
+              (l == REPLICATED_FOR_JOIN && r == SPLIT_FOR_JOIN)
+          }
           case _ => false
         }) &&
         areKeysCompatible(otherSpec, allowReduce = false) &&

@@ -61,7 +61,11 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       val childKp = KeyedPartitioning(Seq(exprA, exprB), keys)
         .withLayout(_.copy(isCollapsed = childCollapsed))
       GroupPartitionsExec(DummySparkPlan(outputPartitioning = childKp), joinKeyPositions,
-        expected, ungroupingOrigin = Option.when(distribute)(SPLIT_FOR_JOIN))
+        expected.map { keys =>
+          val role = if (distribute) { SPLIT_FOR_JOIN } else { REPLICATED_FOR_JOIN }
+          val specs = keys.map { case (_, count) => ExpectedKeySpec(count, role) }
+          KeyAlignment(keys.map(_._1), Some(specs))
+        })
         .outputPartitioning.asInstanceOf[KeyedPartitioning]
     }
     def keyOf(a: Int): InternalRowComparableWrapper =
@@ -77,27 +81,45 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     // two child splits, which is the split count `EnsureRequirements` derives for it.
     Seq(false, true).foreach { distribute =>
       assert(gpe(Some(Seq(0)), Some(Seq(keyOf(1) -> 2, keyOf(2) -> 1)), distribute).isCollapsed,
-        s"distributePartitions=$distribute: the merged key 1 survives")
+        s"distribute=$distribute: the merged key 1 survives")
       assert(!gpe(Some(Seq(0)), Some(Seq(keyOf(2) -> 1)), distribute).isCollapsed,
-        s"distributePartitions=$distribute: only key 2 survives, and it merges nothing")
+        s"distribute=$distribute: only key 2 survives, and it merges nothing")
     }
   }
 
-  test("SPARK-59234: a distributed key with more splits than its expected count fails fast") {
-    // Keys [(1,1), (1,2)] projected onto position 0 both become key 1, so the child holds two
-    // splits for it. Declaring an expected count of 1 for key 1 while the node is ungrouped for a
-    // join split is the inconsistency this guard catches: `padTo` would emit both splits while the
-    // count says one, leaving duplicate keys under a grouped report.
-    val childKp = KeyedPartitioning(Seq(exprA, exprB), Seq(row(1, 1), row(1, 2)))
-    def keyOf(a: Int): InternalRowComparableWrapper =
-      InternalRowComparableWrapper(row(a), Seq(exprA))
-    val e = intercept[AssertionError] {
-      GroupPartitionsExec(DummySparkPlan(outputPartitioning = childKp),
-        joinKeyPositions = Some(Seq(0)),
-        expectedPartitionKeys = Some(Seq(keyOf(1) -> 1)),
-        ungroupingOrigin = Some(SPLIT_FOR_JOIN))
+  test("SPARK-59436: plain alignment reuses the expected keys without per-key specs") {
+    val child = DummySparkPlan(outputPartitioning =
+      KeyedPartitioning(Seq(exprA), Seq(row(1), row(1), row(2))))
+    val keys = Seq(2, 1, 3).map(i => InternalRowComparableWrapper(row(i), Seq(exprA)))
+    Seq(keys, Seq.empty).foreach { expected =>
+      val gpe = GroupPartitionsExec(child, keyAlignment = Some(KeyAlignment(expected)))
+      assert(gpe.grouping.layout.partitionKeys eq expected)
+      assert(gpe.numExpectedKeys.contains(expected.size))
+      assert(gpe.expectedKeySpecs.isEmpty)
+      assert(gpe.grouping.layout.ungroupingOrigins.isEmpty)
+      assert(gpe.simpleString(10).contains(s"ExpectedPartitionKeys: ${expected.size}"))
+      assert(gpe.metrics.contains("numPrunedPartitions"))
+      assert(!gpe.distributePartitions && !gpe.isSkew)
     }
-    assert(e.getMessage.contains("more splits"))
+  }
+
+  test("SPARK-59436: alignment derives shared and mixed origins from reservations") {
+    val keys = Seq(1, 2).map(i => InternalRowComparableWrapper(row(i), Seq(exprA)))
+    val split = ExpectedKeySpec(2, SPLIT_FOR_JOIN)
+    val repeat = ExpectedKeySpec(2, REPLICATED_FOR_JOIN)
+    intercept[IllegalArgumentException] {
+      KeyAlignment(keys, Some(Seq(split)))
+    }
+    val empty = KeyAlignment(Nil, Some(Nil))
+    assert(!empty.hasMixedOrigins && empty.ungroupingOrigin.isEmpty)
+    val uniform = KeyAlignment(keys, Some(Seq(repeat, repeat)))
+    assert(!uniform.hasMixedOrigins && uniform.ungroupingOrigin.contains(REPLICATED_FOR_JOIN))
+    val unclaimed = uniform.copy(claimOrigins = false)
+    assert(!unclaimed.hasMixedOrigins && unclaimed.ungroupingOrigins.isEmpty)
+    val mixed = uniform.copy(specs = Some(Seq(split, repeat)))
+    assert(mixed.hasMixedOrigins && mixed.ungroupingOrigin.isEmpty)
+    assert(mixed.ungroupingOrigins.contains(Seq(
+      SPLIT_FOR_JOIN, SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN, REPLICATED_FOR_JOIN)))
   }
 
   test("SPARK-59575: repeated expected partition keys fail fast") {
@@ -108,22 +130,23 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       outputPartitioning = KeyedPartitioning(Seq(exprA), Seq(row(1), row(2), row(3))))
     val e = intercept[AssertionError] {
       GroupPartitionsExec(child,
-        expectedPartitionKeys = Some(Seq(keyOf(1) -> 1, keyOf(1) -> 1, keyOf(2) -> 1)))
+        keyAlignment = Some(KeyAlignment(Seq(keyOf(1), keyOf(1), keyOf(2)))))
     }
     assert(e.getMessage.contains("must be distinct"))
   }
 
   test("SPARK-59234: the replicate branch emits numSplits entries and does not overflow") {
-    // The same over-count input as the distribute case, but ungrouped for a replicate rather than a
-    // split. REPLICATED_FOR_JOIN takes the else branch, which emits exactly numSplits entries per
-    // key whatever the split count, so it cannot overflow and builds without the guard firing.
+    // A key holding more splits than its expected count is replicated one entry per expected
+    // partition rather than one per split. REPLICATED_FOR_JOIN takes the else branch, which emits
+    // exactly numSplits entries per key whatever the split count, so it cannot overflow.
     val childKp = KeyedPartitioning(Seq(exprA, exprB), Seq(row(1, 1), row(1, 2)))
     def keyOf(a: Int): InternalRowComparableWrapper =
       InternalRowComparableWrapper(row(a), Seq(exprA))
     val gpe = GroupPartitionsExec(DummySparkPlan(outputPartitioning = childKp),
       joinKeyPositions = Some(Seq(0)),
-      expectedPartitionKeys = Some(Seq(keyOf(1) -> 1)),
-      ungroupingOrigin = Some(REPLICATED_FOR_JOIN))
+      keyAlignment = Some(KeyAlignment(
+        Seq(keyOf(1)),
+        Some(Seq(ExpectedKeySpec(1, REPLICATED_FOR_JOIN))))))
     assert(gpe.groupedPartitions.map(_._2) === Seq(Seq(0, 1)),
       "the one expected partition replicates both splits")
   }
@@ -229,8 +252,9 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     val reducers = Some(Seq(Some(KeyReducer(DaysToYearsReducerWithLongResult(), markedExpr))))
 
     // With keys, where the key rows answer, and without, where only the mark can.
-    Seq(None, Some(Seq.empty[(InternalRowComparableWrapper, Int)])).foreach { expected =>
-      GroupPartitionsExec(child, expectedPartitionKeys = expected, reducers = reducers)
+    val emptyKeys = Some(KeyAlignment(Nil))
+    Seq(None, emptyKeys).foreach { expected =>
+      GroupPartitionsExec(child, keyAlignment = expected, reducers = reducers)
         .outputPartitioning match {
         case kp: KeyedPartitioning =>
           assert(!kp.expressionsDescribeKeys, "test setup: the reported expression is marked")
@@ -515,7 +539,7 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     def keyOf(a: Int): InternalRowComparableWrapper =
       InternalRowComparableWrapper(row(a), Seq(exprA))
     val gpe = GroupPartitionsExec(child,
-      expectedPartitionKeys = Some(Seq(keyOf(1) -> 1, keyOf(2) -> 1)))
+      keyAlignment = Some(KeyAlignment(Seq(keyOf(1), keyOf(2)))))
     assert(gpe.groupedPartitions.size === 2, "the trailing key 3 is dropped")
     gpe.outputPartitioning match {
       case u: UnknownPartitioning =>
@@ -541,13 +565,16 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     def aligned(
         childKeys: Seq[Int],
         expected: Seq[(Int, Int)],
-        ungroupingOrigin: Option[UngroupingOrigin] = None): Partitioning = {
+        origin: Option[UngroupingOrigin] = None): Partitioning = {
       val child = DummySparkPlan(
         outputPartitioning = KeyedPartitioning(Seq(exprA), childKeys.map(row(_)))
           .withLayout(_.copy(unknownKeysOrigin = Some(HASH_ROUTING))))
-      GroupPartitionsExec(child,
-        expectedPartitionKeys = Some(expected.map { case (k, n) => keyOf(k) -> n }),
-        ungroupingOrigin = ungroupingOrigin).outputPartitioning
+      val specs = expected.map { case (_, n) =>
+        ExpectedKeySpec(n, origin.getOrElse(REPLICATED_FOR_JOIN))
+      }
+      GroupPartitionsExec(child, keyAlignment = Some(KeyAlignment(
+        expected.map(k => keyOf(k._1)), Some(specs), claimOrigins = origin.isDefined)))
+        .outputPartitioning
     }
 
     Seq(
@@ -886,9 +913,10 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     assert(gpe.metrics("numEmptyPartitions").value === 0)
     assert(gpe.metrics("numCoalescedPartitions").value === 1)
     assert(gpe.metrics("maxPartitionsPerGroup").value === 2)
-    // Without expectedPartitionKeys there is no alignment, so its metrics stay unregistered.
+    // Without keyAlignment there is no alignment, so its metrics stay unregistered.
     assert(!gpe.metrics.contains("numPrunedPartitions"))
     assert(!gpe.metrics.contains("numReplicatedPartitionReads"))
+    assert(!gpe.metrics.contains("numSkewedKeyGroups"))
   }
 
   test("SPARK-59310: zero coalesced without duplicate keys") {
@@ -909,8 +937,13 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       InternalRowComparableWrapper(row(a), Seq(exprA))
     val child = ExecutableKeyedLeaf(KeyedPartitioning(Seq(exprA), Seq(row(1), row(2), row(2))))
     val gpe = GroupPartitionsExec(child,
-      expectedPartitionKeys = Some(Seq(keyOf(1) -> 1, keyOf(2) -> 3, keyOf(3) -> 1)),
-      ungroupingOrigin = Some(SPLIT_FOR_JOIN))
+      keyAlignment = Some(KeyAlignment(
+        Seq(keyOf(1), keyOf(2), keyOf(3)),
+        Some(Seq(
+          ExpectedKeySpec(1, SPLIT_FOR_JOIN),
+          ExpectedKeySpec(3, SPLIT_FOR_JOIN),
+          ExpectedKeySpec(1, SPLIT_FOR_JOIN))))))
+    assert(gpe.grouping.layout.ungroupingOrigins.contains(Seq(SPLIT_FOR_JOIN)))
     gpe.execute()
 
     assert(gpe.metrics("numInputPartitions").value === 3)
@@ -919,6 +952,8 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     assert(gpe.metrics("numPrunedPartitions").value === 0)
     assert(gpe.metrics("numCoalescedPartitions").value === 0, "distribute never coalesces")
     assert(!gpe.metrics.contains("numReplicatedPartitionReads"), "distribute never replicates")
+    assert(!gpe.metrics.contains("numSkewedKeyGroups"),
+      "a spread the alignment did not mark as skewed counts as none")
   }
 
   test("SPARK-59671: the output claim is the node's own, never inherited") {
@@ -929,22 +964,26 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       InternalRowComparableWrapper(row(a), Seq(exprA))
     val child = ExecutableKeyedLeaf(
       KeyedPartitioning(Seq(exprA), Seq(row(1), row(1), row(2)))
-        .withLayout(_.copy(ungroupingOrigin = Some(SPLIT_FOR_JOIN))))
+        .withLayout(_.copy(ungroupingOrigins =
+          Some(Seq(SPLIT_FOR_JOIN)))))
 
     val grouped = GroupPartitionsExec(child)
     val groupedOut = grouped.outputPartitioning.asInstanceOf[KeyedPartitioning]
-    assert(groupedOut.isGrouped && groupedOut.ungroupingOrigin.isEmpty)
+    assert(groupedOut.isGrouped && groupedOut.ungroupingOrigins.isEmpty)
     assert(groupedOut.partitionKeys.map(_.row) == Seq(row(1), row(2)))
 
-    // A stamped node stamps its own output whatever the child claimed, and its routing follows
-    // the stamp: a repeating side groups first.
+    // A node claims what it was handed whatever the child claimed, and its routing follows the
+    // role it was handed: a repeating side groups first.
     val restamped = GroupPartitionsExec(child,
-      expectedPartitionKeys = Some(Seq(keyOf(1) -> 2, keyOf(2) -> 1)),
-      ungroupingOrigin = Some(REPLICATED_FOR_JOIN))
+      keyAlignment = Some(KeyAlignment(
+        Seq(keyOf(1), keyOf(2)),
+        Some(Seq(
+          ExpectedKeySpec(2, REPLICATED_FOR_JOIN),
+          ExpectedKeySpec(1, REPLICATED_FOR_JOIN))))))
     assert(!restamped.distributePartitions, "a repeating side groups first")
     val restampedOut = restamped.outputPartitioning.asInstanceOf[KeyedPartitioning]
     assert(!restampedOut.isGrouped)
-    assert(restampedOut.ungroupingOrigin.contains(REPLICATED_FOR_JOIN))
+    assert(restampedOut.ungroupingOrigins === Some(Seq(REPLICATED_FOR_JOIN)))
   }
 
   test("SPARK-59671: an alignment that settles every key spends its stamp") {
@@ -955,12 +994,16 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       InternalRowComparableWrapper(row(a), Seq(exprA))
     val child = ExecutableKeyedLeaf(KeyedPartitioning(Seq(exprA), Seq(row(1), row(2))))
     val gpe = GroupPartitionsExec(child,
-      expectedPartitionKeys = Some(Seq(keyOf(1) -> 1, keyOf(2) -> 1)),
-      ungroupingOrigin = Some(SPLIT_FOR_JOIN))
-    assert(gpe.ungroupingOrigin.contains(SPLIT_FOR_JOIN),
-      "the node keeps the stamp it was handed, and the routing it derives")
+      keyAlignment = Some(KeyAlignment(
+        Seq(keyOf(1), keyOf(2)),
+        Some(Seq(
+          ExpectedKeySpec(1, SPLIT_FOR_JOIN),
+          ExpectedKeySpec(1, SPLIT_FOR_JOIN))))))
+    assert(gpe.expectedKeySpecs.map(_.origin) ===
+      Seq(SPLIT_FOR_JOIN, SPLIT_FOR_JOIN),
+      "each key is reserved one slot, named the spread side")
     val out = gpe.outputPartitioning.asInstanceOf[KeyedPartitioning]
-    assert(out.isGrouped && out.ungroupingOrigin.isEmpty)
+    assert(out.isGrouped && out.ungroupingOrigins.isEmpty)
     withSQLConf(SQLConf.V2_BUCKETING_SORTING_ENABLED.key -> "true") {
       assert(out.satisfies(OrderedDistribution(Seq(SortOrder(exprA, Ascending)))),
         "a grouped layout keeps its ordering claim")
@@ -976,7 +1019,12 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
       InternalRowComparableWrapper(row(a), Seq(exprA))
     val child = ExecutableKeyedLeaf(KeyedPartitioning(Seq(exprA), Seq(row(1), row(2), row(2))))
     val gpe = GroupPartitionsExec(child,
-      expectedPartitionKeys = Some(Seq(keyOf(1) -> 1, keyOf(3) -> 2)))
+      keyAlignment = Some(KeyAlignment(
+        Seq(keyOf(1), keyOf(3)),
+        Some(Seq(
+          ExpectedKeySpec(1, REPLICATED_FOR_JOIN),
+          ExpectedKeySpec(2, REPLICATED_FOR_JOIN))),
+        claimOrigins = false)))
     gpe.execute()
 
     assert(gpe.metrics("numInputPartitions").value === 3)
@@ -996,7 +1044,10 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     def keyOf(a: Int): InternalRowComparableWrapper =
       InternalRowComparableWrapper(row(a), Seq(exprA))
     val child = ExecutableKeyedLeaf(KeyedPartitioning(Seq(exprA), Seq(row(1), row(1))))
-    val gpe = GroupPartitionsExec(child, expectedPartitionKeys = Some(Seq(keyOf(1) -> 2)))
+    val gpe = GroupPartitionsExec(child,
+      keyAlignment = Some(KeyAlignment(
+        Seq(keyOf(1)),
+        Some(Seq(ExpectedKeySpec(2, REPLICATED_FOR_JOIN))), claimOrigins = false)))
     gpe.execute()
 
     assert(gpe.metrics("numInputPartitions").value === 2)
@@ -1256,6 +1307,82 @@ class GroupPartitionsExecSuite extends SharedSparkSession {
     val replicatedFirst = replicated.zipPartitions(split)((left, right) => left ++ right)
     assert((0 until 3).map(sc.getPreferredLocs(replicatedFirst, _).map(_.host).sorted) ===
       Seq.fill(3)(Seq("h1", "x1")))
+  }
+
+  test("SPARK-59436: a single expected partition in distribute mode groups the key's splits") {
+    // One expected partition leaves nothing to spread over: the distributing side concatenates
+    // all the key's splits into it, the same shape the replicate mode produces, rather than
+    // keeping the first split and dropping the rest.
+    def keyOf(a: Int): InternalRowComparableWrapper =
+      InternalRowComparableWrapper(row(a), Seq(exprA))
+    val child = ExecutableKeyedLeaf(KeyedPartitioning(Seq(exprA), Seq(row(1), row(1))))
+    val gpe = GroupPartitionsExec(child,
+      keyAlignment = Some(KeyAlignment(
+        Seq(keyOf(1)),
+        Some(Seq(ExpectedKeySpec(1, SPLIT_FOR_JOIN))))))
+    gpe.execute()
+
+    assert(gpe.metrics("numPartitions").value === 1)
+    assert(gpe.metrics("numCoalescedPartitions").value === 1, "the partition merges both splits")
+    assert(gpe.metrics("maxPartitionsPerGroup").value === 2)
+    assert(!gpe.metrics.contains("numReplicatedPartitionReads"), "nothing replicates")
+    // Both splits land in the single output partition; row i comes from child partition i.
+    val parts = gpe.execute()
+      .mapPartitions(it => Iterator.single(it.map(_.getInt(0)).toSeq)).collect().toSeq
+    assert(parts === Seq(Seq(0, 1)))
+  }
+
+  test("SPARK-59436: distribute mode chunks the splits when the slots are fewer than the splits") {
+    // A reserved count below the side's own splits is the advisory-chunk shape: the splits
+    // spread over the slots in contiguous chunks of ceil(3 / 2) = 2, and the side still emits
+    // exactly the reserved partition count, keeping the index pairing with the other side.
+    def keyOf(a: Int): InternalRowComparableWrapper =
+      InternalRowComparableWrapper(row(a), Seq(exprA))
+    val child = ExecutableKeyedLeaf(KeyedPartitioning(Seq(exprA), Seq(row(1), row(1), row(1))))
+    val gpe = GroupPartitionsExec(child,
+      keyAlignment = Some(KeyAlignment(
+        Seq(keyOf(1)),
+        Some(Seq(ExpectedKeySpec(2, SPLIT_FOR_JOIN, skewed = true))))))
+    gpe.execute()
+
+    assert(gpe.metrics("numPartitions").value === 2)
+    assert(gpe.metrics("numCoalescedPartitions").value === 1, "the first chunk merges two")
+    assert(gpe.metrics("maxPartitionsPerGroup").value === 2)
+    val parts = gpe.execute()
+      .mapPartitions(it => Iterator.single(it.map(_.getInt(0)).toSeq)).collect().toSeq
+    assert(parts === Seq(Seq(0, 1), Seq(2)), "contiguous chunks, no split dropped")
+    assert(gpe.metrics("numSkewedKeyGroups").value === 1)
+  }
+
+  test("SPARK-59436: per-key specs mix distribute and replicate within one alignment") {
+    def keyOf(a: Int): InternalRowComparableWrapper =
+      InternalRowComparableWrapper(row(a), Seq(exprA))
+    val child = ExecutableKeyedLeaf(KeyedPartitioning(Seq(exprA), Seq(row(1), row(1), row(2))))
+    val gpe = GroupPartitionsExec(child,
+      keyAlignment = Some(KeyAlignment(
+        Seq(keyOf(1), keyOf(2)),
+        Some(Seq(
+          ExpectedKeySpec(2, SPLIT_FOR_JOIN, skewed = true),
+          ExpectedKeySpec(2, REPLICATED_FOR_JOIN))))))
+    assert(gpe.grouping.layout.ungroupingOrigins.contains(Seq(
+      SPLIT_FOR_JOIN, SPLIT_FOR_JOIN, REPLICATED_FOR_JOIN, REPLICATED_FOR_JOIN)))
+    gpe.execute()
+
+    // Key 1 spreads its 2 splits over its 2 expected partitions; key 2 replicates its single
+    // split to both of its expected partitions, one read beyond the first.
+    assert(gpe.metrics("numPartitions").value === 4)
+    assert(gpe.metrics("numReplicatedPartitionReads").value === 1)
+    assert(gpe.metrics("numCoalescedPartitions").value === 0)
+    assert(gpe.metrics("maxPartitionsPerGroup").value === 1)
+    // Only the marked key counts as skewed, whichever mode this side holds it in.
+    assert(gpe.metrics("numSkewedKeyGroups").value === 1)
+    assert(gpe.simpleString(Int.MaxValue).contains("DistributesAnyKey: true"),
+      "any distribute key marks the node")
+    // Key 1's splits stay apart over its two slots; key 2's single split is re-read by both of
+    // its slots. Row i comes from child partition i.
+    val parts = gpe.execute()
+      .mapPartitions(it => Iterator.single(it.map(_.getInt(0)).toSeq)).collect().toSeq
+    assert(parts === Seq(Seq(0), Seq(1), Seq(2), Seq(2)))
   }
 }
 

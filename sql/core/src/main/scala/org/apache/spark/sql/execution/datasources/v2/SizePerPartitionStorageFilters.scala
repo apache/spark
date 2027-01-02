@@ -166,7 +166,8 @@ case class SizePerPartitionStorageFilters(
         .map(_.bloomFilter.exprId).toSeq
     case g: GroupPartitionsExec =>
       scansReadOnce(g.child, isGrouped(g.outputPartitioning) ||
-        g.ungroupingOrigin.exists(o => o == SPLIT_FOR_JOIN || o == REPLICATED_FOR_JOIN))
+        g.expectedKeySpecs.exists(s =>
+          s.origin == SPLIT_FOR_JOIN || s.origin == REPLICATED_FOR_JOIN))
     case _: Exchange => plan.children.flatMap(scansReadOnce(_, readOnceAbove = false))
     case _ => plan.children.flatMap(scansReadOnce(_, readOnceAbove))
   }

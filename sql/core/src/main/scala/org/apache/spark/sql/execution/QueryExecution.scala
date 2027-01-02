@@ -964,6 +964,8 @@ object QueryExecution {
       // decision under the same value the exchanges were planned against.
       new SnapshotUnionPreparationConf(unionConf),
       ensureRequirements,
+      // Split skewed key groups after EnsureRequirements aligns the join inputs.
+      OptimizeSkewedKeyGroups(),
       // Must run after `EnsureRequirements`: it fixes each `UnionExec`'s partitioning decision, and
       // the answer to fix is the one the exchanges around it were planned against.
       new StampUnionDecisions(unionConf),
