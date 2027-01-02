@@ -145,13 +145,13 @@ object AggUtils {
     // skipped. Bypassing a global aggregation would shuffle all raw rows to a single partition
     // with no benefit, which is strictly worse than the normal Partial+Final path.
     val hasGroupingKeys = groupingExpressions.nonEmpty
-    //
-    // session_window requires MergingSessionsExec (inserted below via mayAppendMergingSessionExec)
-    // to sort and merge overlapping sessions before the final aggregation. The bypass is skipped
-    // when a session_window grouping key is present so that the normal Partial+Merge+Final path
-    // runs and MergingSessionsExec is correctly inserted.
-    val hasSessionWindow = groupingExpressions.exists(_.metadata.contains(SessionWindow.marker))
-    if (child.conf.bypassPartialAggregation && hasGroupingKeys && !hasSessionWindow) {
+    // The bypass skips session merging, whether it runs before or after partial aggregation.
+    val sessionExpression = groupingExpressions.find(_.metadata.contains(SessionWindow.marker))
+    val aggregatesReferenceSession = sessionExpression.exists { session =>
+      aggregateExpressions.exists(_.references.contains(session))
+    }
+
+    if (child.conf.bypassPartialAggregation && hasGroupingKeys && sessionExpression.isEmpty) {
       val completeAggregateExpressions = aggregateExpressions.map(_.copy(mode = Complete))
       val completeAggregateAttributes = completeAggregateExpressions.map(_.resultAttribute)
       val completeAggregate = createAggregate(
@@ -166,6 +166,12 @@ object AggUtils {
     }
 
     // 1. Create an Aggregate Operator for partial aggregations.
+
+    val partialChild = if (aggregatesReferenceSession) {
+      mayAppendUpdatingSessionExec(groupingExpressions, child)
+    } else {
+      child
+    }
 
     val groupingAttributes = groupingExpressions.map(_.toAttribute)
     val partialAggregateExpressions = aggregateExpressions.map(_.copy(mode = Partial))
@@ -182,12 +188,13 @@ object AggUtils {
         aggregateAttributes = partialAggregateAttributes,
         initialInputBufferOffset = 0,
         resultExpressions = partialResultExpressions,
-        child = child)
+        child = partialChild)
 
-    // If we have session window expression in aggregation, we add MergingSessionExec to
-    // merge sessions with calculating aggregation values.
-    val interExec: SparkPlan = mayAppendMergingSessionExec(groupingExpressions,
-      aggregateExpressions, partialAggregate)
+    val interExec = if (aggregatesReferenceSession) {
+      partialAggregate
+    } else {
+      mayAppendMergingSessionExec(groupingExpressions, aggregateExpressions, partialAggregate)
+    }
 
     // 2. Create an Aggregate Operator for final aggregations.
     val finalAggregateExpressions = aggregateExpressions.map(_.copy(mode = Final))
