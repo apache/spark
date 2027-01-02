@@ -218,6 +218,9 @@ case class SchemaOfCsv(
   @transient
   private lazy val evaluator: SchemaOfCsvEvaluator = SchemaOfCsvEvaluator(options)
 
+  // The evaluator has a CSV parser that is not thread-safe, so each query needs its own copy.
+  override def stateful: Boolean = true
+
   override def replacement: Expression = Invoke(
     Literal.create(evaluator, ObjectType(classOf[SchemaOfCsvEvaluator])),
     "evaluate",

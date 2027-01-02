@@ -20,6 +20,10 @@ package org.apache.spark.sql.catalyst.expressions
 import java.text.{DecimalFormat, DecimalFormatSymbols, SimpleDateFormat}
 import java.time.{LocalDateTime, ZoneOffset}
 import java.util.{Calendar, Locale, TimeZone}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+
+import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration._
 
 import org.scalatest.exceptions.TestFailedException
 
@@ -34,6 +38,7 @@ import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{PST, UTC, UTC_OPT}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.{CalendarInterval, UTF8String}
+import org.apache.spark.util.ThreadUtils
 
 class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
   val json =
@@ -1274,6 +1279,46 @@ class JsonExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       val expr = If(IsNull(json), Literal.create(null, StringType), GetJsonObject(json, path))
       checkEvaluation(expr, null, create_row(null))
       checkExceptionInExpression[ArithmeticException](expr, create_row("{}"), "DIVIDE_BY_ZERO")
+    }
+  }
+
+  test("SPARK-63545: queries that share a to_json expression do not share its JSON writer") {
+    val schema = new StructType().add("a", IntegerType).add("b", IntegerType)
+    val toJson = StructsToJson(Map.empty, BoundReference(0, schema, nullable = false), UTC_OPT)
+    // Each query evaluates a fresh copy of the expression.
+    def query(): Expression =
+      toJson.freshCopyIfContainsStatefulExpression().asInstanceOf[StructsToJson].replacement
+    val firstQuery = query()
+    val secondQuery = query()
+
+    // Stops the first query in the middle of its row, until the second query has written its own.
+    val firstWroteA = new CountDownLatch(1)
+    val secondFinished = new CountDownLatch(1)
+    val pausingRow = new GenericInternalRow(Array[Any](1, 2)) {
+      override def getInt(ordinal: Int): Int = {
+        if (ordinal == 1) {
+          firstWroteA.countDown()
+          assert(secondFinished.await(10, TimeUnit.SECONDS))
+        }
+        super.getInt(ordinal)
+      }
+    }
+
+    val executor = ThreadUtils.newDaemonSingleThreadExecutor("to-json-test")
+    try {
+      val firstResult = Future(firstQuery.eval(InternalRow(pausingRow)))(
+        ExecutionContext.fromExecutorService(executor))
+      assert(firstWroteA.await(10, TimeUnit.SECONDS))
+      val secondResult = try {
+        secondQuery.eval(InternalRow(InternalRow(3, 4)))
+      } finally {
+        secondFinished.countDown()
+      }
+      assert(secondResult === UTF8String.fromString("""{"a":3,"b":4}"""))
+      assert(ThreadUtils.awaitResult(firstResult, 10.seconds) ===
+        UTF8String.fromString("""{"a":1,"b":2}"""))
+    } finally {
+      executor.shutdownNow()
     }
   }
 }

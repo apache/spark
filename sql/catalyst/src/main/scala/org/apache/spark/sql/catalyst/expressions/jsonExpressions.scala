@@ -2335,6 +2335,9 @@ case class StructsToJson(
   @transient
   private lazy val evaluator = StructsToJsonEvaluator(options, inputSchema, timeZoneId)
 
+  // The evaluator writes every row with one JSON writer, so each query needs its own copy.
+  override def stateful: Boolean = true
+
   override def replacement: Expression = Invoke(
     Literal.create(evaluator, ObjectType(classOf[StructsToJsonEvaluator])),
     "evaluate",
