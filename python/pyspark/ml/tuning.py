@@ -38,12 +38,18 @@ from typing import (
 
 import numpy as np
 
-from pyspark import inheritable_thread_target, keyword_only, since
+from pyspark import StorageLevel, inheritable_thread_target, keyword_only, since
+from pyspark.errors import PySparkValueError
 from pyspark.ml.base import Estimator, Model, Transformer
 from pyspark.ml.common import _java2py, _py2java, inherit_doc
 from pyspark.ml.evaluation import Evaluator, JavaEvaluator
 from pyspark.ml.param import Param, Params, TypeConverters
-from pyspark.ml.param.shared import HasCollectSubModels, HasParallelism, HasSeed
+from pyspark.ml.param.shared import (
+    HasCollectSubModels,
+    HasIntermediateStorageLevel,
+    HasParallelism,
+    HasSeed,
+)
 from pyspark.ml.util import (
     DefaultParamsReader,
     DefaultParamsWriter,
@@ -629,7 +635,7 @@ class CrossValidatorModelWriter(MLWriter):
                     ).save(modelPath)
 
 
-class _CrossValidatorParams(_ValidatorParams):
+class _CrossValidatorParams(_ValidatorParams, HasIntermediateStorageLevel):
     """
     Params for :py:class:`CrossValidator` and :py:class:`CrossValidatorModel`.
 
@@ -741,10 +747,12 @@ class CrossValidator(
         parallelism: int = 1,
         collectSubModels: bool = False,
         foldCol: str = "",
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> None:
         """
         __init__(self, \\*, estimator=None, estimatorParamMaps=None, evaluator=None, numFolds=3,\
-                 seed=None, parallelism=1, collectSubModels=False, foldCol="")
+                 seed=None, parallelism=1, collectSubModels=False, foldCol="", \
+                 intermediateStorageLevel="MEMORY_AND_DISK")
         """
         super().__init__()
         self._setDefault(parallelism=1)
@@ -764,10 +772,12 @@ class CrossValidator(
         parallelism: int = 1,
         collectSubModels: bool = False,
         foldCol: str = "",
+        intermediateStorageLevel: str = "MEMORY_AND_DISK",
     ) -> "CrossValidator":
         """
         setParams(self, \\*, estimator=None, estimatorParamMaps=None, evaluator=None, numFolds=3,\
-                  seed=None, parallelism=1, collectSubModels=False, foldCol=""):
+                  seed=None, parallelism=1, collectSubModels=False, foldCol="", \
+                  intermediateStorageLevel="MEMORY_AND_DISK"):
         Sets params for cross validator.
         """
         kwargs = self._input_kwargs
@@ -808,6 +818,13 @@ class CrossValidator(
         """
         return self._set(foldCol=value)
 
+    @since("4.5.0")
+    def setIntermediateStorageLevel(self, value: str) -> "CrossValidator":
+        """
+        Sets the value of :py:attr:`intermediateStorageLevel`.
+        """
+        return self._set(intermediateStorageLevel=value)
+
     def setSeed(self, value: int) -> "CrossValidator":
         """
         Sets the value of :py:attr:`seed`.
@@ -833,6 +850,16 @@ class CrossValidator(
         return list(avg_metrics), list(std_metrics)
 
     def _fit(self, dataset: DataFrame) -> "CrossValidatorModel":
+        storageLevel = StorageLevel.fromString(self.getIntermediateStorageLevel())
+        if storageLevel == StorageLevel.NONE:
+            raise PySparkValueError(
+                errorClass="VALUE_ALLOWED",
+                messageParameters={
+                    "arg_name": "intermediateStorageLevel",
+                    "disallowed_value": "'NONE'",
+                },
+            )
+
         est = self.getOrDefault(self.estimator)
         epm = self.getOrDefault(self.estimatorParamMaps)
         numModels = len(epm)
@@ -853,8 +880,8 @@ class CrossValidator(
             train = datasets[i][0]
 
             with (
-                _cache_spark_dataset(train) as train,
-                _cache_spark_dataset(validation) as validation,
+                _cache_spark_dataset(train, storageLevel) as train,
+                _cache_spark_dataset(validation, storageLevel) as validation,
             ):
                 tasks = map(
                     inheritable_thread_target(dataset.sparkSession),
@@ -989,6 +1016,7 @@ class CrossValidator(
             parallelism=parallelism,
             collectSubModels=collectSubModels,
             foldCol=foldCol,
+            intermediateStorageLevel=java_stage.getIntermediateStorageLevel(),
         )
         py_stage._resetUid(java_stage.uid())
         return py_stage
@@ -1014,6 +1042,7 @@ class CrossValidator(
         _java_obj.setParallelism(self.getParallelism())
         _java_obj.setCollectSubModels(self.getCollectSubModels())
         _java_obj.setFoldCol(self.getFoldCol())
+        _java_obj.setIntermediateStorageLevel(self.getIntermediateStorageLevel())
 
         return _java_obj
 
@@ -1128,6 +1157,7 @@ class CrossValidatorModel(
             "estimatorParamMaps": epms,
             "numFolds": java_stage.getNumFolds(),
             "foldCol": java_stage.getFoldCol(),
+            "intermediateStorageLevel": java_stage.getIntermediateStorageLevel(),
             "seed": java_stage.getSeed(),
         }
         for param_name, param_val in params.items():
@@ -1170,6 +1200,7 @@ class CrossValidatorModel(
             "estimatorParamMaps": epms,
             "numFolds": self.getNumFolds(),
             "foldCol": self.getFoldCol(),
+            "intermediateStorageLevel": self.getIntermediateStorageLevel(),
             "seed": self.getSeed(),
         }
         for param_name, param_val in params.items():

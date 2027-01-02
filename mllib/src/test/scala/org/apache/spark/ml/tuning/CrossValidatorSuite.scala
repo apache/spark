@@ -19,6 +19,8 @@ package org.apache.spark.ml.tuning
 
 import java.io.File
 
+import scala.collection.mutable
+
 import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.ml.{Estimator, Model, Pipeline}
 import org.apache.spark.ml.classification.{LogisticRegression, LogisticRegressionModel, OneVsRest}
@@ -31,9 +33,11 @@ import org.apache.spark.ml.param.shared.HasInputCol
 import org.apache.spark.ml.regression.LinearRegression
 import org.apache.spark.ml.util.{DefaultReadWriteTest, MLTest, MLTestingUtils}
 import org.apache.spark.mllib.util.LinearDataGenerator
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted}
 import org.apache.spark.sql.Dataset
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.storage.StorageLevel
 
 class CrossValidatorSuite
   extends MLTest with DefaultReadWriteTest {
@@ -49,6 +53,62 @@ class CrossValidatorSuite
     val dfWithRandom = dataset.repartition(1).withColumn("random", rand(100L))
     val foldCol = when(col("random") < 0.33, 0).when(col("random") < 0.66, 1).otherwise(2)
     datasetWithFold = dfWithRandom.withColumn("fold", foldCol).drop("random").repartition(2)
+  }
+
+  test("CrossValidator intermediateStorageLevel parameters") {
+    val cv = new CrossValidator()
+    assert(cv.getIntermediateStorageLevel === "MEMORY_AND_DISK")
+    assert(!new TrainValidationSplit().hasParam("intermediateStorageLevel"))
+    cv.setIntermediateStorageLevel("DISK_ONLY")
+    assert(cv.copy(ParamMap.empty).getIntermediateStorageLevel === "DISK_ONLY")
+    for (level <- Seq("NONE", "invalid")) {
+      intercept[IllegalArgumentException] {
+        cv.setIntermediateStorageLevel(level)
+      }
+    }
+  }
+
+  for {
+    foldCol <- Seq("", "fold")
+    parallelism <- Seq(1, 2)
+    storageLevel <- Seq("MEMORY_AND_DISK", "DISK_ONLY")
+  } {
+    test(s"CrossValidator intermediateStorageLevel=$storageLevel, " +
+        s"foldCol=$foldCol, parallelism=$parallelism") {
+      withSQLConf("spark.sql.defaultCacheStorageLevel" -> "MEMORY_AND_DISK") {
+        val lr = new LinearRegression().setSolver("normal")
+        val cv = new CrossValidator()
+          .setEstimator(lr)
+          .setEstimatorParamMaps(Array(ParamMap(lr.regParam -> 0.0), ParamMap(lr.regParam -> 0.1)))
+          .setEvaluator(new RegressionEvaluator())
+          .setNumFolds(3)
+          .setSeed(42L)
+          .setFoldCol(foldCol)
+          .setParallelism(parallelism)
+          .setIntermediateStorageLevel(storageLevel)
+        val persistentRDDs = sc.getPersistentRDDs.keySet
+        val storageLevels = mutable.ArrayBuffer.empty[StorageLevel]
+        val listener = new SparkListener {
+          override def onStageCompleted(event: SparkListenerStageCompleted): Unit = {
+            storageLevels ++= event.stageInfo.rddInfos.map(_.storageLevel)
+              .filter(_ != StorageLevel.NONE)
+          }
+        }
+        sc.listenerBus.waitUntilEmpty()
+        sc.addSparkListener(listener)
+        try {
+          val model = cv.fit(if (foldCol.isEmpty) dataset else datasetWithFold)
+          assert(model.getIntermediateStorageLevel === storageLevel)
+          assert(model.avgMetrics.length === 2)
+          assert(model.avgMetrics.forall(_.isFinite))
+          sc.listenerBus.waitUntilEmpty()
+          assert(storageLevels.toSet === Set(StorageLevel.fromString(storageLevel)))
+          assert(sc.getPersistentRDDs.keySet === persistentRDDs)
+        } finally {
+          sc.removeSparkListener(listener)
+        }
+      }
+    }
   }
 
   test("cross validation with logistic regression") {
@@ -257,10 +317,12 @@ class CrossValidatorSuite
       .setSeed(42L)
       .setParallelism(2)
       .setCollectSubModels(true)
+      .setIntermediateStorageLevel("DISK_ONLY")
 
     val cv2 = testDefaultReadWrite(cv, testParams = false)
 
     assert(cv.uid === cv2.uid)
+    assert(cv2.getIntermediateStorageLevel === "DISK_ONLY")
     assert(cv.getNumFolds === cv2.getNumFolds)
     assert(cv.getSeed === cv2.getSeed)
     assert(cv.getParallelism === cv2.getParallelism)
@@ -502,10 +564,12 @@ class CrossValidatorSuite
       .set(cv.evaluator, evaluator)
       .set(cv.numFolds, 20)
       .set(cv.estimatorParamMaps, paramMaps)
+      .set(cv.intermediateStorageLevel, "DISK_ONLY")
 
     val cv2 = testDefaultReadWrite(cv, testParams = false)
 
     assert(cv.uid === cv2.uid)
+    assert(cv2.getIntermediateStorageLevel === "DISK_ONLY")
     assert(cv.getNumFolds === cv2.getNumFolds)
     assert(cv.getSeed === cv2.getSeed)
 

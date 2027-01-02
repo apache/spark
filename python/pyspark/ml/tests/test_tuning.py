@@ -16,11 +16,15 @@
 #
 import os
 import tempfile
+from unittest.mock import patch
 
 import numpy as np
 
+from pyspark import StorageLevel
+from pyspark.errors import PySparkValueError
+from pyspark.ml import Pipeline
 from pyspark.ml.classification import LogisticRegression, RandomForestClassifier
-from pyspark.ml.evaluation import BinaryClassificationEvaluator
+from pyspark.ml.evaluation import BinaryClassificationEvaluator, RegressionEvaluator
 from pyspark.ml.linalg import Vectors
 from pyspark.ml.tuning import (
     CrossValidator,
@@ -96,6 +100,69 @@ class TuningTestsMixin:
             self.assertEqual(str(tvs_model.getEstimator()), str(model2.getEstimator()))
             self.assertEqual(str(tvs_model.getEvaluator()), str(model2.getEvaluator()))
 
+    def test_cross_validator_intermediate_storage_level(self):
+        dataset = self.spark.range(24).selectExpr(
+            "cast(id as double) label",
+            "cast(id as double) prediction",
+            "cast(id % 2 as int) fold",
+        )
+        training_levels = []
+        validation_levels = []
+        training_inputs = []
+        validation_inputs = []
+
+        # An identity pipeline keeps the cached validation DataFrame visible to the evaluator.
+        # These collaborators inspect real caches while CrossValidator manages their lifecycle.
+        class CacheCheckingPipeline(Pipeline):
+            def _fit(self, dataset):
+                training_levels.append(dataset.storageLevel)
+                training_inputs.append(dataset)
+                dataset.count()
+                return super()._fit(dataset)
+
+        class CacheCheckingEvaluator(RegressionEvaluator):
+            def _evaluate(self, dataset):
+                validation_levels.append(dataset.storageLevel)
+                validation_inputs.append(dataset)
+                return super()._evaluate(dataset)
+
+        self.assertFalse(TrainValidationSplit().hasParam("intermediateStorageLevel"))
+        # Disable the optional DFS cache so the test observes actual persisted DataFrames.
+        with (
+            patch.dict(os.environ, {_SPARKML_TEMP_DFS_PATH: ""}),
+            self.sql_conf({"spark.sql.defaultCacheStorageLevel": "MEMORY_AND_DISK"}),
+        ):
+            for fold_col in ("", "fold"):
+                for parallelism in (1, 2):
+                    for level in ("MEMORY_AND_DISK", "DISK_ONLY"):
+                        with self.subTest(fold_col=fold_col, parallelism=parallelism, level=level):
+                            training_levels.clear()
+                            validation_levels.clear()
+                            training_inputs.clear()
+                            validation_inputs.clear()
+                            cv = CrossValidator(
+                                estimator=CacheCheckingPipeline(stages=[]),
+                                estimatorParamMaps=[{}, {}],
+                                evaluator=CacheCheckingEvaluator(),
+                                numFolds=2,
+                                seed=42,
+                                foldCol=fold_col,
+                                parallelism=parallelism,
+                                intermediateStorageLevel=level,
+                            )
+                            model = cv.fit(dataset)
+                            expected = StorageLevel.fromString(level)
+                            self.assertEqual(training_levels, [expected] * 4 + [StorageLevel.NONE])
+                            self.assertEqual(validation_levels, [expected] * 4)
+                            self.assertEqual(model.avgMetrics, [0.0, 0.0])
+                            self.assertEqual(model.getIntermediateStorageLevel(), level)
+                            for cached in training_inputs + validation_inputs:
+                                self.assertEqual(cached.storageLevel, StorageLevel.NONE)
+
+        for level in ("NONE", "invalid"):
+            with self.assertRaises(PySparkValueError):
+                cv.copy({cv.intermediateStorageLevel: level}).fit(dataset)
+
     def test_cross_validator(self):
         dataset = self.spark.createDataFrame(
             [
@@ -111,20 +178,28 @@ class TuningTestsMixin:
         lr = LogisticRegression()
         grid = ParamGridBuilder().addGrid(lr.maxIter, [0, 1]).build()
         evaluator = BinaryClassificationEvaluator()
+        self.assertEqual(CrossValidator().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
         cv = CrossValidator(
             estimator=lr,
             estimatorParamMaps=grid,
             evaluator=evaluator,
             parallelism=1,
             collectSubModels=True,
+            intermediateStorageLevel="DISK_ONLY",
         )
 
+        self.assertEqual(cv.getIntermediateStorageLevel(), "DISK_ONLY")
+        cv.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(cv.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        cv.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(cv.copy().getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(cv.getEstimator(), lr)
         self.assertEqual(cv.getEvaluator(), evaluator)
         self.assertEqual(cv.getParallelism(), 1)
         self.assertEqual(cv.getEstimatorParamMaps(), grid)
 
         model = cv.fit(dataset)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(model.getEstimator(), lr)
         self.assertEqual(model.getEvaluator(), evaluator)
         self.assertEqual(model.getEstimatorParamMaps(), grid)
@@ -165,12 +240,14 @@ class TuningTestsMixin:
         with tempfile.TemporaryDirectory(prefix="cv") as d:
             cv.write().overwrite().save(d)
             cv2 = CrossValidator.load(d)
+            self.assertEqual(cv2.getIntermediateStorageLevel(), "DISK_ONLY")
             self.assertEqual(str(cv), str(cv2))
             self.assertEqual(str(cv.getEstimator()), str(cv2.getEstimator()))
             self.assertEqual(str(cv.getEvaluator()), str(cv2.getEvaluator()))
 
             model.write().overwrite().save(d)
             model2 = CrossValidatorModel.load(d)
+            self.assertEqual(model2.getIntermediateStorageLevel(), "DISK_ONLY")
             checkSubModels(model2.subModels)
             checkSubModelsEqual(model.subModels, model2.subModels)
             self.assertEqual(str(model), str(model2))
