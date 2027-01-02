@@ -18,7 +18,7 @@
 package org.apache.spark.util.collection
 
 import java.io._
-import java.util.Comparator
+import java.util.{Comparator, Objects}
 
 import scala.collection.BufferedIterator
 import scala.collection.mutable
@@ -352,7 +352,7 @@ class ExternalAppendOnlyMap[K, V, C](
       var i = 0
       while (i < buffer.pairs.length) {
         val pair = buffer.pairs(i)
-        if (pair._1 == key) {
+        if (Objects.equals(pair._1, key)) {
           // Note that there's at most one pair in the buffer with a given key, since we always
           // merge stuff in a map before spilling, so it's safe to return after the first we find
           removeFromBuffer(buffer.pairs, i)
