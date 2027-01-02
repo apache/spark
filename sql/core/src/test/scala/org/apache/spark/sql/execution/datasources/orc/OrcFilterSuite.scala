@@ -37,7 +37,8 @@ import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.planning.PhysicalOperation
 import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.foreachNanosPrecision
-import org.apache.spark.sql.execution.datasources.v2.ExtractV2Scan
+import org.apache.spark.sql.execution.FileSourceScanExec
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, ExtractV2Scan}
 import org.apache.spark.sql.execution.datasources.v2.orc.OrcScan
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
@@ -99,6 +100,41 @@ class OrcFilterSuite extends OrcTest with SharedSparkSession {
       assert(filter.asInstanceOf[SearchArgumentImpl].toOldString == stringExpr)
     }
     checkFilterPredicate(df, predicate, checkLogicalOperator)
+  }
+
+  test("ORC row filtering preserves matching rows with selection vectors enabled") {
+    withSQLConf(
+      SQLConf.ORC_IMPLEMENTATION.key -> "native",
+      SQLConf.ORC_FILTER_PUSHDOWN_ENABLED.key -> "true",
+      SQLConf.ORC_AGGREGATE_PUSHDOWN_ENABLED.key -> "false",
+      SQLConf.ORC_VECTORIZED_READER_BATCH_SIZE.key -> "16",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        spark.range(0, 16, 1, 1)
+          .selectExpr("id", "concat('payload-', id) AS payload")
+          .write.orc(path)
+
+        for {
+          vectorized <- Seq(false, true)
+          useSelected <- Seq(false, true)
+        } {
+          withSQLConf(SQLConf.ORC_VECTORIZED_READER_ENABLED.key -> vectorized.toString) {
+            val df = spark.read
+              .option("orc.filter.use.selected", useSelected.toString)
+              .option("orc.sarg.to.filter", "true")
+              .orc(path)
+            checkFilterPredicate(df("id").expr >= 8L, PredicateLeaf.Operator.LESS_THAN)(df)
+            val query = df.where(col("id") >= 8L)
+            val columnarScans = query.queryExecution.executedPlan.collect {
+              case scan @ (_: FileSourceScanExec | _: BatchScanExec) => scan.supportsColumnar
+            }
+            assert(columnarScans === Seq(vectorized))
+            checkAnswer(query, (8 until 16).map(id => Row(id.toLong, s"payload-$id")))
+          }
+        }
+      }
+    }
   }
 
   test("filter pushdown - integer") {
