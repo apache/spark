@@ -21,7 +21,7 @@ import java.io.{InputStream, OutputStream, OutputStreamWriter}
 import java.nio.charset.{Charset, StandardCharsets}
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{Path, StreamCapabilities}
 import org.apache.hadoop.io.compress._
 import org.apache.hadoop.mapreduce.JobContext
 import org.apache.hadoop.mapreduce.lib.output.FileOutputFormat
@@ -29,6 +29,7 @@ import org.apache.hadoop.util.ReflectionUtils
 
 import org.apache.spark.TaskContext
 import org.apache.spark.io.HadoopCodecStreams
+import org.apache.spark.util.Utils
 
 object CodecStreams {
   def createInputStream(config: Configuration, file: Path): InputStream = {
@@ -69,11 +70,22 @@ object CodecStreams {
    */
   def createOutputStream(context: JobContext, file: Path): OutputStream = {
     val fs = file.getFileSystem(context.getConfiguration)
-    val outputStream: OutputStream = fs.create(file, false)
+    val codec = getCompressionCodec(context, Some(file))
+    val outputStream = fs.create(file, false)
 
-    getCompressionCodec(context, Some(file))
-      .map(codec => codec.createOutputStream(outputStream))
-      .getOrElse(outputStream)
+    try {
+      codec.map(_.createOutputStream(outputStream)).getOrElse(outputStream)
+    } catch {
+      case t: Throwable =>
+        Utils.tryWithSafeFinally(throw t) {
+          if (outputStream.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) {
+            outputStream.abort()
+          } else {
+            outputStream.close()
+            fs.delete(file, false)
+          }
+        }
+    }
   }
 
   def createOutputStreamWriter(
