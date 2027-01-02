@@ -180,6 +180,9 @@ object AnsiTypeCoercion extends TypeCoercionBase {
       case (UuidType, _) => None
       case (source, UuidType) if source != NullType => None
 
+      // AnyTimestampNanoType marks native nanos support, so no other type is widened to it.
+      case (source, AnyTimestampNanoType) if source != NullType => None
+
       // If input is a numeric type but not decimal, and we expect a decimal type,
       // cast the input to decimal.
       case (n: NumericType, DecimalType) => Some(DecimalType.forType(n))
@@ -208,12 +211,9 @@ object AnsiTypeCoercion extends TypeCoercionBase {
 
       // When the target type is `TypeCollection`, there is another branch to find the
       // "closet convertible data type" below.
-      // Unlike store assignment, a nanos timestamp, also nested, is never implicitly narrowed to
-      // TIME.
       case (_, target) if !target.isInstanceOf[TypeCollection] =>
         val concreteType = target.defaultConcreteType
-        if (Cast.canANSIStoreAssign(inType, concreteType) &&
-            !isNanosNarrowing(inType, concreteType)) {
+        if (Cast.canANSIStoreAssign(inType, concreteType)) {
           Some(concreteType)
         } else {
           None

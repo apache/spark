@@ -50,7 +50,7 @@ import org.apache.spark.sql.execution.datasources.DataSourceStrategy
 import org.apache.spark.sql.execution.datasources.v2.{PushDownUtils, StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming.checkpointing.{OffsetSeqMetadata, OffsetSeqMetadataBase}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{AnyTimestampNanoType, AnyTimeType, ArrayType, BinaryType, BooleanType, DataType, DatetimeType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegralType, MapType, NullType, StringType, StructLike, StructType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VariantType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{AnyTimestampNanoType, AnyTimeType, ArrayType, BinaryType, BooleanType, CalendarDatetimeType, DataType, DateType, DayTimeIntervalType, DecimalType, DoubleType, FloatType, IntegralType, MapType, NullType, StringType, StructLike, StructType, TimestampNTZType, TimestampType, TimeType, UserDefinedType, VariantType, YearMonthIntervalType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 /**
@@ -509,11 +509,8 @@ private[sql] object StreamingV2ScanPushDown
         e.children.exists(child => hasStringTimeOrVariant(child.dataType))
   }
 
-  private def hasDateOrTimestamp(dataType: DataType): Boolean = dataType.existsRecursively {
-    case _: AnyTimeType => false
-    case _: DatetimeType => true
-    case _ => false
-  }
+  private def hasDateOrTimestamp(dataType: DataType): Boolean =
+    dataType.existsRecursively(_.isInstanceOf[CalendarDatetimeType])
 
   private def hasStringTimeOrVariant(dataType: DataType): Boolean = dataType.existsRecursively {
     case _: StringType | _: AnyTimeType | VariantType => true

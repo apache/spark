@@ -1263,15 +1263,17 @@ object Cast extends QueryErrorsBase {
     // SPARK-57303: block lossy narrowing across the whole timestamp family (LTZ/NTZ, micros and
     // nanos, including the cross-family LTZ <-> NTZ pairs) so store assignment never silently drops
     // sub-microsecond digits. Lossless widening, equal precision, and DATE <-> timestamp (DATE has
-    // no fractional precision, so it never matches here) all fall through to the DatetimeType arm
-    // below, mirroring the micro TIMESTAMP <-> TIMESTAMP_NTZ behavior.
+    // no fractional precision, so it never matches here) all fall through to the
+    // CalendarDatetimeType arm below, mirroring the micro TIMESTAMP <-> TIMESTAMP_NTZ behavior.
     case (f, t) if TimestampFamily.fractionalPrecision(f)
         .exists(fp => TimestampFamily.fractionalPrecision(t).exists(fp > _)) => false
     // SPARK-57585: widening a TIME(p) to a larger precision is lossless and allowed as a silent
     // store assignment, while narrowing (e.g. TIME(6) -> TIME(3)) drops fractional-seconds digits
     // and stays explicit-CAST-only. Equal precision is handled by the `from == to` short-circuit.
     case (f: TimeType, t: TimeType) => f.precision <= t.precision
-    case (_: DatetimeType, _: DatetimeType) => true
+    // Only date-bearing datetime types (DATE and timestamps) store-assign across types; TIME has
+    // no calendar date and requires an explicit CAST to or from timestamps.
+    case (_: CalendarDatetimeType, _: CalendarDatetimeType) => true
 
     case (ArrayType(fromType, fn), ArrayType(toType, tn)) =>
       resolvableNullability(fn, tn) && canANSIStoreAssign(fromType, toType)

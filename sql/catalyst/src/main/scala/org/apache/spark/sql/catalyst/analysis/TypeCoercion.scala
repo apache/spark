@@ -236,12 +236,14 @@ object TypeCoercion extends TypeCoercionBase {
       // For any other numeric types, implicitly cast to each other, e.g. long -> int, int -> long
       case (_: NumericType, target: NumericType) => target
 
-      // Implicit cast between date time types. A nanos timestamp is never implicitly cast to a
-      // lower-precision timestamp or to TIME; a direct DATE target is still allowed.
-      case (_: DatetimeType, d @ (_: DatetimeType | AnyTimestampType))
+      // Implicit cast between calendar datetime types (DATE and timestamps). A nanos timestamp is
+      // never implicitly cast to a lower-precision timestamp; a direct DATE target is still
+      // allowed. TIME only implicitly casts to another TIME precision.
+      case (_: CalendarDatetimeType, d @ (_: CalendarDatetimeType | AnyTimestampType))
           if isNanosNarrowing(inType, d.defaultConcreteType) => null
-      case (_: DatetimeType, d: DatetimeType) => d
-      case (_: DatetimeType, AnyTimestampType) => AnyTimestampType.defaultConcreteType
+      case (_: CalendarDatetimeType, d: CalendarDatetimeType) => d
+      case (_: CalendarDatetimeType, AnyTimestampType) => AnyTimestampType.defaultConcreteType
+      case (_: TimeType, t: TimeType) => t
 
       // Implicit cast from/to string
       case (_: StringType, DecimalType) => DecimalType.SYSTEM_DEFAULT

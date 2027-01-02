@@ -163,7 +163,7 @@ private[sql] object AnyTimestampType extends AbstractDataType with Serializable 
 /**
  * A nanosecond-precision timestamp type (`TIMESTAMP_LTZ(p)` / `TIMESTAMP_NTZ(p)`, `p` in [7, 9]).
  */
-private[sql] abstract class AnyTimestampNanoType extends DatetimeType
+private[sql] abstract class AnyTimestampNanoType extends DatetimeType with CalendarDatetimeType
 
 private[sql] object AnyTimestampNanoType extends AbstractDataType with Serializable {
   override private[sql] def defaultConcreteType: DataType = TimestampNTZNanosType()
@@ -176,6 +176,13 @@ private[sql] object AnyTimestampNanoType extends AbstractDataType with Serializa
 }
 
 private[sql] abstract class DatetimeType extends AtomicType
+
+/**
+ * A [[DatetimeType]] that carries a calendar date: [[DateType]], [[TimestampType]],
+ * [[TimestampNTZType]], and [[AnyTimestampNanoType]]. Excludes [[AnyTimeType]], which carries
+ * only a time of day.
+ */
+private[sql] trait CalendarDatetimeType extends DatetimeType
 
 /**
  * The interval type which conforms to the ANSI SQL standard.

@@ -78,6 +78,7 @@ import org.apache.spark.sql.types.{
   ArrayType,
   BinaryType,
   BooleanType,
+  CalendarDatetimeType,
   DataType,
   DatetimeType,
   DateType,
@@ -212,15 +213,13 @@ abstract class TypeCoercionHelper {
   }
 
   /**
-   * Whether an implicit cast of `from` to `to` narrows a nanosecond-precision timestamp, also
-   * inside an array, map or struct: a lower-precision timestamp drops sub-microsecond digits and
-   * TIME drops the date part.
+   * Whether an implicit cast of `from` to `to` narrows a nanosecond-precision timestamp to a
+   * lower-precision timestamp, dropping sub-microsecond digits.
    */
   protected def isNanosNarrowing(from: DataType, to: DataType): Boolean =
-    existsNanosPair(from, to) { (nanos, t) =>
-      t.isInstanceOf[TimeType] || TimestampFamily.fractionalPrecision(nanos).exists(fp =>
-        TimestampFamily.fractionalPrecision(t).exists(_ < fp))
-    }
+    from.isInstanceOf[AnyTimestampNanoType] &&
+      TimestampFamily.fractionalPrecision(from).exists(fp =>
+        TimestampFamily.fractionalPrecision(to).exists(_ < fp))
 
   /**
    * Picks the implicit cast target for a [[TypeCollection]] from the castable member types, in
@@ -396,13 +395,11 @@ abstract class TypeCoercionHelper {
       // Two TIME operands of differing fractional-seconds precision widen to the larger precision
       // (ANSI SQL result type for a set of comparable datetime types). Widening from a smaller to a
       // larger precision is a lossless up-cast via truncateTimeToPrecision. Cross-family pairs
-      // (TIME vs DATE / TIMESTAMP) remain incomparable and fall through to the None arms below.
+      // (TIME vs DATE / TIMESTAMP) remain incomparable and fall through to the None arm below.
       case (t1: TimeType, t2: TimeType) =>
         Some(TimeType(math.max(t1.precision, t2.precision)))
-      case (_, _: TimeType) => None
-      case (_: TimeType, _) => None
 
-      // The remaining datetime types (DATE and the micro/nanos TIMESTAMP_LTZ / TIMESTAMP_NTZ
+      // The calendar datetime types (DATE and the micro/nanos TIMESTAMP_LTZ / TIMESTAMP_NTZ
       // families) widen along two independent axes:
       //   - time-zone family: the result is LTZ if either input is LTZ-family, otherwise NTZ. This
       //     mirrors the microsecond precedent where TIMESTAMP + TIMESTAMP_NTZ widens to TIMESTAMP.
@@ -418,7 +415,7 @@ abstract class TypeCoercionHelper {
       // LTZ <-> NTZ pairs and DATE <-> nanos (SPARK-57303) -- mirroring the microsecond precedent
       // so that UNION / CASE / coalesce / IN / comparison resolve a common type the same way they
       // do for the micro families.
-      case _ =>
+      case (_: CalendarDatetimeType, _: CalendarDatetimeType) =>
         // Fractional-seconds precision of the timestamp family (micros: 6, nanos: 7-9). DATE has no
         // time component and is treated as the micro precision (getOrElse) so that DATE <-> micro
         // widens to the micro type and DATE <-> nanos to the nanos type.
@@ -426,10 +423,9 @@ abstract class TypeCoercionHelper {
         def isNtz(d: DatetimeType): Boolean = TimestampFamily.isNtz(d)
         def precisionOf(d: DatetimeType): Int =
           TimestampFamily.fractionalPrecision(d).getOrElse(MicrosPrecision)
-        // Beyond TimeType (handled above), the only datetime types are DATE and the micro/nanos
-        // timestamp families. Guard so that a future DatetimeType subtype fails fast here instead
-        // of being silently mis-widened (treated as a family-neutral precision-6 type and folded
-        // into DATE) when it should be wired in explicitly.
+        // Guard so that a future CalendarDatetimeType subtype fails fast here instead of being
+        // silently mis-widened (treated as a family-neutral precision-6 type and folded into DATE)
+        // when it should be wired in explicitly.
         def isWidenable(d: DatetimeType): Boolean =
           isLtz(d) || isNtz(d) || d.isInstanceOf[DateType]
         if (!isWidenable(d1) || !isWidenable(d2)) {
@@ -446,6 +442,7 @@ abstract class TypeCoercionHelper {
             Some(if (p <= MicrosPrecision) TimestampNTZType else TimestampNTZNanosType(p))
           }
         }
+      case _ => None
     }
 
   /** Whether `dt` is on the LTZ/NTZ timestamp fractional-precision axis (a micro or nanos type). */

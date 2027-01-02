@@ -279,7 +279,7 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
 
   test("SPARK-56152: implicit type cast - TimeType") {
     val checkedType = TimeType()
-    checkTypeCasting(checkedType, castableTypes = Seq(checkedType, StringType) ++ datetimeTypes)
+    checkTypeCasting(checkedType, castableTypes = Seq(checkedType, StringType))
     shouldCast(checkedType, AnyTimeType, AnyTimeType.defaultConcreteType)
     shouldNotCast(checkedType, DecimalType)
     shouldNotCast(checkedType, NumericType)
@@ -440,12 +440,57 @@ abstract class TypeCoercionSuiteBase extends AnalysisTest {
       PercentileDisc(nanos, Literal(0.5))).foreach { e =>
       ruleTest(implicitTypeCastsRule, e, e)
     }
-    // The nanos member is last in the input TypeCollection, so a micro timestamp keeps its
-    // implicit cast and is never widened to nanos.
     val inputType = new Percentile(nanos, Literal(0.5)).inputTypes.head
     Seq(TimestampType, TimestampNTZType).foreach { micro =>
       assert(!implicitCast(Literal.default(micro), inputType)
         .exists(_.dataType.isInstanceOf[AnyTimestampNanoType]))
+    }
+  }
+
+  test("implicit type cast - micro timestamps are not narrowed to TIME") {
+    Seq(TimestampType, TimestampNTZType).foreach { ts =>
+      Seq(
+        TimeType(),
+        TimeType(0),
+        TimeType(3),
+        AnyTimeType,
+        AnyTimestampNanoType,
+        TypeCollection(NumericType, AnyTimeType),
+        TypeCollection(NumericType, AnyTimeType, AnyTimestampNanoType)).foreach {
+        shouldNotCast(ts, _)
+      }
+      shouldNotCast(ArrayType(ts), ArrayType(TimeType()))
+      shouldNotCast(MapType(StringType, ts), MapType(StringType, TimeType()))
+      shouldNotCast(MapType(ts, StringType), MapType(TimeType(), StringType))
+      shouldNotCast(new StructType().add("a", ts), new StructType().add("a", TimeType()))
+    }
+
+    shouldNotCast(DateType, TimeType())
+    shouldNotCast(DateType, AnyTimeType)
+    shouldNotCast(TimeType(), DateType)
+    shouldNotCast(TimeType(), TimestampType)
+    shouldNotCast(TimeType(), TimestampNTZType)
+    shouldCast(TimeType(3), TimeType(6), TimeType(6))
+    shouldCast(TimeType(), AnyTimeType, TimeType())
+    shouldCast(StringType, AnyTimeType, AnyTimeType.defaultConcreteType)
+    shouldCast(TimestampType, TimestampLTZNanosType(9), TimestampLTZNanosType(9))
+    shouldCast(TimestampType, DateType, DateType)
+  }
+
+  test("implicit type cast - micro timestamp arguments are not cast to TIME") {
+    val time = Literal.default(TimeType())
+    Seq(TimestampType, TimestampNTZType).foreach { dataType =>
+      val ts = Literal.default(dataType)
+      Seq(
+        TimeTrunc(Literal("HOUR"), ts),
+        TimeDiff(Literal("SECOND"), ts, time),
+        TimeDiff(Literal("SECOND"), time, ts),
+        new Percentile(ts, Literal(0.5)),
+        Median(ts),
+        WidthBucket(ts, ts, ts, Literal(1L))).foreach { e =>
+        ruleTest(implicitTypeCastsRule, e, e)
+      }
+      ruleTest(implicitTypeCastsRule, LastDay(ts), LastDay(Cast(ts, DateType)))
     }
   }
 

@@ -499,6 +499,142 @@ abstract class TimeFunctionsSuiteBase extends SharedSparkSession {
     )
   }
 
+  test("time_trunc and time_diff do not implicitly cast timestamps to TIME") {
+    val ntz = "TIMESTAMP_NTZ'2026-12-23 10:15:00'"
+    val ltz = "TIMESTAMP'2026-12-23 10:15:00'"
+    val time = "TIME'10:00:00'"
+    val ntzSql = "TIMESTAMP_NTZ '2026-12-23 10:15:00'"
+    val ltzSql = "TIMESTAMP '2026-12-23 10:15:00'"
+    val timeSql = "TIME '10:00:00'"
+    Seq(
+      (s"time_trunc('HOUR', $ntz)", s"time_trunc(HOUR, $ntzSql)",
+        "second", ntzSql, "\"TIMESTAMP_NTZ\""),
+      (s"time_trunc('HOUR', $ltz)", s"time_trunc(HOUR, $ltzSql)",
+        "second", ltzSql, "\"TIMESTAMP\""),
+      (s"time_diff('SECOND', $time, $ntz)", s"time_diff(SECOND, $timeSql, $ntzSql)",
+        "third", ntzSql, "\"TIMESTAMP_NTZ\""),
+      (s"time_diff('SECOND', $ltz, $time)", s"time_diff(SECOND, $ltzSql, $timeSql)",
+        "second", ltzSql, "\"TIMESTAMP\"")
+    ).foreach { case (call, sqlExpr, paramIndex, inputSql, inputType) =>
+      checkError(
+        exception = intercept[AnalysisException](sql(s"SELECT $call")),
+        condition = "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
+        parameters = Map(
+          "sqlExpr" -> s""""$sqlExpr"""",
+          "paramIndex" -> paramIndex,
+          "requiredType" -> "\"TIME\"",
+          "inputSql" -> s""""$inputSql"""",
+          "inputType" -> inputType),
+        context = ExpectedContext(fragment = call, start = 7, stop = 7 + call.length - 1))
+    }
+
+    // An explicit CAST still drops the date.
+    Seq(s"CAST($ntz AS TIME)", s"CAST($ltz AS TIME)", "TIME'10:15:00'").foreach { input =>
+      checkAnswer(sql(s"SELECT time_trunc('HOUR', $input)"), Row(LocalTime.of(10, 0, 0)))
+    }
+
+    // Functions with AnyTimeType in a TypeCollection also reject timestamps instead of
+    // silently casting to TIME(6) and dropping the date.
+    Seq(
+      s"SELECT percentile($ntz, 0.5)",
+      s"SELECT median($ltz)",
+      "SELECT width_bucket(TIMESTAMP '2026-01-01 10:00:00', " +
+        "TIMESTAMP '2020-01-01 09:00:00', TIMESTAMP '2020-01-01 11:00:00', 2)"
+    ).foreach { query =>
+      val ex = intercept[AnalysisException](sql(query))
+      assert(ex.getCondition == "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+    }
+  }
+
+  test("ANSI store assignment and DDL/DML reject implicit TIMESTAMP <-> TIME conversions") {
+    withSQLConf(
+      SQLConf.STORE_ASSIGNMENT_POLICY.key -> SQLConf.StoreAssignmentPolicy.ANSI.toString) {
+      withTable(
+        "t_time_store_assign", "t_ts_store_assign", "t_time_ctas", "t_time_arr_store_assign") {
+        sql("CREATE TABLE t_time_store_assign (c TIME) USING parquet")
+        Seq(
+          "TIMESTAMP_NTZ '2026-12-23 10:15:00'" -> "\"TIMESTAMP_NTZ\"",
+          "TIMESTAMP '2026-12-23 10:15:00'" -> "\"TIMESTAMP\""
+        ).foreach { case (literal, srcType) =>
+          checkError(
+            exception = intercept[AnalysisException](
+              sql(s"INSERT INTO t_time_store_assign VALUES ($literal)")),
+            condition = "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
+            parameters = Map(
+              "tableName" -> "`spark_catalog`.`default`.`t_time_store_assign`",
+              "colName" -> "`c`",
+              "srcType" -> srcType,
+              "targetType" -> "\"TIME(6)\""))
+        }
+        sql("INSERT INTO t_time_store_assign VALUES " +
+          "(CAST(TIMESTAMP_NTZ '2026-12-23 10:15:00' AS TIME))")
+        checkAnswer(sql("SELECT c FROM t_time_store_assign"), Row(LocalTime.of(10, 15, 0)))
+
+        // Nested ARRAY<TIMESTAMP_NTZ> -> ARRAY<TIME> insert is also rejected.
+        sql("CREATE TABLE t_time_arr_store_assign (c ARRAY<TIME>) USING parquet")
+        checkError(
+          exception = intercept[AnalysisException](
+            sql("INSERT INTO t_time_arr_store_assign VALUES " +
+              "(array(TIMESTAMP_NTZ '2026-12-23 10:15:00'))")),
+          condition = "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`t_time_arr_store_assign`",
+            "colName" -> "`c`.`element`",
+            "srcType" -> "\"TIMESTAMP_NTZ\"",
+            "targetType" -> "\"TIME(6)\""))
+
+        sql("CREATE TABLE t_ts_store_assign (c TIMESTAMP_NTZ) USING parquet")
+        checkError(
+          exception = intercept[AnalysisException](
+            sql("INSERT INTO t_ts_store_assign VALUES (TIME '10:15:00')")),
+          condition = "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`t_ts_store_assign`",
+            "colName" -> "`c`",
+            "srcType" -> "\"TIME(6)\"",
+            "targetType" -> "\"TIMESTAMP_NTZ\""))
+
+        // CTAS keeps TIME schema and subsequent timestamp inserts are rejected.
+        sql("CREATE TABLE t_time_ctas USING parquet AS SELECT TIME '10:15:00' AS c")
+        assert(spark.table("t_time_ctas").schema.head.dataType === TimeType())
+        checkError(
+          exception = intercept[AnalysisException](
+            sql("INSERT INTO t_time_ctas VALUES (TIMESTAMP_NTZ '2026-12-23 10:15:00')")),
+          condition = "INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST",
+          parameters = Map(
+            "tableName" -> "`spark_catalog`.`default`.`t_time_ctas`",
+            "colName" -> "`c`",
+            "srcType" -> "\"TIMESTAMP_NTZ\"",
+            "targetType" -> "\"TIME(6)\""))
+
+        // Dataset.to(schema) (Project.matchSchema) rejects implicit TIMESTAMP -> TIME conversion.
+        val tsDf = sql("SELECT TIMESTAMP_NTZ '2026-12-23 10:15:00' AS c")
+        val matchEx = intercept[AnalysisException](tsDf.to(new StructType().add("c", TimeType())))
+        assert(matchEx.getCondition == "INVALID_COLUMN_OR_FIELD_DATA_TYPE")
+      }
+    }
+  }
+
+  test("typed Scala UDFs with a TIME parameter reject timestamp inputs") {
+    val hourOf = udf((t: LocalTime) => t.getHour)
+    Seq(
+      "TIMESTAMP_NTZ'2026-12-23 10:15:00'" -> "\"TIMESTAMP_NTZ\"",
+      "TIMESTAMP'2026-12-23 10:15:00'" -> "\"TIMESTAMP\""
+    ).foreach { case (literal, sourceType) =>
+      val df = sql(s"SELECT $literal AS ts")
+      checkError(
+        exception = intercept[AnalysisException](df.select(hourOf(col("ts")))),
+        condition = "CANNOT_UP_CAST_DATATYPE",
+        parameters = Map(
+          "expression" -> "input",
+          "sourceType" -> sourceType,
+          "targetType" -> "\"TIME(6)\"",
+          "details" -> ("The type path of the target object is:\n" +
+            "- root class: \"java.time.LocalTime\"\nYou can either add an explicit cast to the " +
+            "input data or choose a higher precision type of the field in the target object")))
+    }
+  }
+
   test("SPARK-52883: to_time function without format") {
     // Input data for the function.
     val schema = StructType(Seq(
