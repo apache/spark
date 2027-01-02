@@ -17,6 +17,7 @@
 
 package org.apache.spark.util
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.{Properties, UUID}
 
 import scala.collection.Map
@@ -70,6 +71,8 @@ private[spark] object JsonProtocol extends JsonUtils {
   mapper.getFactory.setStreamReadConstraints(
     StreamReadConstraints.builder().maxStringLength(Int.MaxValue).build()
   )
+
+  private val MAX_UTF8_PARSER_LINE_LENGTH = 64 * 1024
 
   private[util]
   val defaultOptions: JsonProtocolOptions = new JsonProtocolOptions(new SparkConf(false))
@@ -939,6 +942,18 @@ private[spark] object JsonProtocol extends JsonUtils {
 
   def sparkEventFromJson(json: String): SparkListenerEvent = {
     sparkEventFromJson(mapper.readTree(json))
+  }
+
+  /** Parses lines that have already passed the replay stream's strict UTF-8 decoder. */
+  def sparkEventFromUtf8(json: String): SparkListenerEvent = {
+    // Jackson's byte parser handles field names more efficiently. Bound the extra encoding
+    // buffer, and retain the string parser's rejection of a leading byte order mark.
+    if (json.length <= MAX_UTF8_PARSER_LINE_LENGTH &&
+        (json.isEmpty || json.charAt(0) != 0xfeff.toChar)) {
+      sparkEventFromJson(mapper.readTree(json.getBytes(UTF_8)))
+    } else {
+      sparkEventFromJson(json)
+    }
   }
 
   def sparkEventFromJson(json: JsonNode): SparkListenerEvent = {

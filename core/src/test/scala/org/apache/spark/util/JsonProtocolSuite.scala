@@ -22,6 +22,7 @@ import java.util.Properties
 import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
 
+import com.fasterxml.jackson.core.JsonParseException
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.{ObjectNode, TextNode}
 import org.json4s.JsonAST.{JArray, JInt, JString, JValue}
@@ -45,6 +46,35 @@ import org.apache.spark.storage._
 class JsonProtocolSuite extends SparkFunSuite {
   import JsonProtocol._
   import JsonProtocolSuite._
+
+  test("UTF-8 replay parsing preserves Unicode and large event values") {
+    val names = Seq("plain", 0x00e9.toChar.toString, 0x4e2d.toChar.toString,
+      new String(Character.toChars(0x1f600)), "x" * 65000, "x" * 66000)
+    for (name <- names) {
+      val event = SparkListenerApplicationStart(name, Some("app"), 125L, "user", None)
+      val json = sparkEventToJsonString(event)
+      assertEquals(event, sparkEventFromUtf8(json))
+      assertEquals(sparkEventFromJson(json), sparkEventFromUtf8(json))
+    }
+  }
+
+  test("UTF-8 replay parsing preserves escaped surrogate values") {
+    val json =
+      """{"Event":"org.apache.spark.util.TestListenerEvent","foo":"VALUE","bar":7}"""
+        .replace("VALUE", "\\" + "uD800")
+    assert(sparkEventFromUtf8(json) == sparkEventFromJson(json))
+  }
+
+  test("UTF-8 replay parsing retains rejection of a leading byte order mark") {
+    val json = 0xfeff.toChar.toString +
+      sparkEventToJsonString(SparkListenerApplicationEnd(1000L))
+    intercept[JsonParseException] {
+      sparkEventFromJson(json)
+    }
+    intercept[JsonParseException] {
+      sparkEventFromUtf8(json)
+    }
+  }
 
   test("SparkListenerEvent") {
     val stageSubmitted =
@@ -854,6 +884,9 @@ class JsonProtocolSuite extends SparkFunSuite {
       JsonProtocol.sparkEventFromJson(eventJson)
     }
     assert(e.getMessage.contains("Unknown event type"))
+    intercept[SparkException] {
+      JsonProtocol.sparkEventFromUtf8(eventJson)
+    }
     assert(!JsonProtocolStaticInitProbeFlag.triggered,
       "static initializer of a non-SparkListenerEvent class must not run")
   }
@@ -1140,6 +1173,7 @@ private[spark] object JsonProtocolSuite extends Assertions {
     val newEvent = JsonProtocol.sparkEventFromJson(actualJsonString)
     assertJsonStringEquals(jsonString, actualJsonString, event.getClass.getSimpleName)
     assertEquals(event, newEvent)
+    assertEquals(event, JsonProtocol.sparkEventFromUtf8(actualJsonString))
   }
 
   private def testRDDInfo(info: RDDInfo): Unit = {

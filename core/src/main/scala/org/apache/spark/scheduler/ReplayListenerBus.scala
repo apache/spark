@@ -96,7 +96,8 @@ private[spark] class ReplayListenerBus(
       maybeTruncated: Boolean,
       eventsFilter: ReplayEventsFilter): Boolean = {
     val lines = boundedLines(logData, sourceName, startOffset)
-    replayEntries(lines, sourceName, startOffset, maybeTruncated, eventsFilter)
+    replayEntries(lines, sourceName, startOffset, maybeTruncated, eventsFilter,
+      JsonProtocol.sparkEventFromUtf8)
   }
 
   /**
@@ -118,6 +119,7 @@ private[spark] class ReplayListenerBus(
     val reader = new InputStreamReader(logData, decoder)
     new Iterator[(String, Int)] {
       private val chars = new Array[Char](8192)
+      private val buffer = new BoundedLineBuffer(effectiveMaxLineLength)
       private var pos = 0
       private var len = 0
       private var nextLine: (String, Int) = _
@@ -153,7 +155,7 @@ private[spark] class ReplayListenerBus(
       }
 
       @tailrec private def fetchLine(): (String, Int) = {
-        val buffer = new BoundedLineBuffer(effectiveMaxLineLength)
+        buffer.reset(chars.length)
         if (!fill()) {
           null
         } else {
@@ -203,7 +205,8 @@ private[spark] class ReplayListenerBus(
       sourceName: String,
       startOffset: Long,
       maybeTruncated: Boolean,
-      eventsFilter: ReplayEventsFilter): Boolean = {
+      eventsFilter: ReplayEventsFilter,
+      parseEvent: String => SparkListenerEvent = JsonProtocol.sparkEventFromJson): Boolean = {
     var currentLine: String = null
     var lineNumber: Int = 0
     val unrecognizedEvents = new scala.collection.mutable.HashSet[String]
@@ -219,7 +222,7 @@ private[spark] class ReplayListenerBus(
           currentLine = entry._1
           lineNumber = entry._2 + 1
 
-          postToAll(JsonProtocol.sparkEventFromJson(currentLine))
+          postToAll(parseEvent(currentLine))
         } catch {
           case e: ClassNotFoundException =>
             // Ignore unknown events, parse through the event log file.
@@ -326,6 +329,15 @@ private[spark] object ReplayListenerBus {
 
     def capacity: Int = buffer.capacity()
 
+    def reset(maxRetainedCapacity: Int): Unit = {
+      byteLength = 0L
+      buffer.setLength(0)
+      // Reuse ordinary line buffers without retaining unusually large lines during replay.
+      if (buffer.capacity() > maxRetainedCapacity) {
+        buffer.trimToSize()
+      }
+    }
+
     /**
      * Appends `chars` from `start` up to the first '\n' before `end`, and returns the index of
      * that '\n', or `end` if there is none. The line ending is found and the UTF-8 length is
@@ -334,11 +346,22 @@ private[spark] object ReplayListenerBus {
      */
     def appendUntilNewline(chars: Array[Char], start: Int, end: Int): Int = {
       var i = start
+      var currentByteLength = byteLength
       // Reserve one extra byte for a possible CR in the line ending.
-      while (i < end && chars(i) != '\n' && byteLength <= bufferLimit) {
-        byteLength += utf8Width(chars(i))
-        i += 1
+      // Each UTF-16 code unit needs at most three UTF-8 bytes. Most chunks fit even at
+      // that upper bound, so their scan does not need a byte-limit check per character.
+      if (currentByteLength + 3L * (end - start) <= bufferLimit) {
+        while (i < end && chars(i) != '\n') {
+          currentByteLength += utf8Width(chars(i))
+          i += 1
+        }
+      } else {
+        while (i < end && chars(i) != '\n' && currentByteLength <= bufferLimit) {
+          currentByteLength += utf8Width(chars(i))
+          i += 1
+        }
       }
+      byteLength = currentByteLength
       if (byteLength <= bufferLimit) {
         buffer.append(chars, start, i - start)
       } else {
