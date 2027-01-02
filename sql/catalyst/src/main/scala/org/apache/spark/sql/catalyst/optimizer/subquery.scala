@@ -123,6 +123,44 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
     }
   }
 
+  /**
+   * Prepares the plan of a predicate sub-query for the join it is rewritten into: deduplicates
+   * the attributes it shares with the outer plan or with the compared `values`, as
+   * [[dedupSubqueryOnSelfJoin]] does, and rewrites the hoisted `conditions` to match. Each arm
+   * routes, rewrites and joins against the plan and conditions this returns.
+   *
+   * A shared attribute the conditions mention can mean either plan's. One that `outerAttrs`, the
+   * outer references of the sub-query, names is the outer plan's: [[PullupCorrelatedPredicates]]
+   * hoists the conditions after aliasing the sub-query's attributes that the outer plan also
+   * produces, so what the conditions still share with it came from outside. It is left as it is,
+   * and binds to the outer plan once the sub-query's attribute is aliased. Any other is the
+   * sub-query's own, and is rewritten to the alias. Before SPARK-63513 the conditions were not
+   * rewritten: the IN arms bound every shared attribute to the outer plan, and the EXISTS arms
+   * failed with [[QueryCompilationErrors.conflictingAttributesInJoinConditionError]].
+   */
+  private def deduplicateSubqueryPlan(
+      outerPlan: LogicalPlan,
+      sub: LogicalPlan,
+      outerAttrs: Seq[Expression],
+      conditions: Seq[Expression],
+      values: Seq[Expression] = Nil): (LogicalPlan, Seq[Expression]) = {
+    val dedupSub = dedupSubqueryOnSelfJoin(outerPlan, sub, Some(values))
+    if (dedupSub eq sub) {
+      (sub, conditions)
+    } else {
+      val outerReferences = AttributeSet.fromAttributeSets(outerAttrs.map(_.references))
+      val aliases = AttributeMap(sub.output.zip(dedupSub.output).filter {
+        case (attr, alias) => attr.exprId != alias.exprId && !outerReferences.contains(attr)
+      })
+      val newConditions = if (aliases.isEmpty) {
+        conditions
+      } else {
+        conditions.map(_.transform { case a: AttributeReference => aliases.getOrElse(a, a) })
+      }
+      (dedupSub, newConditions)
+    }
+  }
+
   def exprsContainsAggregateInSubquery(exprs: Seq[Expression]): Boolean = {
     exprs.exists { expr =>
       exprContainsAggregateInSubquery(expr)
@@ -177,26 +215,32 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
       // Filter of the conjuncts that stay up.
       val lastConjunct = withSubquery.length - 1
       val rewritten = withSubquery.zipWithIndex.foldLeft(newFilter) {
-        case (p, (Exists(sub, _, _, conditions, subHint), _)) =>
-          val (joinCond, outerPlan, newSub) = rewriteHoistedCondition(conditions, p, sub)
+        case (p, (Exists(sub, outerAttrs, _, conditions, subHint), _)) =>
+          val (dedupSub, dedupConditions) = deduplicateSubqueryPlan(p, sub, outerAttrs, conditions)
+          val (joinCond, outerPlan, newSub) =
+            rewriteHoistedCondition(dedupConditions, p, dedupSub)
           val join = buildJoin(outerPlan, rewriteDomainJoinsIfPresent(outerPlan, newSub, joinCond),
             LeftSemi, joinCond, subHint)
           Project(p.output, join)
-        case (p, (Not(Exists(sub, _, _, conditions, subHint)), _)) =>
-          val (joinCond, outerPlan, newSub) = rewriteHoistedCondition(conditions, p, sub)
+        case (p, (Not(Exists(sub, outerAttrs, _, conditions, subHint)), _)) =>
+          val (dedupSub, dedupConditions) = deduplicateSubqueryPlan(p, sub, outerAttrs, conditions)
+          val (joinCond, outerPlan, newSub) =
+            rewriteHoistedCondition(dedupConditions, p, dedupSub)
           val join = buildJoin(outerPlan, rewriteDomainJoinsIfPresent(outerPlan, newSub, joinCond),
             LeftAnti, joinCond, subHint)
           Project(p.output, join)
-        case (p, (InSubquery(values, ListQuery(sub, _, _, _, conditions, subHint)), _)) =>
+        case (p, (InSubquery(values, ListQuery(sub, outerAttrs, _, _, conditions, subHint)), _)) =>
           // Deduplicate conflicting attributes if any.
-          val dedupSub = dedupSubqueryOnSelfJoin(p, sub, Some(values))
+          val (dedupSub, dedupConditions) =
+            deduplicateSubqueryPlan(p, sub, outerAttrs, conditions, values)
           val inConditions = values.zip(dedupSub.output).map(EqualTo.tupled)
           val (joinCond, outerPlan, newSub) =
-            rewriteHoistedCondition(inConditions ++ conditions, p, dedupSub)
+            rewriteHoistedCondition(inConditions ++ dedupConditions, p, dedupSub)
           val join = Join(outerPlan, rewriteDomainJoinsIfPresent(outerPlan, newSub, joinCond),
             LeftSemi, joinCond, JoinHint(None, subHint))
           Project(p.output, join)
-        case (p, (Not(InSubquery(values, ListQuery(sub, _, _, _, conditions, subHint))), i)) =>
+        case (p, (Not(InSubquery(values,
+            ListQuery(sub, outerAttrs, _, _, conditions, subHint))), i)) =>
           // This is a NULL-aware (left) anti join (NAAJ) e.g. col NOT IN expr
           // Construct the condition. A NULL in one of the conditions is regarded as a positive
           // result; such a row will be filtered out by the Anti-Join operator.
@@ -205,7 +249,8 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
           // Use EXISTS if performance matters to you.
 
           // Deduplicate conflicting attributes if any.
-          val dedupSub = dedupSubqueryOnSelfJoin(p, sub, Some(values))
+          val (dedupSub, dedupConditions) =
+            deduplicateSubqueryPlan(p, sub, outerAttrs, conditions, values)
           val inConditions = values.zip(dedupSub.output).map(EqualTo.tupled)
           // The hoisted correlated predicates may carry existential sub-queries that only the
           // sub-query plan can evaluate, see rewriteExistentialExprInJoinCondition.
@@ -236,10 +281,10 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
           val (subConditions, newSub) =
             if (conf.getConf(REWRITE_NESTED_SUBQUERIES_AGAINST_OWNING_PLAN)) {
               val (rewritten, newSubPlan) = rewriteExistentialExprInSubqueryPlan(
-                conditions, p, dedupSub, AntiJoinResiduals(reach))
+                dedupConditions, p, dedupSub, AntiJoinResiduals(reach))
               (rewritten.toSeq, newSubPlan)
             } else {
-              (conditions, dedupSub)
+              (dedupConditions, dedupSub)
             }
           val (joinCond, outerPlan) = rewriteExistentialExpr(inConditions, p)
           // Expand the NOT IN expression with the NULL-aware semantic
@@ -725,24 +770,27 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
         return expr
       }
       expr match {
-        case sq @ Exists(sub, _, _, conditions, subHint) if canRewrite(sq) =>
+        case sq @ Exists(sub, outerAttrs, _, conditions, subHint) if canRewrite(sq) =>
           replacing(sq) {
             val exists = AttributeReference("exists", BooleanType, nullable = false)()
             val existenceJoin = ExistenceJoin(exists)
-            val newCondition = conditions.reduceLeftOption(And)
+            val (dedupSub, dedupConditions) =
+              deduplicateSubqueryPlan(newPlan, sub, outerAttrs, conditions)
+            val newCondition = dedupConditions.reduceLeftOption(And)
             newPlan = rewriteCarriedExistentialExprs(
-              buildJoin(newPlan, rewriteDomainJoinsIfPresent(newPlan, sub, newCondition),
+              buildJoin(newPlan, rewriteDomainJoinsIfPresent(newPlan, dedupSub, newCondition),
                 existenceJoin, newCondition, subHint),
               rejectsUnknownResult)
             introducedAttrs += exists
             exists
           }
-        case sq @ Not(InSubquery(values, ListQuery(sub, _, _, _, conditions, subHint)))
+        case sq @ Not(InSubquery(values, ListQuery(sub, outerAttrs, _, _, conditions, subHint)))
             if canRewrite(sq) =>
           replacing(sq) {
             val exists = AttributeReference("exists", BooleanType, nullable = false)()
             // Deduplicate conflicting attributes if any.
-            val newSub = dedupSubqueryOnSelfJoin(newPlan, sub, Some(values))
+            val (newSub, dedupConditions) =
+              deduplicateSubqueryPlan(newPlan, sub, outerAttrs, conditions, values)
             val inConditions = values.zip(newSub.output).map(EqualTo.tupled)
             // To handle a null-aware predicate not-in-subquery in nested conditions
             // (e.g., `v > 0 OR t1.id NOT IN (SELECT id FROM t2)`), we transform
@@ -757,7 +805,7 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
             //     :- Relation[id#78,v#79] parquet
             //     +- Relation[id#80] parquet
             val nullAwareJoinConds = inConditions.map(c => Or(c, IsNull(c)))
-            val finalJoinCond = (nullAwareJoinConds ++ conditions).reduceLeft(And)
+            val finalJoinCond = (nullAwareJoinConds ++ dedupConditions).reduceLeft(And)
             val joinHint = JoinHint(None, subHint)
             newPlan = rewriteCarriedExistentialExprs(Join(newPlan,
               rewriteDomainJoinsIfPresent(newPlan, newSub, Some(finalJoinCond)),
@@ -765,14 +813,15 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
             introducedAttrs += exists
             Not(exists)
           }
-        case sq @ InSubquery(values, ListQuery(sub, _, _, _, conditions, subHint))
+        case sq @ InSubquery(values, ListQuery(sub, outerAttrs, _, _, conditions, subHint))
             if canRewrite(sq) =>
           replacing(sq) {
             val exists = AttributeReference("exists", BooleanType, nullable = false)()
             // Deduplicate conflicting attributes if any.
-            val newSub = dedupSubqueryOnSelfJoin(newPlan, sub, Some(values))
+            val (newSub, dedupConditions) =
+              deduplicateSubqueryPlan(newPlan, sub, outerAttrs, conditions, values)
             val inConditions = values.zip(newSub.output).map(EqualTo.tupled)
-            val newConditions = (inConditions ++ conditions).reduceLeftOption(And)
+            val newConditions = (inConditions ++ dedupConditions).reduceLeftOption(And)
             val joinHint = JoinHint(None, subHint)
             newPlan = rewriteCarriedExistentialExprs(
               Join(newPlan, rewriteDomainJoinsIfPresent(newPlan, newSub, newConditions),
@@ -828,14 +877,10 @@ object RewritePredicateSubquery extends Rule[LogicalPlan] with PredicateHelper {
    * whose only reference is the shared attribute would be declined and left in the join condition
    * rather than routed to the sub-query plan that can evaluate it.
    *
-   * No plan the analyzer produces from SQL reaches this: `DeduplicateRelations` has given the
-   * sub-query its own ExprIds, and the EXISTS arms classify against the raw sub-query plan while
-   * the IN arms classify against the plan `dedupSubqueryOnSelfJoin` has already separated from the
-   * outer plan. What does reach it is the shared-attribute fixture in `RewriteSubquerySuite`,
-   * which builds the overlap directly because the analyzer is not involved there. That fixture
-   * pins the shape, not the outcome of this ordering: under either order it ends in the same
-   * error, since `dedupSubqueryOnSelfJoin`'s pre-existing conflict check reports the duplicated
-   * attribute that the hoisted condition mentions.
+   * No arm of this rule reaches this with an attribute both plans produce: each classifies
+   * against the plan [[deduplicateSubqueryPlan]] has separated from the outer plan, and for a plan
+   * the analyzer produces from SQL `DeduplicateRelations` has already given the sub-query its own
+   * ExprIds. The order only matters to a caller that passes plans which still share attributes.
    *
    * An attribute neither plan produces leaves both answers false, which declines the rewrite here.
    * That does not leave the sub-query unexamined: one carried by a nested sub-query that is
