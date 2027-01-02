@@ -62,7 +62,11 @@ import org.apache.spark.unsafe.types.UTF8String
  * @param acceptsObjects whether the connector that gets the V2 expression accepts the OBJECT type,
  *                       see `CatalogV2Util.acceptsObjectType`. Otherwise, an expression with an
  *                       OBJECT literal, a cast from an OBJECT or the extraction of an OBJECT from a
- *                       VARIANT is refused, unless `objectsAsStructs` applies.
+ *                       VARIANT is refused. `objectsAsStructs` lifts this only for an OBJECT that
+ *                       is the value of `e`, or the input of a cast in ANSI mode or an up-cast to a
+ *                       type without a STRUCT or an OBJECT, which then has the type STRUCT. An
+ *                       extraction of an OBJECT from a VARIANT, constant or not, and an OBJECT
+ *                       literal elsewhere are still refused.
  */
 class V2ExpressionBuilder(
     e: Expression,

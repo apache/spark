@@ -59,7 +59,7 @@ import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryBaseTable,
   TableCapability, TableCatalog, TableChange,
   TableProvider}
 import org.apache.spark.sql.connector.catalog.TableCapability.{BATCH_READ, EXTERNAL_LOOKUP}
-import org.apache.spark.sql.connector.expressions.{NamedReference, Transform}
+import org.apache.spark.sql.connector.expressions.{LiteralValue, NamedReference, Transform}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
 import org.apache.spark.sql.connector.metric.{CustomMetric, CustomSumMetric, CustomTaskMetric}
 import org.apache.spark.sql.connector.read.{Batch, ExternalLookup, ExternalLookupReader,
@@ -93,7 +93,8 @@ import org.apache.spark.sql.streaming.{ResultsCollector, StreamingQuery, Streami
 import org.apache.spark.sql.streaming.util.{GlobalSingletonManualClock, StreamManualClock}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{ArrayType, DataType, Decimal, DecimalType, DoubleType,
-  IntegerType, MapType, SqlObjectType, StringType, StructField, StructType, UserDefinedType}
+  IntegerType, MapType, SqlObjectType, StringType, StructField, StructLike, StructType,
+  UserDefinedType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.tags.DataSourceV2Test
@@ -5913,17 +5914,27 @@ class ExternalLookupJoinSuite extends QueryTest with SharedSparkSession {
         SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
         "spark.sql.catalog.object_lookup_cat" ->
           classOf[EvolvingExternalLookupTestCatalog].getName) {
-      EvolvingExternalLookupTable.schemaChange.set("object")
-      val lookup = spark.table("object_lookup_cat.ns.lookup")
-      val left = streamOf(Seq(1, 3).toDF("employee"))
-      val joined = left.join(lookup, left("employee") === lookup("id"), "left_outer")
-        .select($"employee", $"info", $"info.plan")
-      assert(joined.schema("info").dataType.isInstanceOf[SqlObjectType])
-      checkStream(joined, Seq(Row(1, Row("pro"), "pro"), Row(3, null, null)))
-      checkStream(
-        left.join(lookup, left("employee") === lookup("id") &&
-          lookup("info") === expr("object('plan', 'basic')")),
-        Nil)
+      // The connector gets a filter with an OBJECT only if the table reports the type.
+      Seq("object" -> false, "objectType" -> true).foreach { case (schema, acceptsObjects) =>
+        EvolvingExternalLookupTable.schemaChange.set(schema)
+        val lookup = spark.table("object_lookup_cat.ns.lookup")
+        val left = streamOf(Seq(1, 3).toDF("employee"))
+        val joined = left.join(lookup, left("employee") === lookup("id"), "left_outer")
+          .select($"employee", $"info", $"info.plan")
+        assert(joined.schema("info").dataType.isInstanceOf[SqlObjectType])
+        checkStream(joined, Seq(Row(1, Row("pro"), "pro"), Row(3, null, null)))
+        Seq("pro" -> Seq(Row(1, 1, Row("pro"))), "basic" -> Nil).foreach { case (plan, rows) =>
+          EvolvingExternalLookupTable.pushed.set(Nil)
+          checkStream(
+            left.join(lookup, left("employee") === lookup("id") &&
+              lookup("info") === expr(s"object('plan', '$plan')")),
+            rows)
+          val literals = EvolvingExternalLookupTable.pushed.get().filter(_.name() == "=")
+            .flatMap(_.children()).collect { case l: LiteralValue[_] => l.dataType }
+          assert(literals.exists(_.isInstanceOf[SqlObjectType]) === acceptsObjects)
+          assert(literals.nonEmpty === acceptsObjects)
+        }
+      }
     }
   }
 
@@ -7986,8 +7997,10 @@ class EvolvingExternalLookupTestCatalog extends TableCatalog {
 
 object EvolvingExternalLookupTable {
   // "none", "column" once a top-level column is added, or "nestedField" once the struct gains one.
-  // "object" for the original schema with the stored form of an OBJECT.
+  // "object" for the original schema with the stored form of an OBJECT, "objectType" for the type.
   val schemaChange = new AtomicReference("none")
+  // The V2 predicates of the last scan builder that got some.
+  val pushed = new AtomicReference[Seq[Predicate]](Nil)
 }
 
 /**
@@ -8000,20 +8013,28 @@ case class EvolvingExternalLookupTable(lookupOnly: Boolean) extends Table with S
     case "none" => StructType.fromDDL("id INT, info STRUCT<plan: STRING>")
     case "column" => StructType.fromDDL("id INT, info STRUCT<plan: STRING>, seats INT")
     case "nestedField" => StructType.fromDDL("id INT, info STRUCT<plan: STRING, seats: INT>")
-    case "object" =>
-      ObjectTypeEncoding.encode(new StructType()
-        .add("id", "int")
-        .add("info", SqlObjectType(Array(StructField("plan", StringType)))))
+    case "object" => ObjectTypeEncoding.encode(objectSchema)
+    case "objectType" => objectSchema
   }
+  private def objectSchema: StructType = new StructType()
+    .add("id", "int")
+    .add("info", SqlObjectType(Array(StructField("plan", StringType))))
   override def version(): String = EvolvingExternalLookupTable.schemaChange.get()
   override def capabilities(): java.util.Set[TableCapability] =
     if (lookupOnly) java.util.EnumSet.of(EXTERNAL_LOOKUP)
     else java.util.EnumSet.of(BATCH_READ, EXTERNAL_LOOKUP)
 
   override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
-    new SupportsExternalLookup with SupportsPushDownRequiredColumns {
+    new SupportsExternalLookup with SupportsPushDownRequiredColumns
+        with SupportsPushDownV2Filters {
       private var requiredSchema = schema()
       override def pruneColumns(required: StructType): Unit = requiredSchema = required
+      // Spark evaluates all the predicates.
+      override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+        if (predicates.nonEmpty) EvolvingExternalLookupTable.pushed.set(predicates.toSeq)
+        predicates
+      }
+      override def pushedPredicates(): Array[Predicate] = Array.empty
       override def selectLookupPredicates(candidates: Array[Predicate]): Array[Int] =
         positionsWhere(candidates)(_.name() == "=").take(1)
       override def build(): Scan = EvolvingExternalLookupScan(requiredSchema)
@@ -8034,8 +8055,8 @@ case class EvolvingExternalLookupReaderFactory(readSchema: StructType)
         case ("id", _) => id
         case ("plan", _) => UTF8String.fromString(if (id == 1) "pro" else "basic")
         case ("seats", _) => id * 10
-        case ("info", info: StructType) =>
-          new GenericInternalRow(info.fields.map(field => value(field.name, field.dataType, id)))
+        case ("info", StructLike(fields)) =>
+          new GenericInternalRow(fields.map(field => value(field.name, field.dataType, id)))
       }
       val results = keys.iterator.zipWithIndex.collect {
         case (key, ordinal) if key.getInt(0) == 1 || key.getInt(0) == 2 =>
