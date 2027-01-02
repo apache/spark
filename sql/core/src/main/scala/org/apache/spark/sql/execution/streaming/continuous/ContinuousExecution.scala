@@ -39,7 +39,7 @@ import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.execution.datasources.v2.{StreamingDataSourceV2Relation, StreamingDataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming._
-import org.apache.spark.sql.execution.streaming.checkpointing.{CommitMetadata, OffsetSeq}
+import org.apache.spark.sql.execution.streaming.checkpointing.{CommitMetadata, OffsetSeq, OffsetSeqMetadata}
 import org.apache.spark.sql.execution.streaming.runtime.{AcceptsLatestSeenOffsetHandler, ACTIVE, ContinuousExecutionContext, IncrementalExecution, ProcessingTimeExecutor, RECONFIGURING, State, StreamExecution, StreamExecutionContext, StreamingV2ScanPushDown, TERMINATED, WatermarkPropagator}
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.util.ArrayImplicits._
@@ -222,6 +222,15 @@ class ContinuousExecution(
     val offsets = getStartOffsets()
     val execCtx = latestExecutionContext
 
+    // Restore configurations from the latest recorded offset even if its epoch has not committed.
+    offsetLog.getLatest().foreach { case (_, latestOffsets) =>
+      // Empty metadata represents a legacy checkpoint and applies the compatibility defaults.
+      val metadata = latestOffsets.metadataOpt.getOrElse(OffsetSeqMetadata())
+      OffsetSeqMetadata.setSessionConf(metadata, sparkSessionForQuery.sessionState.conf)
+      execCtx.offsetSeqMetadata = OffsetSeqMetadata(
+        metadata.batchWatermarkMs, metadata.batchTimestampMs, sparkSessionForQuery.conf)
+    }
+
     if (execCtx.batchId > 0) {
       AcceptsLatestSeenOffsetHandler.setLatestSeenOffsetOnSources(
         Some(offsets), sources, Map.empty[String, SparkDataStream])
@@ -369,13 +378,17 @@ class ContinuousExecution(
     assert(sources.length == 1, "only one continuous source supported currently")
 
     val globalOffset = stream.mergeOffsets(partitionOffsets.toArray)
+    val newOffset = OffsetSeq(
+      Seq(Option(globalOffset)),
+      Some(latestExecutionContext.offsetSeqMetadata.asInstanceOf[OffsetSeqMetadata]))
     val oldOffset = synchronized {
-      offsetLog.add(epoch, OffsetSeq.fill(globalOffset))
+      offsetLog.add(epoch, newOffset)
       offsetLog.get(epoch - 1)
     }
 
-    // If offset hasn't changed since last epoch, there's been no new data.
-    if (oldOffset.contains(OffsetSeq.fill(globalOffset))) {
+    // If offset hasn't changed since last epoch, there's been no new data. Ignore metadata so
+    // this also works for the first epoch recovered from a legacy checkpoint without metadata.
+    if (oldOffset.exists(_.offsets == newOffset.offsets)) {
       noNewData = true
     }
 

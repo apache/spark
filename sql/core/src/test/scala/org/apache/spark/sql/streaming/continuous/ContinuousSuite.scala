@@ -17,15 +17,19 @@
 
 package org.apache.spark.sql.streaming.continuous
 
+import java.nio.file.Files
 import java.sql.Timestamp
 
 import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
 import org.apache.spark.sql._
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project}
+import org.apache.spark.sql.execution.streaming.checkpointing.{CommitMetadata, OffsetSeq}
 import org.apache.spark.sql.execution.streaming.continuous._
 import org.apache.spark.sql.execution.streaming.runtime._
 import org.apache.spark.sql.execution.streaming.sources.ContinuousMemoryStream
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.{CONTINUOUS_STREAMING_EPOCH_BACKLOG_QUEUE_SIZE, MIN_BATCHES_TO_RETAIN}
 import org.apache.spark.sql.streaming.{StreamTest, Trigger}
 import org.apache.spark.sql.test.TestSparkSession
@@ -313,6 +317,135 @@ class ContinuousSuite extends ContinuousSuiteBase {
         AddData(input, 3, 4, 5),
         StartStream(),
         CheckAnswer(0, 1, 2, 3, 4, 5))
+    }
+  }
+
+  private def filterAboveProject(query: StreamExecution): Boolean = {
+    query.lastExecution.optimizedPlan.exists {
+      case Filter(_, _: Project) => true
+      case _ => false
+    }
+  }
+
+  test("SPARK-63173: continuous offset logs record checkpoint-relevant SQL configurations") {
+    val key = SQLConf.AVOID_DOUBLE_FILTER_EVAL.key
+    withTempDir { checkpointDir =>
+      val input = ContinuousMemoryStream[Int]
+      testStream(input.toDF())(
+        StartStream(
+          trigger = longContinuousTrigger,
+          checkpointLocation = checkpointDir.getCanonicalPath,
+          additionalConfs = Map(key -> "false")),
+        AwaitEpoch(0),
+        Execute { q =>
+          val metadata = q.offsetLog.get(0).get.metadataOpt
+          assert(metadata.exists(_.conf.get(key).contains("false")))
+        })
+    }
+  }
+
+  test("SPARK-63173: continuous restarts restore checkpointed optimizer settings") {
+    val key = SQLConf.AVOID_DOUBLE_FILTER_EVAL.key
+    withTempDir { checkpointDir =>
+      val checkpoint = checkpointDir.getCanonicalPath
+      val input = ContinuousMemoryStream[Int]
+      val expensive = udf((value: Int) => value)
+      val df = input.toDF()
+        .select(expensive($"value").as("result"))
+        .where($"result" > 0)
+      var originalFilterPlan = ""
+
+      testStream(df)(
+        StartStream(
+          trigger = longContinuousTrigger,
+          checkpointLocation = checkpoint,
+          additionalConfs = Map(key -> "true")),
+        AwaitEpoch(0),
+        Execute { q =>
+          originalFilterPlan = q.lastExecution.optimizedPlan.collectFirst {
+            case f: Filter => f.treeString
+          }.get
+          assert(filterAboveProject(q))
+        },
+        StopStream,
+        StartStream(
+          trigger = longContinuousTrigger,
+          checkpointLocation = checkpoint,
+          additionalConfs = Map(key -> "false")),
+        Execute { q =>
+          assert(filterAboveProject(q))
+          val restartedFilterPlan = q.lastExecution.optimizedPlan.collectFirst {
+            case f: Filter => f.treeString
+          }.get
+          assert(restartedFilterPlan === originalFilterPlan)
+          assert(q.lastExecution.sparkSession.conf.get(key) === "true")
+          val metadata = q.getLatestExecutionContext().offsetSeqMetadata
+          assert(metadata.conf.get(key).contains("true"))
+        },
+        AwaitEpoch(1))
+    }
+  }
+
+  test("SPARK-63173: offsets-only continuous checkpoints restore recorded configurations") {
+    val key = SQLConf.AVOID_DOUBLE_FILTER_EVAL.key
+    withTempDir { checkpointDir =>
+      val checkpoint = checkpointDir.getCanonicalPath
+      val input = ContinuousMemoryStream[Int]
+
+      testStream(input.toDF())(
+        StartStream(
+          trigger = longContinuousTrigger,
+          checkpointLocation = checkpoint,
+          additionalConfs = Map(key -> "true")),
+        AwaitEpoch(0),
+        StopStream,
+        Execute { _ =>
+          Files.delete(checkpointDir.toPath.resolve("commits").resolve("0"))
+        },
+        StartStream(
+          trigger = longContinuousTrigger,
+          checkpointLocation = checkpoint,
+          additionalConfs = Map(key -> "false")),
+        Execute { q =>
+          assert(q.lastExecution.sparkSession.conf.get(key) === "true")
+          val metadata = q.getLatestExecutionContext().offsetSeqMetadata
+          assert(metadata.conf.get(key).contains("true"))
+          val persisted = q.offsetLog.get(0).get.metadataOpt
+          assert(persisted.exists(_.conf.get(key).contains("true")))
+        })
+    }
+  }
+
+  test("SPARK-63173: legacy continuous checkpoints apply defaults for missing metadata") {
+    val key = SQLConf.AVOID_DOUBLE_FILTER_EVAL.key
+    withTempDir { checkpointDir =>
+      val checkpoint = checkpointDir.getCanonicalPath
+      val input = ContinuousMemoryStream[Int]
+      val expensive = udf((value: Int) => value)
+      val df = input.toDF()
+        .select(expensive($"value").as("result"))
+        .where($"result" > 0)
+      val checkpointMetadata = new StreamingQueryCheckpointMetadata(spark, checkpoint)
+      checkpointMetadata.streamMetadata
+      assert(checkpointMetadata.offsetLog.add(0, OffsetSeq.fill(input.initialOffset())))
+      assert(checkpointMetadata.commitLog.add(0, CommitMetadata()))
+
+      testStream(df)(
+        StartStream(
+          checkpointLocation = checkpoint,
+          additionalConfs = Map(key -> "true")),
+        Execute { q =>
+          assert(!filterAboveProject(q))
+          assert(q.lastExecution.sparkSession.conf.get(key) === "false")
+          val metadata = q.getLatestExecutionContext().offsetSeqMetadata
+          assert(metadata.conf.get(key).contains("false"))
+        },
+        ProcessAllAvailable(),
+        AwaitEpoch(1),
+        Execute { q =>
+          val metadata = q.offsetLog.get(1).get.metadataOpt
+          assert(metadata.exists(_.conf.get(key).contains("false")))
+        })
     }
   }
 }
