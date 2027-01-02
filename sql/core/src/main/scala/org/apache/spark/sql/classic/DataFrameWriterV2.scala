@@ -61,7 +61,7 @@ final class DataFrameWriterV2[T] private[sql](table: String, ds: Dataset[T])
 
   private var provider: Option[String] = None
 
-  private val options = new mutable.HashMap[String, String]()
+  private var options = CaseInsensitiveMap[String](Map.empty)
 
   private val properties = new mutable.HashMap[String, String]()
 
@@ -77,16 +77,13 @@ final class DataFrameWriterV2[T] private[sql](table: String, ds: Dataset[T])
 
   /** @inheritdoc */
   override def option(key: String, value: String): this.type = {
-    this.options.put(key, value)
+    this.options += (key -> value)
     this
   }
 
   /** @inheritdoc */
   override def options(options: scala.collection.Map[String, String]): this.type = {
-    options.foreach {
-      case (key, value) =>
-        this.options.put(key, value)
-    }
+    this.options ++= options
     this
   }
 
@@ -175,7 +172,7 @@ final class DataFrameWriterV2[T] private[sql](table: String, ds: Dataset[T])
       properties = properties.toMap,
       provider = provider,
       optionExpression = OptionList(Seq.empty),
-      location = if (ignorePathOption) None else CaseInsensitiveMap(options.toMap).get("path"),
+      location = if (ignorePathOption) None else options.get("path"),
       comment = None,
       collation = None,
       serde = None,

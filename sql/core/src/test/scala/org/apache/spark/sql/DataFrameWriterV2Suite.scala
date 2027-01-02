@@ -26,7 +26,7 @@ import org.scalatest.BeforeAndAfter
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, TableAlreadyExistsException}
-import org.apache.spark.sql.catalyst.plans.logical.{AppendData, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic}
+import org.apache.spark.sql.catalyst.plans.logical.{AppendData, CreateTableAsSelect, LogicalPlan, OverwriteByExpression, OverwritePartitionsDynamic, ReplaceTableAsSelect}
 import org.apache.spark.sql.connector.InMemoryV1Provider
 import org.apache.spark.sql.connector.catalog.{Column => ColumnV2, Identifier, InMemoryTable, InMemoryTableCatalog, InMemoryTableWithV2Filter, InMemoryTableWithV2FilterCatalog, TableCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
@@ -1005,6 +1005,21 @@ class DataFrameWriterV2Suite extends SharedSparkSession with BeforeAndAfter {
       },
       condition = "CALL_ON_STREAMING_DATASET_UNSUPPORTED",
       parameters = Map("methodName" -> "`writeTo`"))
+  }
+
+  test("SPARK-63554: the last value of an option is used, whatever its letter case") {
+    val writer = spark.range(1).writeTo("testcat.table_name")
+      .option("Key", "0").option("other", "1").options(Map("KEY" -> "2")).option("key", "3")
+      .asInstanceOf[classic.DataFrameWriterV2[java.lang.Long]]
+    Seq(
+      writer.createCommand().asInstanceOf[CreateTableAsSelect].writeOptions,
+      writer.replaceCommand(orCreate = true).asInstanceOf[ReplaceTableAsSelect].writeOptions,
+      writer.appendCommand().asInstanceOf[AppendData].writeOptions,
+      writer.overwriteCommand(lit(true)).asInstanceOf[OverwriteByExpression].writeOptions,
+      writer.overwritePartitionsCommand().asInstanceOf[OverwritePartitionsDynamic].writeOptions
+    ).foreach { options =>
+      assert(options === Map("other" -> "1", "key" -> "3"))
+    }
   }
 
   test("SPARK-51281: DataFrameWriterV2 should respect the path option") {
