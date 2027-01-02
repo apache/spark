@@ -29,7 +29,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayMax, Attribute, AttributeReference, CaseWhen, Cast, Coalesce, CreateArray, CreateNamedStruct, Explode, Expression, GetArrayItem, GetMapValue, GetStructField, Greatest, Inline, Least, Literal, MonotonicallyIncreasingID, NamedExpression, Subtract, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval, UnixMicros, UnixSeconds}
+import org.apache.spark.sql.catalyst.expressions.{Alias, ArrayMax, Attribute, AttributeReference, CaseWhen, Cast, Coalesce, CreateArray, CreateNamedStruct, Explode, Expression, GetArrayItem, GetMapValue, GetStructField, Greatest, GroupingID, Inline, Least, Literal, MonotonicallyIncreasingID, NamedExpression, Subtract, TimestampAdd, TimestampAddInterval, TimestampAddYMInterval, UnixMicros, UnixSeconds, VirtualColumn}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -174,6 +174,48 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     Aggregate(Nil, aggExprs("d"), streamRelation),
     Append,
     "streaming aggregations without watermark")
+
+  // Aggregation: grouping sets, which the analyzer replaces by an Expand. In append mode, each set
+  // must contain the event time column.
+  private val city = AttributeReference("city", StringType)()
+  private val groupByAliases = Seq(Alias(attributeWithWatermark, "time")(), Alias(city, "city")())
+  private val Seq(timeKey, cityKey) = groupByAliases.map(_.toAttribute)
+
+  private def groupingSetsAggregate(groupingSets: Seq[Attribute]*): Aggregate = {
+    val gid = AttributeReference(VirtualColumn.groupingIdName, GroupingID.dataType, false)()
+    val expand = Expand(groupingSets, groupByAliases, Seq(timeKey, cityKey), gid,
+      new TestStreamingRelation(Seq(attributeWithWatermark, city)))
+    val keys = expand.output.takeRight(3)
+    Aggregate(keys, keys ++ aggExprs("d"), expand)
+  }
+
+  assertSupportedInStreamingPlan(
+    "aggregate - grouping sets that all contain the watermark column in append mode",
+    groupingSetsAggregate(Seq(timeKey, cityKey), Seq(timeKey)),
+    outputMode = Append)
+
+  private val rollup = groupingSetsAggregate(Seq(timeKey, cityKey), Seq(timeKey), Nil)
+
+  assertOutputModeNotSupportedInStreamingPlan(
+    "aggregate - a grouping set without the watermark column in append mode",
+    rollup,
+    Append,
+    "streaming aggregations with a grouping set that does not contain the event time column with " +
+      "the watermark")
+
+  assertOutputModeNotSupportedInStreamingPlan(
+    "aggregate - a grouping set without the watermark column below an aggregate in append mode",
+    Aggregate(rollup.output.take(1), aggExprs("e"), rollup),
+    Append,
+    "streaming aggregations with a grouping set that does not contain the event time column with " +
+      "the watermark")
+
+  for (outputMode <- Seq(Update, Complete)) {
+    assertSupportedInStreamingPlan(
+      s"aggregate - a grouping set without the watermark column in $outputMode mode",
+      rollup,
+      outputMode)
+  }
 
   // Aggregation: Distinct aggregates not supported on streaming relation
   val distinctAggExprs = Seq(Count("*").toAggregateExpression(isDistinct = true).as("c"))

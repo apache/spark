@@ -412,6 +412,53 @@ class EventTimeWatermarkSuite extends StreamTest with BeforeAndAfter with Matche
     )
   }
 
+  test("SPARK-63558: append mode needs the event time column in each grouping set") {
+    val inputData = MemoryStream[(String, Int)]
+    withTempView("events") {
+      inputData.toDF().toDF("city", "seconds")
+        .withColumn("time", timestamp_seconds($"seconds"))
+        .withWatermark("time", "10 seconds")
+        .createOrReplaceTempView("events")
+
+      def counts(groupBy: String): DataFrame = spark.sql(
+        s"""SELECT CAST(window(time, '5 seconds').start AS LONG), city, count(*)
+           |FROM events GROUP BY $groupBy""".stripMargin)
+
+      val window = "window(time, '5 seconds')"
+      val withoutWindow = Seq(
+        s"ROLLUP($window, city)",
+        s"CUBE($window, city)",
+        s"GROUPING SETS (($window, city), (city))")
+      withoutWindow.foreach { groupBy =>
+        val e = intercept[AnalysisException] {
+          testStream(counts(groupBy), Append)(StartStream())
+        }
+        assert(e.getCondition == "STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION")
+        assert(e.getMessage.contains("a grouping set that does not contain the event time column"))
+      }
+
+      val events = Seq("hk" -> 10, "sh" -> 11, "hk" -> 12)
+      val firstWindow = Seq[(Option[Long], String, Long)](
+        (Some(10L), "hk", 2L), (Some(10L), "sh", 1L), (Some(10L), null, 3L))
+
+      // Each set contains the window, so each group is written when the watermark passes its end.
+      val withWindow = Seq(s"GROUPING SETS (($window, city), ($window))", s"$window, ROLLUP(city)")
+      withWindow.foreach { groupBy =>
+        testStream(counts(groupBy), Append)(
+          AddData(inputData, events: _*),
+          CheckNewAnswer(),
+          AddData(inputData, "hk" -> 30),
+          CheckNewAnswer(firstWindow.head, firstWindow.tail: _*)
+        )
+      }
+
+      testStream(counts(s"ROLLUP($window, city)"), Update)(
+        AddData(inputData, events: _*),
+        CheckNewAnswer((None, null, 3L), firstWindow: _*)
+      )
+    }
+  }
+
   test("delay in months and years handled correctly") {
     val currentTimeMs = System.currentTimeMillis
     val currentTime = new Date(currentTimeMs)
