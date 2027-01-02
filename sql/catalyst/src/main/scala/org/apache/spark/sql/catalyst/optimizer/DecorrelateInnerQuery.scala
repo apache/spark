@@ -159,6 +159,16 @@ object DecorrelateInnerQuery extends PredicateHelper {
   }
 
   /**
+   * Whether a Project can be moved from below to above a LIMIT or OFFSET. Apart from the outer
+   * references, this is the inverse of [[PushProjectionThroughLimitAndOffset]]. An outer reference
+   * above the LIMIT would add a domain join below it that is not part of its PARTITION BY
+   * (SPARK-62277).
+   */
+  private def canMoveAboveLimitAndOffset(projectList: Seq[NamedExpression]): Boolean = {
+    projectList.forall(e => e.deterministic && !containsOuter(e))
+  }
+
+  /**
    * Build a mapping between outer references with equivalent inner query attributes.
    * E.g. [outer(a) = x, y = outer(b), outer(c) = z + 1] => {a -> x, b -> y}
    */
@@ -681,6 +691,23 @@ object DecorrelateInnerQuery extends PredicateHelper {
             val referencesToAdd = missingReferences(newProjectList, joinCond)
             val newProject = Project(newProjectList ++ referencesToAdd, newChild)
             (newProject, joinCond, outerReferenceMap)
+
+          // A Project between the Sort and the LIMIT / OFFSET. This happens for example if ORDER BY
+          // uses a column that is not in the select list: the analyzer adds the column below the
+          // Sort and projects it away right above. Move the Project up, so that the branches below
+          // find the Sort and keep its ordering.
+          case Limit(limit, Project(projectList, sort: Sort))
+              if canMoveAboveLimitAndOffset(projectList) =>
+            decorrelate(Project(projectList, Limit(limit, sort)),
+              parentOuterReferences, aggregated, underSetOp)
+          case Limit(limit, Offset(offset, Project(projectList, sort: Sort)))
+              if canMoveAboveLimitAndOffset(projectList) =>
+            decorrelate(Project(projectList, Limit(limit, Offset(offset, sort))),
+              parentOuterReferences, aggregated, underSetOp)
+          case Offset(offset, Project(projectList, sort: Sort))
+              if canMoveAboveLimitAndOffset(projectList) =>
+            decorrelate(Project(projectList, Offset(offset, sort)),
+              parentOuterReferences, aggregated, underSetOp)
 
           case Offset(offset, input) =>
             // OFFSET K is decorrelated by skipping top k rows per every domain value

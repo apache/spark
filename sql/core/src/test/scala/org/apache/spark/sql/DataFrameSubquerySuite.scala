@@ -18,6 +18,7 @@
 package org.apache.spark.sql
 
 import org.apache.spark.SparkRuntimeException
+import org.apache.spark.sql.catalyst.plans.logical.Window
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -1017,5 +1018,35 @@ class DataFrameSubquerySuite extends SharedSparkSession {
       intercept[AnalysisException](spark.range(5).where(df2.exists()).collect()),
       condition = "INVALID_SUBQUERY_EXPRESSION.STREAMING_QUERY"
     )
+  }
+
+  test("SPARK-63534: limit above a computed column and order by") {
+    val outer = Seq(1, 2).toDF("k")
+    val inner = Seq((1, 3, 13), (1, 2, 12), (1, 1, 11), (2, 3, 23), (2, 2, 22), (2, 1, 21))
+      .toDF("ik", "ts", "x")
+    val ordered = inner.where($"ik" === $"k".outer()).orderBy($"ts").select(($"x" + 1).as("y"))
+    Seq(
+      outer.select($"k", ordered.limit(1).scalar()) -> Seq(Row(1, 12), Row(2, 22)),
+      outer.lateralJoin(ordered.limit(1)).select($"k", $"y") -> Seq(Row(1, 12), Row(2, 22)),
+      outer.lateralJoin(ordered.offset(2)).select($"k", $"y") -> Seq(Row(1, 14), Row(2, 24))
+    ).foreach { case (df, answer) =>
+      checkAnswer(df, answer)
+      // On a small input the answer can be right even if the order is lost.
+      val plan = df.queryExecution.optimizedPlan
+      assert(!plan.exists {
+        case w: Window => w.orderSpec.isEmpty
+        case _ => false
+      }, s"window without an order in\n$plan")
+    }
+  }
+
+  test("SPARK-63534: limit above an outer reference and order by") {
+    val outer = Seq((1, 10), (1, 20), (2, 30)).toDF("k", "v")
+    val inner = Seq((1, 2), (1, 1), (2, 2), (2, 1)).toDF("ik", "ts")
+    // The answer does not depend on the row that is taken.
+    checkAnswer(
+      outer.select($"k", $"v", inner.where($"ik" === $"k".outer()).orderBy($"ts")
+        .select($"ik" + $"v".outer()).limit(1).scalar()),
+      Seq(Row(1, 10, 11), Row(1, 20, 21), Row(2, 30, 32)))
   }
 }

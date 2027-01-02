@@ -756,6 +756,86 @@ class DecorrelateInnerQuerySuite extends PlanTest {
     check(outputPlan, joinCond, correctAnswer, Seq(a <=> a))
   }
 
+  // y is not in the select list, so the analyzer (ResolveReferencesInSort) adds it below the Sort
+  // and removes it with a Project right above the Sort, i.e. between the Sort and the LIMIT.
+  private def sortByUnselectedColumn: LogicalPlan =
+    Project(Seq(x),
+      Sort(Seq(SortOrder(y, Ascending)), global = true,
+        Project(Seq(x, y),
+          Filter(OuterReference(a) === z,
+            testRelation2))))
+
+  test("SPARK-63534: limit and order by a column that is not selected in the correlated subquery") {
+    val outerPlan = testRelation
+    val innerPlan = Limit(1, sortByUnselectedColumn)
+    val (outputPlan, joinCond) = DecorrelateInnerQuery(innerPlan, outerPlan.select())
+
+    val alias = getRowNumberFunc(outputPlan)
+    val rowNumber = WindowExpression(RowNumber(),
+      WindowSpecDefinition(Seq(z), Seq(SortOrder(y, Ascending)),
+        SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow)))
+    val rowNumberAlias = Alias(rowNumber, alias.name)()
+
+    val correctAnswer = Project(Seq(x, z), Project(Seq(x, y, z),
+      Filter(LessThanOrEqual(rowNumberAlias.toAttribute, 1),
+        Window(Seq(rowNumberAlias), Seq(z), Seq(SortOrder(y, Ascending)),
+          Project(Seq(x, y, z), testRelation2)))))
+    check(outputPlan, joinCond, correctAnswer, Seq(z === a))
+  }
+
+  test("SPARK-63534: limit with offset and order by a column that is not selected in the " +
+    "correlated subquery") {
+    val outerPlan = testRelation
+    val innerPlan = Limit(1, Offset(2, sortByUnselectedColumn))
+    val (outputPlan, joinCond) = DecorrelateInnerQuery(innerPlan, outerPlan.select())
+
+    val alias = getRowNumberFunc(outputPlan)
+    val rowNumber = WindowExpression(RowNumber(),
+      WindowSpecDefinition(Seq(z), Seq(SortOrder(y, Ascending)),
+        SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow)))
+    val rowNumberAlias = Alias(rowNumber, alias.name)()
+
+    val correctAnswer = Project(Seq(x, z), Project(Seq(x, y, z),
+      Filter(And(GreaterThan(rowNumberAlias.toAttribute, 2),
+        LessThanOrEqual(rowNumberAlias.toAttribute, Add(2, 1))),
+        Window(Seq(rowNumberAlias), Seq(z), Seq(SortOrder(y, Ascending)),
+          Project(Seq(x, y, z), testRelation2)))))
+    check(outputPlan, joinCond, correctAnswer, Seq(z === a))
+  }
+
+  test("SPARK-63534: offset and order by a column that is not selected in the correlated " +
+    "subquery") {
+    val outerPlan = testRelation
+    val innerPlan = Offset(2, sortByUnselectedColumn)
+    val (outputPlan, joinCond) = DecorrelateInnerQuery(innerPlan, outerPlan.select())
+
+    val alias = getRowNumberFunc(outputPlan)
+    val rowNumber = WindowExpression(RowNumber(),
+      WindowSpecDefinition(Seq(z), Seq(SortOrder(y, Ascending)),
+        SpecifiedWindowFrame(RowFrame, UnboundedPreceding, CurrentRow)))
+    val rowNumberAlias = Alias(rowNumber, alias.name)()
+
+    val correctAnswer = Project(Seq(x, z), Project(Seq(x, y, z),
+      Filter(GreaterThan(rowNumberAlias.toAttribute, 2),
+        Window(Seq(rowNumberAlias), Seq(z), Seq(SortOrder(y, Ascending)),
+          Sort(Seq(SortOrder(y, Ascending)), global = true,
+            Project(Seq(x, y, z), testRelation2))))))
+    check(outputPlan, joinCond, correctAnswer, Seq(z === a))
+  }
+
+  test("SPARK-63534: a project stays below the limit if it is non-deterministic or has an " +
+    "outer reference") {
+    val sort = sortByUnselectedColumn.asInstanceOf[Project].child
+    Seq(Rand(Literal(0L)), x + OuterReference(b)).foreach { e =>
+      val computed = Alias(e, "computed")()
+      val innerPlan = Limit(1, Project(Seq(computed), sort))
+      val (outputPlan, _) = DecorrelateInnerQuery(innerPlan, testRelation.select())
+      assert(!hasOuterReferences(outputPlan))
+      val window = outputPlan.collectFirst { case w: Window => w }.get
+      assert(window.child.output.exists(_.exprId == computed.exprId), s"in\n$outputPlan")
+    }
+  }
+
   test("SPARK-58411: order by is preserved for limit with correlation only on outer table") {
     // The correlated predicate references only outer columns (a, b), so no domain join is
     // needed and the limit is computed directly over the inner query (partitionFields.isEmpty
