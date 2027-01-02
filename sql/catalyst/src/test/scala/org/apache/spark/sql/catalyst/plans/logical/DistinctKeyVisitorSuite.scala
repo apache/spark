@@ -23,7 +23,7 @@ import scala.reflect.runtime.universe.TypeTag
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Cast, ExpressionSet, UnspecifiedFrame}
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Cast, ExpressionSet, Literal, UnspecifiedFrame}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{CharType, IntegerType, StringType, VarcharType}
@@ -227,6 +227,33 @@ class DistinctKeyVisitorSuite extends PlanTest {
   test("Sample's distinct attributes") {
     checkDistinctAttributes(t1.sample(0, 0.2, false, 1), Set.empty)
     checkDistinctAttributes(Distinct(t1).sample(0, 0.2, false, 1), Set(ExpressionSet(Seq(a, b, c))))
+  }
+
+  test("Union's distinct attributes for disjoint branches") {
+    def tagged(relation: LocalRelation, tag: String): Project = {
+      val key = relation.output.head
+      Project(Seq(key, Literal("common").as("source"), Literal.create(tag, StringType).as("tag")),
+        Distinct(relation))
+    }
+
+    val us = tagged(LocalRelation(a), "US")
+    val eu = tagged(LocalRelation(x), "EU")
+    val ap = tagged(LocalRelation(y), "AP")
+    val union = Union(Seq(us, eu, ap))
+    checkDistinctAttributes(union, Set(ExpressionSet(us.output)))
+    checkDistinctAttributes(Union(Seq(us, eu, tagged(LocalRelation(y), "EU"))), Set.empty)
+    checkDistinctAttributes(Union(Seq(us, tagged(LocalRelation(x), null))), Set.empty)
+    // Both branches have a string tag, but at different positions.
+    val left = us.copy(projectList = Seq(a, Literal("US").as("tag"), a.cast(StringType).as("v")))
+    val right = eu.copy(projectList = Seq(x, x.cast(StringType).as("v"), Literal("EU").as("tag")))
+    checkDistinctAttributes(Union(Seq(left, right)), Set.empty)
+    checkDistinctAttributes(Union(Seq(us, eu.copy(child = LocalRelation(x)))), Set.empty)
+    val streaming = tagged(LocalRelation(Seq(x), isStreaming = true), "EU")
+    checkDistinctAttributes(Union(Seq(us, streaming)), Set.empty)
+
+    withSQLConf(SQLConf.PROPAGATE_DISTINCT_KEYS_ENABLED.key -> "false") {
+      checkDistinctAttributes(Union(Seq(us, eu)), Set.empty)
+    }
   }
 
   test("Window's distinct attributes") {

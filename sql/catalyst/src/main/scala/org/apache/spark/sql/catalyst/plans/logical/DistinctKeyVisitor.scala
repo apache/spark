@@ -17,10 +17,11 @@
 
 package org.apache.spark.sql.catalyst.plans.logical
 
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, ExpressionSet, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, ExpressionSet, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.planning.ExtractAllEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemiOrAnti, RightOuter}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.types.StringType
 
 /**
  * A visitor pattern for traversing a [[LogicalPlan]] tree and propagate the distinct attributes.
@@ -164,7 +165,34 @@ object DistinctKeyVisitor extends LogicalPlanVisitor[Set[ExpressionSet]] {
 
   override def visitScriptTransform(p: ScriptTransformation): Set[ExpressionSet] = default(p)
 
-  override def visitUnion(p: Union): Set[ExpressionSet] = default(p)
+  override def visitUnion(p: Union): Set[ExpressionSet] = {
+    if (p.resolved && !p.isStreaming && p.children.forall(_.distinctKeys.nonEmpty) &&
+        haveDisjointOutputs(p.children)) {
+      Set(ExpressionSet(p.output))
+    } else {
+      default(p)
+    }
+  }
+
+  private def haveDisjointOutputs(children: Seq[LogicalPlan]): Boolean = {
+    // UNION matches columns by position. A different literal at the same position in every
+    // child makes their rows disjoint. The children need not have the same distinct key.
+    val literals = children.map(stringLiteralsByPosition)
+    literals.head.keys.exists(pos => literals.flatMap(_.get(pos)).distinct.size == children.size)
+  }
+
+  private def stringLiteralsByPosition(plan: LogicalPlan): Map[Int, Literal] = {
+    val expressions = plan match {
+      case Project(projectList, _) => projectList
+      case agg: Aggregate => agg.aggregateExpressions
+      case Distinct(child) => return stringLiteralsByPosition(child)
+      case _ => return Map.empty
+    }
+    // Restrict tags to plain UTF8_BINARY strings so literal equality agrees with SQL equality.
+    expressions.iterator.zipWithIndex.collect {
+      case (Alias(lit @ Literal(value, StringType), _), pos) if value != null => pos -> lit
+    }.toMap
+  }
 
   override def visitWindow(p: Window): Set[ExpressionSet] = p.child.distinctKeys
 
