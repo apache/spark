@@ -2128,7 +2128,9 @@ class RocksDB(
           // is enabled.
           if (shouldForceSnapshot.get()) {
             assert(snapshot.isDefined)
-            uploadSnapshot(snapshot.get)
+            // This snapshot can reuse stale files as well: other executors can have uploaded
+            // snapshots and deleted old files since this instance loaded its version.
+            replaceStaleReusedFilesAndUploadSnapshot(snapshot.get)
             isUploaded = true
             shouldForceSnapshot.set(false)
           }
@@ -2268,9 +2270,12 @@ class RocksDB(
     )
   }
 
-  private[sql] def uploadSnapshot(snapshot: RocksDBSnapshot): Unit = {
+  private[sql] def uploadSnapshot(
+      snapshot: RocksDBSnapshot,
+      replacements: Map[String, RocksDBImmutableFile] = Map.empty): Unit = {
     fileManagerMetrics = uploadSnapshot(
       snapshot,
+      replacements,
       fileManager,
       rocksDBFileMapping.snapshotsPendingUpload,
       loggingId
@@ -2325,12 +2330,7 @@ class RocksDB(
         // that is already deleted in DFS.
         // This could lead to SST file missing, when the state store is being reloaded with
         // this new snapshot.
-        val snapshotToUpload = if (conf.checkStaleReusedFilesInSnapshot) {
-          replaceStaleReusedFilesInSnapshot(mostRecentSnapshot.get)
-        } else {
-          mostRecentSnapshot.get
-        }
-        uploadSnapshot(snapshotToUpload)
+        replaceStaleReusedFilesAndUploadSnapshot(mostRecentSnapshot.get)
       }
     }
   }
@@ -2352,16 +2352,42 @@ class RocksDB(
   }
 
   /**
+   * Upload the snapshot, after replacing its stale reused files unless
+   * `checkStaleReusedFilesInSnapshot` is disabled. Can run on the task or maintenance thread.
+   */
+  private def replaceStaleReusedFilesAndUploadSnapshot(snapshot: RocksDBSnapshot): Unit = {
+    if (conf.checkStaleReusedFilesInSnapshot) {
+      val (snapshotToUpload, replacements) = try {
+        replaceStaleReusedFilesInSnapshot(snapshot)
+      } catch {
+        case t: Throwable =>
+          // uploadSnapshot releases the snapshot, but the check can fail before it runs.
+          snapshot.close()
+          throw t
+      }
+      uploadSnapshot(snapshotToUpload, replacements)
+    } else {
+      uploadSnapshot(snapshot)
+    }
+  }
+
+  /**
    * This replaces stale reused files in the snapshot with new ones to be uploaded.
    * Stale means they are potential candidates for deletion by another
    * maintenance that could have happened on another executor before this snapshot is uploaded.
    * Checking if the file exists in DFS is not sufficient, since that could lead to race
    * with an ongoing maintenance on another executor.
    *
+   * If a previous upload already replaced a stale file, its replacement is reused until that is
+   * stale too. So a file that never changes is uploaded again about once per
+   * `minVersionsToRetain` versions, rather than with every snapshot.
+   *
    * @param snapshot The snapshot we want to upload
-   * @return The snapshot with stale reused files replaced with new DFS files to be uploaded
+   * @return The snapshot with stale reused files replaced with new DFS files to be uploaded, and
+   *         these new files by the name of the DFS file that they replace
    */
-  private def replaceStaleReusedFilesInSnapshot(snapshot: RocksDBSnapshot): RocksDBSnapshot = {
+  private def replaceStaleReusedFilesInSnapshot(
+      snapshot: RocksDBSnapshot): (RocksDBSnapshot, Map[String, RocksDBImmutableFile]) = {
     val isReusingFiles = snapshot.fileMapping.exists(_._2.reusedFromVersion.isDefined)
 
     if (isReusingFiles) {
@@ -2369,21 +2395,27 @@ class RocksDB(
       // Any other maintenance wouldn't delete files after this version
       val maxVersionToDelete = Math.max(latestSnapshotVersionInDfs - conf.minVersionsToRetain, 0)
 
-      val newFileMapping = snapshot.fileMapping.map { case (localFileName, snapshotFile) =>
-        if (snapshotFile.reusedFromVersion.isDefined &&
-          snapshotFile.reusedFromVersion.get <= maxVersionToDelete) {
-          // Don't reuse the file, lets upload a new one
-          val newDfsFileName = fileManager.newDFSFileName(localFileName, snapshot.dfsFileSuffix)
-          val newDfsFile = RocksDBImmutableFile(
-            localFileName, newDfsFileName, snapshotFile.immutableFile.sizeBytes)
-          localFileName -> RocksDBSnapshotFile(newDfsFile, reusedFromVersion = None)
-        } else {
-          localFileName -> snapshotFile
-        }
+      val replacements = mutable.HashMap[String, RocksDBImmutableFile]()
+      val newFileMapping = snapshot.fileMapping.map {
+        case (localFileName, snapshotFile) if snapshotFile.reusedFromVersion.isDefined =>
+          val mappedDfsFileName = snapshotFile.immutableFile.dfsFileName
+          val reusedFile = rocksDBFileMapping.getUploadedReplacement(mappedDfsFileName)
+            .getOrElse(snapshotFile)
+          if (reusedFile.reusedFromVersion.get <= maxVersionToDelete) {
+            // Don't reuse the file, lets upload a new one
+            val newDfsFileName = fileManager.newDFSFileName(localFileName, snapshot.dfsFileSuffix)
+            val newDfsFile = RocksDBImmutableFile(
+              localFileName, newDfsFileName, snapshotFile.immutableFile.sizeBytes)
+            replacements.put(mappedDfsFileName, newDfsFile)
+            localFileName -> RocksDBSnapshotFile(newDfsFile, reusedFromVersion = None)
+          } else {
+            localFileName -> reusedFile
+          }
+        case other => other
       }.toMap
-      snapshot.copy(fileMapping = newFileMapping)
+      (snapshot.copy(fileMapping = newFileMapping), replacements)
     } else {
-      snapshot
+      (snapshot, Map.empty)
     }
   }
 
@@ -2626,9 +2658,13 @@ class RocksDB(
     }
   }
 
-  /** Upload the snapshot to DFS and remove it from snapshots pending */
+  /**
+   * Upload the snapshot to DFS and remove it from snapshots pending. `replacements` are the files
+   * of the snapshot that replace stale DFS files, by the name of the file that they replace.
+   */
   private def uploadSnapshot(
       snapshot: RocksDBSnapshot,
+      replacements: Map[String, RocksDBImmutableFile],
       fileManager: RocksDBFileManager,
       snapshotsPendingUpload: Set[RocksDBVersionSnapshotInfo],
       loggingId: String): RocksDBFileManagerMetrics = {
@@ -2653,6 +2689,8 @@ class RocksDB(
         // to let the file mapping (i.e. query threads) know that the snapshot (i.e. and its files)
         // have been uploaded to DFS. We don't touch the file mapping here to avoid corrupting it.
         snapshotsPendingUpload.remove(snapshotInfo)
+        // Only once the snapshot is in DFS, so that no other snapshot reuses a missing file.
+        rocksDBFileMapping.addUploadedReplacements(snapshot.version, replacements)
       }
       // This is relative aggressive because that even if the uploading succeeds,
       // it is not necessarily the one written to the commit log. But we can always load lineage
@@ -2805,6 +2843,8 @@ case class RocksDBSnapshotFile(
 // This mapping should only be updated using the Task thread - at version load and commit time.
 // If same mapping instance is updated from different threads, it will result in undefined behavior
 // (and most likely incorrect mapping state).
+// The exceptions are snapshotsPendingUpload and uploadedReplacements, through which the thread that
+// uploads a snapshot shares the result of the upload.
 class RocksDBFileMapping {
 
   // Maps a local SST file to the DFS version and DFS file.
@@ -2815,12 +2855,44 @@ class RocksDBFileMapping {
   // from reusing SST files which have not been yet persisted to DFS,
   val snapshotsPendingUpload: Set[RocksDBVersionSnapshotInfo] = ConcurrentHashMap.newKeySet()
 
+  // Maps the name of a mapped DFS file that was stale when a snapshot was uploaded to the file
+  // that was uploaded with the same content instead, and the version of that snapshot. Unlike
+  // localFileMappings, which keeps the stale file, this is updated by whichever thread uploaded
+  // the snapshot, so it is looked up when a snapshot is uploaded rather than when it is created.
+  private val uploadedReplacements =
+    new ConcurrentHashMap[String, (Long, RocksDBImmutableFile)]()
+
   /**
    * Clear everything stored in the file mapping.
    */
   def clear(): Unit = {
     localFileMappings.clear()
     snapshotsPendingUpload.clear()
+    uploadedReplacements.clear()
+  }
+
+  /**
+   * Record the files that were uploaded in place of stale DFS files. Can be called from any
+   * thread, once the snapshot of the given version that references the new files is in DFS.
+   *
+   * @param replacements the uploaded files by the name of the mapped DFS file they replace
+   */
+  def addUploadedReplacements(
+      version: Long,
+      replacements: Map[String, RocksDBImmutableFile]): Unit = {
+    replacements.foreach { case (mappedDfsFileName, newDfsFile) =>
+      // The task and maintenance threads can upload concurrently. Keep the later version, as
+      // maintenance deletes its files last.
+      uploadedReplacements.merge(mappedDfsFileName, (version, newDfsFile),
+        (existing, added) => if (added._1 >= existing._1) added else existing)
+    }
+  }
+
+  /** Get the file that was uploaded in place of the given mapped DFS file, if any. */
+  def getUploadedReplacement(mappedDfsFileName: String): Option[RocksDBSnapshotFile] = {
+    Option(uploadedReplacements.get(mappedDfsFileName)).map { case (version, dfsFile) =>
+      RocksDBSnapshotFile(dfsFile, reusedFromVersion = Some(version))
+    }
   }
 
   override def toString: String = localFileMappings.toString()
@@ -2912,6 +2984,8 @@ class RocksDBFileMapping {
     filesToRemove.foreach { case (localFileName, _) =>
       remove(localFileName)
     }
+    // Same for the replacements: the snapshot that uploaded them can be overwritten in DFS.
+    uploadedReplacements.values().removeIf(_._1 >= versionToLoad)
     filesToRemove
   }
 
@@ -2931,6 +3005,9 @@ class RocksDBFileMapping {
     val deletedFiles = localFileMappings.keys.filterNot(localFileNames.contains)
 
     deletedFiles.foreach(localFileMappings.remove)
+
+    val mappedDfsFileNames = localFileMappings.values.map(_._2.dfsFileName).toSet
+    uploadedReplacements.keySet().removeIf(!mappedDfsFileNames.contains(_))
   }
 
   // Generates the DFS file names for local Immutable files in checkpoint directory, and
@@ -3123,7 +3200,7 @@ object RocksDBConf {
     SQLConfEntry(VERIFY_NON_EMPTY_FILES_IN_ZIP_CONF_KEY, "true")
 
   // Config to determine whether we should check for stale reused files
-  // during maintenance snapshot upload.
+  // when uploading a snapshot, in maintenance or in a commit that forces a snapshot.
   val CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF_KEY = "checkStaleReusedFilesInSnapshot"
   private val CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF =
     SQLConfEntry(CHECK_STALE_REUSED_FILES_IN_SNAPSHOT_CONF_KEY, "true")
