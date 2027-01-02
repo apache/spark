@@ -394,13 +394,20 @@ class BlockManagerDecommissionIntegrationSuite extends SparkFunSuite with LocalS
       }
     })
 
-    // Run a job to create shuffle data
-    val result = sc.parallelize(1 to 1000, 10)
+    // Run a job to create shuffle data. Keep a reference to the Dataframe to avoid shuffle cleanup.
+    val numPartitions = 10
+    val df = sc.parallelize(1 to 1000, numPartitions)
       .map { i => (i % 2, i) }
-      .reduceByKey(_ + _).collect()
-
+      .reduceByKey(_ + _)
+    val result = df.collect()
     assert(result.head === (0, 250500))
     assert(result.tail.head === (1, 250000))
+
+    // Each partition creates two shuffle files (data and index).
+    val expectedShuffleFileCount = numPartitions * 2
+    val newShuffleFiles = shuffleFiles.diff(existingShuffleFiles)
+    assert(newShuffleFiles.size == expectedShuffleFileCount)
+
     sc.schedulerBackend
       .asInstanceOf[StandaloneSchedulerBackend]
       .decommissionExecutor(
@@ -409,29 +416,32 @@ class BlockManagerDecommissionIntegrationSuite extends SparkFunSuite with LocalS
         adjustTargetNumExecutors = true
       )
 
+    val shuffleFilesToDecommission =
+      newShuffleFiles.filter(_.getAbsolutePath.startsWith(decommissionedExecutorLocalDir.head))
+
+    // Ensure that shuffle data has been migrated
     eventually(timeout(1.minute), interval(10.milliseconds)) {
       assert(Files.notExists(Paths.get(decommissionedExecutorLocalDir.head)))
-      // Ensure there are shuffle data have been migrated
-      assert(shuffleBlockUpdates.size >= 2)
     }
+    eventually(timeout(1.minute), interval(10.milliseconds)) {
+      assert(shuffleBlockUpdates.size == shuffleFilesToDecommission.size)
+    }
+    eventually(timeout(1.minute), interval(10.milliseconds)) {
+      val remainingShuffleFiles = shuffleFiles.diff(existingShuffleFiles)
+      assert(remainingShuffleFiles.size == newShuffleFiles.size)
+    }
+    val remainingShuffleFiles = shuffleFiles.diff(existingShuffleFiles)
 
+    // Remove the shuffle data
     val shuffleId = shuffleBlockUpdates
       .asScala
       .find(_.isInstanceOf[ShuffleIndexBlockId])
       .map(_.asInstanceOf[ShuffleIndexBlockId].shuffleId)
       .get
-
-    eventually(timeout(1.minute), interval(10.milliseconds)) {
-      val newShuffleFiles = shuffleFiles.diff(existingShuffleFiles)
-      assert(newShuffleFiles.size >= shuffleBlockUpdates.size)
-    }
-    val newShuffleFiles = shuffleFiles.diff(existingShuffleFiles)
-
-    // Remove the shuffle data
     sc.shuffleDriverComponents.removeShuffle(shuffleId, true)
 
     eventually(timeout(1.minute), interval(10.milliseconds)) {
-      assert(newShuffleFiles.intersect(shuffleFiles).isEmpty)
+      assert(remainingShuffleFiles.intersect(shuffleFiles).isEmpty)
     }
   }
 }
