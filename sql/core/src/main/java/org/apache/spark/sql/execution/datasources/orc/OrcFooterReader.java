@@ -56,6 +56,10 @@ public class OrcFooterReader {
       for (StructField field : structType.fields()) {
         statistics.add(convertStatistics(field.dataType(), orcStatistics));
       }
+    } else if (sparkSchema instanceof SqlObjectType objectType) {
+      for (StructField field : objectType.fields()) {
+        statistics.add(convertStatistics(field.dataType(), orcStatistics));
+      }
     } else if (sparkSchema instanceof MapType mapType) {
       statistics.add(convertStatistics(mapType.keyType(), orcStatistics));
       statistics.add(convertStatistics(mapType.valueType(), orcStatistics));

@@ -34,7 +34,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{SPARK_LEGACY_DATETIME_METADATA_KEY, SPARK_LEGACY_INT96_METADATA_KEY, SPARK_TIMEZONE_METADATA_KEY, SPARK_VERSION_METADATA_KEY}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{SpecializedGetters, UnsafeArrayData, UnsafeRow}
-import org.apache.spark.sql.catalyst.util.{DateTimeUtils, STUtils}
+import org.apache.spark.sql.catalyst.util.{DateTimeUtils, ObjectTypeEncoding, STUtils}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
 import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeOps
@@ -131,9 +131,11 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
     this.rootPath = if (shreddedSchema.forall(_.nullable)) null else Nil
 
     val messageType = new SparkToParquetSchemaConverter(configuration).convert(shreddedSchema)
+    // Spark versions without the OBJECT type can read the stored form of the schema.
+    val storedSchema = ObjectTypeEncoding.encode(this.schema)
     val metadata = Map(
       SPARK_VERSION_METADATA_KEY -> SPARK_VERSION_SHORT,
-      ParquetReadSupport.SPARK_METADATA_KEY -> schemaString
+      ParquetReadSupport.SPARK_METADATA_KEY -> storedSchema.json
     ) ++ {
       if (datetimeRebaseMode == LegacyBehaviorPolicy.LEGACY) {
         Map(

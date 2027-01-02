@@ -48,7 +48,7 @@ class AvroCatalystDataConversionSuite extends SharedSparkSession
       val input = BoundReference(0, outer, nullable = false)
       val encoded = CatalystDataToAvro(input, None)
       val decoded = AvroDataToCatalyst(encoded, schema.toString, Map.empty)
-      assert(decoded.dataType.isInstanceOf[StructType])
+      assert(decoded.dataType === outer)
       val row = decoded.eval(InternalRow(InternalRow(InternalRow(7)))).asInstanceOf[InternalRow]
       assert(row.getStruct(0, 1).getInt(0) == 7)
     }
