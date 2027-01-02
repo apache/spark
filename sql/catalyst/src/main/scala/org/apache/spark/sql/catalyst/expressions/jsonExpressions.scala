@@ -2332,11 +2332,12 @@ case class StructsToJson(
   override protected def withNewChildInternal(newChild: Expression): StructsToJson =
     copy(child = newChild)
 
-  @transient
-  private lazy val evaluator = StructsToJsonEvaluator(options, inputSchema, timeZoneId)
-
+  // The evaluator writes every row with one JSON writer, so each replacement has its own. Queries
+  // made from the same DataFrame share this expression, but each of them evaluates its replacement.
   override def replacement: Expression = Invoke(
-    Literal.create(evaluator, ObjectType(classOf[StructsToJsonEvaluator])),
+    Literal.create(
+      StructsToJsonEvaluator(options, inputSchema, timeZoneId),
+      ObjectType(classOf[StructsToJsonEvaluator])),
     "evaluate",
     dataType,
     Seq(child),

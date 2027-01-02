@@ -215,11 +215,10 @@ case class SchemaOfCsv(
   override protected def withNewChildInternal(newChild: Expression): SchemaOfCsv =
     copy(child = newChild)
 
-  @transient
-  private lazy val evaluator: SchemaOfCsvEvaluator = SchemaOfCsvEvaluator(options)
-
+  // The evaluator has a CSV parser that is not thread-safe, so each replacement has its own.
+  // Queries made from the same DataFrame share this expression, but not its replacement.
   override def replacement: Expression = Invoke(
-    Literal.create(evaluator, ObjectType(classOf[SchemaOfCsvEvaluator])),
+    Literal.create(SchemaOfCsvEvaluator(options), ObjectType(classOf[SchemaOfCsvEvaluator])),
     "evaluate",
     dataType,
     Seq(child),

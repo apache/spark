@@ -25,6 +25,7 @@ import org.scalatest.exceptions.TestFailedException
 import org.apache.spark.{SparkException, SparkFunSuite}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.objects.Invoke
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{PST, UTC_OPT}
 import org.apache.spark.sql.types._
@@ -364,4 +365,11 @@ class CsvExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     assert(structsToCsv.freshCopyIfContainsStatefulExpression() ne structsToCsv)
   }
 
+
+  test("SPARK-63545: queries that share a schema_of_csv expression do not share its CSV parser") {
+    val schemaOfCsv = new SchemaOfCsv(Literal.create("1,abc"))
+    def evaluator(): AnyRef =
+      schemaOfCsv.replacement.asInstanceOf[Invoke].targetObject.eval().asInstanceOf[AnyRef]
+    assert(evaluator() ne evaluator())
+  }
 }
