@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.execution
 
+import java.util.IdentityHashMap
+
 import scala.util.control.NonFatal
 
 import org.apache.spark.annotation.DeveloperApi
@@ -56,11 +58,33 @@ class SparkPlanInfo(
 
 private[execution] object SparkPlanInfo {
 
-  private def fromLogicalPlan(plan: LogicalPlan): SparkPlanInfo = {
+  /**
+   * The metadata key of an `InMemoryTableScan` giving the id of the cached plan it reads, see
+   * [[SQLConf.DATAFRAME_CACHE_PLAN_INFO_ONCE_ENABLED]]. A read whose plan info has no children
+   * reads the cached plan included under an earlier read with the same id.
+   */
+  val CACHED_PLAN_ID_KEY = "cachedPlanId"
+
+  /** The state of the plan info of one plan being built. */
+  private class BuildState {
+    val includeCachedPlansOnce: Boolean =
+      SQLConf.get.getConf(SQLConf.DATAFRAME_CACHE_PLAN_INFO_ONCE_ENABLED)
+
+    // The cached plans included in the plan info so far.
+    val includedCachedPlans: java.util.Set[SparkPlan] =
+      java.util.Collections.newSetFromMap(new IdentityHashMap[SparkPlan, java.lang.Boolean]())
+
+    // The plan info built so far for each plan. A plan reused by a `ReusedExchangeExec` or a
+    // `ReusedSubqueryExec` is visited again, and must get the same plan info, which may leave
+    // out cached plans included under it, so that the SQL UI graph can match the reuse.
+    val planInfos = new IdentityHashMap[SparkPlan, SparkPlanInfo]()
+  }
+
+  private def fromLogicalPlan(plan: LogicalPlan, state: BuildState): SparkPlanInfo = {
     val childrenInfo = plan match {
-      case LogicalQueryStage(_, physical) => Seq(fromSparkPlan(physical))
-      case EmptyRelation(logical) => Seq(fromLogicalPlan(logical))
-      case _ => (plan.children ++ plan.subqueries).map(fromLogicalPlan)
+      case LogicalQueryStage(_, physical) => Seq(fromSparkPlan(physical, state))
+      case EmptyRelation(logical) => Seq(fromLogicalPlan(logical, state))
+      case _ => (plan.children ++ plan.subqueries).map(fromLogicalPlan(_, state))
     }
     new SparkPlanInfo(
       plan.nodeName,
@@ -70,14 +94,38 @@ private[execution] object SparkPlanInfo {
       Seq.empty)
   }
 
-  def fromSparkPlan(plan: SparkPlan): SparkPlanInfo = {
+  def fromSparkPlan(plan: SparkPlan): SparkPlanInfo = fromSparkPlan(plan, new BuildState)
+
+  private def fromSparkPlan(plan: SparkPlan, state: BuildState): SparkPlanInfo = {
+    if (state.includeCachedPlansOnce) {
+      val known = state.planInfos.get(plan)
+      if (known != null) {
+        known
+      } else {
+        val info = newSparkPlanInfo(plan, state)
+        state.planInfos.put(plan, info)
+        info
+      }
+    } else {
+      newSparkPlanInfo(plan, state)
+    }
+  }
+
+  private def newSparkPlanInfo(plan: SparkPlan, state: BuildState): SparkPlanInfo = {
     val children = plan match {
       case ReusedExchangeExec(_, child) => child :: Nil
       case ReusedSubqueryExec(child) => child :: Nil
       case a: AdaptiveSparkPlanExec => a.executedPlan :: Nil
       case p: PipelinedShuffleResultExec => p.executedPlan :: Nil
       case stage: QueryStageExec => stage.plan :: Nil
-      case inMemTab: InMemoryTableScanExec => inMemTab.relation.cachedPlan :: Nil
+      case inMemTab: InMemoryTableScanExec =>
+        val cachedPlan = inMemTab.relation.cachedPlan
+        // Every relation reading a cache shares its cached plan.
+        if (!state.includeCachedPlansOnce || state.includedCachedPlans.add(cachedPlan)) {
+          cachedPlan :: Nil
+        } else {
+          Nil
+        }
       case rddScan: RDDScanExec => sparkPlanInfosFromRDD(rddScan.rdd)
       case EmptyRelationExec(logical) => (logical :: Nil)
       case _ => plan.children ++ plan.subqueries
@@ -89,13 +137,17 @@ private[execution] object SparkPlanInfo {
     // dump the file scan metadata (e.g file path) to event log
     val metadata = plan match {
       case fileScan: FileSourceScanLike => fileScan.metadata
+      // The id of a plan is unique in the driver, so it also tells apart the cached plans in the
+      // plan infos of other queries that this one embeds, see `sparkPlanInfosFromRDD`.
+      case inMemTab: InMemoryTableScanExec if state.includeCachedPlansOnce =>
+        Map(CACHED_PLAN_ID_KEY -> inMemTab.relation.cachedPlan.id.toString)
       case _ => Map[String, String]()
     }
     val childrenInfo = children.flatMap {
       case child: SparkPlan =>
-        Some(fromSparkPlan(child))
+        Some(fromSparkPlan(child, state))
       case child: LogicalPlan =>
-        Some(fromLogicalPlan(child))
+        Some(fromLogicalPlan(child, state))
       case child: SparkPlanInfo =>
         Some(child)
       case _ => None
