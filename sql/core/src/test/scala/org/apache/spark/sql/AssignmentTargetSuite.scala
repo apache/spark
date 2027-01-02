@@ -45,7 +45,7 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
       sql("DECLARE VARIABLE arr ARRAY<INT> DEFAULT array(1, 2)")
       sql("DECLARE VARIABLE m MAP<STRING, INT> DEFAULT map('a', 1)")
       Seq("false", "true").foreach { singlePass =>
-        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> singlePass) {
+        withSQLConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass) {
           checkUnsupportedTarget("SET VAR arr[0] = 5", "`arr`[0]")
           checkUnsupportedTarget("SET VAR (m['a']) = (SELECT 5)", "`m`['a']")
           checkUnsupportedTarget("SET VAR m.a = UNSET", "`m`.`a`")

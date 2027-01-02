@@ -1362,11 +1362,17 @@ class AstBuilder extends DataTypeAstBuilder
           pending.push(setOperation.left, setOperation.right)
         case pipe: OperatorPipeStatementContext =>
           val right = pipe.operatorPipeRightSide
-          if (right.selectClause != null) {
-            checkNoUnsetKeyword(right.selectClause.namedExpressionSeq)
-          } else if (right.AGGREGATE == null && right.pivotClause == null &&
-              right.unpivotClause == null) {
-            // The other operators keep the columns of their input.
+          // The expressions of SELECT, of EXTEND and AGGREGATE, and of SET and EVAL.
+          val computed = Seq(
+            Option(right.selectClause).map(_.namedExpressionSeq),
+            Option(right.namedExpressionSeq),
+            Option(right.operatorPipeSetAssignmentSeq)).flatten
+          computed.foreach(checkNoUnsetKeyword)
+          // Operators that can remove or replace columns only read their input, which can have a
+          // column that is named `unset`. EXTEND and the remaining operators keep all columns.
+          val keepsInput = right.EXTEND != null || (computed.isEmpty && right.AGGREGATE == null &&
+            right.DROP == null && right.pivotClause == null && right.unpivotClause == null)
+          if (keepsInput) {
             pending.push(pipe.left)
             Option(right.right).foreach(pending.push(_))
           }

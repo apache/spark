@@ -184,13 +184,22 @@ class AssignmentTargetParserSuite extends AnalysisTest {
       "VALUES (1, 2), (3, UNSET)",
       "TABLE t |> SELECT UNSET",
       "SELECT UNSET |> LIMIT 1",
+      "SELECT UNSET |> EXTEND 1 AS b",
+      "SELECT 1 |> EXTEND UNSET",
+      "SELECT 1 AS a |> SET a = UNSET",
+      "SELECT 1 AS a |> EVAL a = UNSET",
+      "TABLE t |> AGGREGATE max(UNSET)",
       "SELECT 1 |> UNION ALL (SELECT UNSET)").foreach { query =>
       checkUnsetPlacementError(s"SET VAR (m['k']) = ($query)")
     }
     // The source of the query can have a column of that name.
     parsePlan("SET VAR (m['k']) = (SELECT `unset` FROM (SELECT unset FROM t))")
-    parsePlan("SET VAR (m['k']) = (SELECT unset FROM t |> SELECT 1)")
-    parsePlan("SET VAR (m['k']) = (SELECT unset FROM t |> AGGREGATE count(*))")
+    Seq("SELECT 1", "AGGREGATE count(*)", "DROP unset", "SET unset = 1").foreach { operator =>
+      parsePlan(s"SET VAR (m['k']) = (SELECT unset, a FROM t |> $operator)")
+    }
+    // A value that MERGE inserts is not assigned to a target.
+    parsePlan(
+      "MERGE INTO t USING u ON t.i = u.i WHEN NOT MATCHED THEN INSERT (i) VALUES (unset)")
     parsePlan("SET VAR m['k'] = (SELECT max(unset) FROM t)")
   }
 
