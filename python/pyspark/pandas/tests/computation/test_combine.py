@@ -246,6 +246,62 @@ class FrameCombineMixin:
             )
         )
 
+    def test_merge_categorical(self):
+        # SPARK-63336: the same code can represent different sizes on either side.
+        orders = pd.DataFrame({"id": [1, 2, 3, 4], "size": pd.Categorical(["S", "M", "L", None])})
+        prices = pd.DataFrame({"size": pd.Categorical(["XL", "S", None]), "price": [40, 10, 5]})
+
+        def check(left, right, **kwargs):
+            actual = ps.from_pandas(left).merge(ps.from_pandas(right), **kwargs)._to_pandas()
+            expected = left.merge(right, **kwargs)
+            self.assert_eq(
+                actual.sort_values("id").reset_index(drop=True),
+                expected.sort_values("id").reset_index(drop=True),
+            )
+
+        for how in ("inner", "left", "right", "outer"):
+            with self.subTest(how=how):
+                check(orders, prices, on="size", how=how)
+
+        # Equal unordered dtypes may still use different codes. Keep the left categories.
+        reordered = prices.copy()
+        reordered["size"] = pd.Categorical(["M", "S", None], categories=["S", "M", "L"])
+        # M is present only on the right, but is still a category on the left.
+        check(orders[orders.id != 2], reordered, on="size", how="outer")
+        check(orders, orders[["size"]], on="size")
+        check(orders, prices.rename(columns={"size": "key"}), left_on="size", right_on="key")
+        check(orders, prices.astype({"size": "object"}), on="size")
+
+        # Preserve both categorical payloads, including suffixes and unmatched rows.
+        check(orders, prices.assign(id=[1, 2, 5]), on="id", how="outer")
+
+    def test_merge_categorical_numeric_and_string(self):
+        # SPARK-63336: Spark's implicit casts must not match 1 with "1".
+        numbers = pd.DataFrame({"id": [1, 2], "key": [1, 2]})
+        strings = pd.DataFrame({"key": ["1", "XL"], "price": [10, 40]})
+        for left, right in [
+            (numbers.astype({"key": "category"}), strings.astype({"key": "category"})),
+            (numbers.astype({"key": "category"}), strings),
+            (numbers, strings.astype({"key": "category"})),
+        ]:
+            with self.subTest(left=left.key.dtype, right=right.key.dtype):
+                psleft, psright = ps.from_pandas(left), ps.from_pandas(right)
+                # Spark retains the left numeric type even for an empty result, whereas
+                # pandas uses object when only the right key is categorical.
+                expected = left.merge(right, on="key")
+                self.assertTrue(expected.empty)
+                self.assert_eq(
+                    psleft.merge(psright, on="key"), expected.astype({"key": numbers.key.dtype})
+                )
+
+                # The shared Spark column has a single type, but all four rows must survive.
+                actual = psleft.merge(psright, on="key", how="outer")._to_pandas()
+                expected = left.merge(right, on="key", how="outer").astype({"key": "str"})
+                self.assert_eq(
+                    actual.sort_values(["id", "price"]).reset_index(drop=True),
+                    expected.sort_values(["id", "price"]).reset_index(drop=True),
+                )
+
     def test_merge_same_anchor(self):
         pdf = pd.DataFrame(
             {

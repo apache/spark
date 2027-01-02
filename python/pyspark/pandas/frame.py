@@ -9038,16 +9038,78 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
         left_table = left_internal.spark_frame.alias("left_table")
         right_table = right_internal.spark_frame.alias("right_table")
 
-        left_key_columns = [scol_for(left_table, label) for label in left_key_names]
-        right_key_columns = [scol_for(right_table, label) for label in right_key_names]
+        def categoricals(internal: InternalFrame) -> Dict[str, pd.CategoricalDtype]:
+            return {
+                field.name: field.dtype
+                for field in internal.data_fields
+                if isinstance(field.dtype, pd.CategoricalDtype)
+            }
+
+        def decode(key: PySparkColumn, dtype: pd.CategoricalDtype) -> PySparkColumn:
+            # get returns null for the missing code (-1). Preserve numeric label widths.
+            labels = dtype.categories
+            values = list(labels.values) if labels.dtype.kind in "iuf" else labels.tolist()
+            return F.get(F.lit(values), key)
+
+        left_cats = categoricals(left_internal)
+        right_cats = categoricals(right_internal)
+        decoded_left = {}
+        shared_right = {}
 
         if how == "cross":
             joined_table = left_table.crossJoin(right_table)
         else:
-            join_condition = reduce(
-                lambda x, y: x & y,
-                [lkey == rkey for lkey, rkey in zip(left_key_columns, right_key_columns)],
-            )
+            conditions = []
+            for lname, rname in zip(left_key_names, right_key_names):
+                lkey = scol_for(left_table, lname)
+                rkey = scol_for(right_table, rname)
+                lcat, rcat = left_cats.get(lname), right_cats.get(rname)
+                if left_index or right_index or (lcat is None and rcat is None):
+                    conditions.append(lkey == rkey)
+                    continue
+
+                if lcat is not None and rcat is not None:
+                    # Even equal unordered dtypes can assign different codes to a label.
+                    # Reserve -1 for missing values and a separate code for right-only labels.
+                    rcode = rkey
+                    if not lcat.categories.equals(rcat.categories):
+                        codes = lcat.categories.get_indexer(rcat.categories)
+                        codes[codes == -1] = len(lcat.categories)
+                        rcode = F.get(F.lit(codes.tolist()), rkey)
+                    lcode = F.coalesce(lkey, F.lit(-1))
+                    rcode = F.coalesce(rcode, F.lit(-1))
+                    conditions.append(lcode == rcode)
+                    if lcat == rcat:
+                        shared_right[rname] = rcode
+                        continue
+
+                # Incompatible categories produce label-valued keys in pandas.
+                if lcat is not None:
+                    lkey = decode(lkey, lcat)
+                if rcat is not None:
+                    rkey = decode(rkey, rcat)
+
+                # Spark implicitly casts strings to numbers, but 1 and "1" are distinct labels.
+                ltype = left_table.select(lkey).schema[0].dataType
+                rtype = right_table.select(rkey).schema[0].dataType
+                mixed = (isinstance(ltype, NumericType) and isinstance(rtype, StringType)) or (
+                    isinstance(ltype, StringType) and isinstance(rtype, NumericType)
+                )
+                if lcat is None or rcat is None:
+                    if mixed:
+                        # Keep an equi-join where only missing values can match.
+                        ltag = F.when(lkey.isNotNull(), F.lit(0))
+                        rtag = F.when(rkey.isNotNull(), F.lit(1))
+                        conditions.append(ltag.eqNullSafe(rtag))
+                    else:
+                        conditions.append(lkey.eqNullSafe(rkey))
+                if mixed and how == "full" and rname == right_prefix + lname:
+                    # A shared Spark output column needs one type. Keep non-numeric text intact.
+                    lkey, rkey = lkey.cast("string"), rkey.cast("string")
+                decoded_left[lname] = lkey
+                shared_right[rname] = rkey
+
+            join_condition = reduce(lambda x, y: x & y, conditions)
             joined_table = left_table.join(right_table, join_condition, how=how)
 
         # Unpack suffixes tuple for convenience
@@ -9060,23 +9122,24 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
         exprs = []
         data_columns = []
         column_labels = []
-
-        def left_scol_for(label: Label) -> PySparkColumn:
-            return scol_for(left_table, left_internal.spark_column_name_for(label))
-
-        def right_scol_for(label: Label) -> PySparkColumn:
-            return scol_for(right_table, right_internal.spark_column_name_for(label))
+        data_categories: List[Optional[pd.CategoricalDtype]] = []
 
         for label in left_internal.column_labels:
             col = left_internal.spark_column_name_for(label)
-            scol = left_scol_for(label)
+            if col in decoded_left:
+                scol = decoded_left[col].alias(col)
+                data_categories.append(None)
+            else:
+                scol = scol_for(left_table, col)
+                data_categories.append(left_cats.get(col))
             if label in duplicate_columns:
                 spark_column_name = left_internal.spark_column_name_for(label)
                 if (
                     spark_column_name in left_key_names
                     and (right_prefix + spark_column_name) in right_key_names
                 ):
-                    right_scol = right_scol_for(label)
+                    right_name = right_internal.spark_column_name_for(label)
+                    right_scol = shared_right.get(right_name, scol_for(right_table, right_name))
                     if how == "right":
                         scol = right_scol.alias(col)
                     elif how == "full":
@@ -9092,8 +9155,9 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             column_labels.append(label)
         for label in right_internal.column_labels:
             # recover `right_prefix` here.
-            col = right_internal.spark_column_name_for(label)[len(right_prefix) :]
-            scol = right_scol_for(label).alias(col)
+            right_name = right_internal.spark_column_name_for(label)
+            col = right_name[len(right_prefix) :]
+            scol = scol_for(right_table, right_name).alias(col)
             if label in duplicate_columns:
                 spark_column_name = left_internal.spark_column_name_for(label)
                 if (
@@ -9105,6 +9169,7 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
                     col = col + right_suffix
                     scol = scol.alias(col)
                     label = tuple([str(label[0]) + right_suffix] + list(label[1:]))
+            data_categories.append(right_cats.get(right_name))
             exprs.append(scol)
             data_columns.append(col)
             column_labels.append(label)
@@ -9145,6 +9210,16 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
 
         selected_columns = joined_table.select(*exprs)
 
+        # Use the joined schema for names and nullability, retaining the dtype of coded columns.
+        data_fields = None
+        if any(dtype is not None for dtype in data_categories):
+            data_fields = [
+                InternalField(dtype, field)
+                if dtype is not None
+                else InternalField.from_struct_field(field)
+                for dtype, field in zip(data_categories, selected_columns.schema.fields)
+            ]
+
         internal = InternalFrame(
             spark_frame=selected_columns,
             index_spark_columns=[
@@ -9152,6 +9227,7 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             ],
             index_names=index_names,
             column_labels=column_labels,
+            data_fields=data_fields,
             data_spark_columns=[scol_for(selected_columns, col) for col in data_columns],
         )
         return DataFrame(internal)
