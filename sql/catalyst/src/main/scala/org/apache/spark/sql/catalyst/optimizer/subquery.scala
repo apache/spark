@@ -1429,13 +1429,11 @@ object PullupCorrelatedPredicates extends Rule[LogicalPlan] with PredicateHelper
         // Rewrite the filter without the correlated predicates if any.
         correlated match {
           case Nil => f
-          case xs if local.nonEmpty =>
-            val newFilter = Filter(local.reduce(And), child)
-            predicateMap += newFilter -> xs
-            newFilter
           case xs =>
-            predicateMap += child -> xs
-            child
+            val input = if (local.nonEmpty) Filter(local.reduce(And), child) else child
+            val (project, predicates) = DecorrelateInnerQuery.projectCastKeys(input, xs)
+            predicateMap += project -> predicates
+            project
         }
       case (_, p @ Project(expressions, child)) =>
         val referencesToAdd = missingReferences(p)

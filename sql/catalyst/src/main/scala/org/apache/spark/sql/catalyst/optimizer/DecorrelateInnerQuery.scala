@@ -25,7 +25,7 @@ import org.apache.spark.sql.catalyst.expressions.SubExprUtils._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.trees.TreePattern.OUTER_REFERENCE
-import org.apache.spark.sql.catalyst.util.TypeUtils
+import org.apache.spark.sql.catalyst.util.{TypeUtils, UnsafeRowUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DecimalType, IntegralType}
@@ -98,7 +98,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
   /**
    * Check if an expression can be pulled up over an [[Aggregate]] without changing the
    * semantics of the plan. The expression must be an equality predicate that guarantees
-   * one-to-one mapping between inner and outer attributes.
+   * one grouping key per outer row, projecting the cast result when necessary.
    * For example:
    *   (a = outer(c)) -> true
    *   (a > outer(c)) -> false
@@ -111,7 +111,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
 
     def isSupported(e: Expression): Boolean = e match {
       case _: Attribute => true
-      // Allow Cast expressions that guarantee 1:1 mapping.
+      // An up-cast may need its own grouping key. See projectCastKeys.
       case Cast(a: Attribute, dataType, _, evalMode) =>
         Cast.canUpCast(a.dataType, dataType) || (a.dataType match {
           // A cast from a scale-0 decimal to an integral type is exact or fails (ANSI), or
@@ -132,6 +132,39 @@ object DecorrelateInnerQuery extends PredicateHelper {
       case Equality(a, b) if isSupported(b) => !containsAttribute(a)
       case o => !containsAttribute(o)
     }
+  }
+
+  // The map key check conservatively covers casts that can merge keys. Also check the
+  // input collation: a cast to a binary collation can separate equivalent strings.
+  private def needsCastKey(e: Expression): Boolean = e match {
+    case Cast(a: Attribute, to, _, _) =>
+      Cast.canUpCast(a.dataType, to) && (Cast.mapKeyCastMayMergeKeys(a.dataType, to) ||
+        !UnsafeRowUtils.isBinaryStable(a.dataType))
+    case _ => false
+  }
+
+  /**
+   * The references of pulled-up predicates become grouping or partition keys. Even an up-cast
+   * can merge distinct keys (BIGINT to DOUBLE) or distinguish values that group together
+   * (signed zeros cast to STRING). In these cases carry the cast result through the plan
+   * instead of its input. This avoids a domain join and leaves the original column available
+   * for other expressions, including an explicit GROUP BY on that column.
+   */
+  private[optimizer] def projectCastKeys(
+      plan: LogicalPlan,
+      predicates: Seq[Expression]): (LogicalPlan, Seq[Expression]) = {
+    val aliases = ArrayBuffer.empty[Alias]
+    val rewritten = predicates.map {
+      case e @ Equality(_, _) => e.mapChildren {
+        case c if needsCastKey(c) =>
+          val alias = Alias(c, "cast_key")()
+          aliases += alias
+          alias.toAttribute
+        case other => other
+      }
+      case other => other
+    }
+    if (aliases.isEmpty) (plan, predicates) else (Project(plan.output ++ aliases, plan), rewritten)
   }
 
   /**
@@ -650,8 +683,8 @@ object DecorrelateInnerQuery extends PredicateHelper {
                 case conditions => Filter(conditions.reduce(And), newChild)
               }
               // Equality predicates are used as join conditions with the outer query.
-              val newJoinCond = joinCond ++ equalityCond
-              (newFilter, newJoinCond, newOuterReferenceMap)
+              val (project, keys) = projectCastKeys(newFilter, equalityCond)
+              (project, joinCond ++ keys, newOuterReferenceMap)
             } else {
               // Results of this sub-tree is not aggregated, so all correlated predicates
               // can be directly used as outer query join conditions.
@@ -1020,7 +1053,11 @@ object DecorrelateInnerQuery extends PredicateHelper {
                   else collectEquivalentOuterReferences(correlated)
                 var (equalityCond, predicates) =
                   if (underSetOp) (Seq.empty[Expression], correlated)
-                  else correlated.partition(canPullUpOverAgg)
+                  // A cast key projected above the join would be unavailable in its ON
+                  // condition. Keep the predicate in the join and use the outer domain.
+                  else correlated.partition { p =>
+                    canPullUpOverAgg(p) && !p.children.exists(needsCastKey)
+                  }
                 // Fully preserve the join predicate for non-inner joins.
                 if (!isInnerJoin) {
                   predicates = correlated
