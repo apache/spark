@@ -642,4 +642,31 @@ class PlanMergingSuite extends SharedSparkSession
       checkAnswer(df, Row("-0.0", "0.0") :: Nil)
     }
   }
+
+  test("SPARK-63325: copies of a scalar subquery can end up in different merged plans") {
+    Seq(false, true).foreach { enableAQE =>
+      withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> enableAQE.toString,
+        SQLConf.SUBQUERY_REUSE_ENABLED.key -> "true",
+        SQLConf.MERGE_SUBPLANS_FILTER_PROPAGATION_ENABLED.key -> "true",
+        SQLConf.MERGE_SUBPLANS_SYMMETRIC_FILTER_PROPAGATION_ENABLED.key -> "false") {
+        // The unfiltered sum lets the pushed-down copy of upperSum merge with lowerSum.
+        // Reading its third field from the projection's other merged plan gives 4 instead of 7.
+        val df = sql(
+          """
+            |SELECT * FROM (
+            |  SELECT id,
+            |    (SELECT sum(id) FROM range(1, 5) WHERE id <= 2) AS lowerSum,
+            |    (SELECT sum(id) FROM range(1, 5) WHERE id > 2) AS upperSum,
+            |    (SELECT count(*) FROM range(1, 5) WHERE id > 2) AS upperCount,
+            |    (SELECT max(id) FROM range(1, 5) WHERE id > 2) AS upperMax,
+            |    (SELECT sum(id) FROM range(1, 5)) AS total
+            |  FROM range(3, 8, 2))
+            |WHERE id < upperSum
+          """.stripMargin)
+
+        checkAnswer(df, Seq(Row(3L, 3L, 7L, 2L, 4L, 10L), Row(5L, 3L, 7L, 2L, 4L, 10L)))
+      }
+    }
+  }
 }
