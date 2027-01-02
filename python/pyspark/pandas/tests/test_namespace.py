@@ -628,6 +628,18 @@ class NamespaceTestsMixin:
         psser = ps.from_pandas(pser)
         self.assert_eq(pd.to_numeric(pser), ps.to_numeric(psser))
 
+    def test_to_numeric_coerce_arrays(self):
+        # SPARK-63314
+        pser = pd.Series(["a1", "b", None], index=[3, 5, 8], name="matches")
+        psser = ps.from_pandas(pser)
+        for ansi in [True, False]:
+            with self.subTest(ansi=ansi), self.sql_conf({"spark.sql.ansi.enabled": ansi}):
+                self.assert_eq(
+                    pd.to_numeric(pser.str.findall("a"), errors="coerce"),
+                    ps.to_numeric(psser.str.findall("a"), errors="coerce"),
+                    almost=True,
+                )
+
     def test_json_normalize(self):
         # Basic test case with a simple JSON structure
         data = [
