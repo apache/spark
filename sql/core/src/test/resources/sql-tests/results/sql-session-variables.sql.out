@@ -2494,7 +2494,7 @@ struct<>
 -- !query
 SELECT var1.a, var1.a IS NULL, coalesce(var1.a, -1), var1.b.c, var1.b.c IS NULL
 -- !query schema
-struct<a:int,(variablereference(system.session.var1=[1,0,1800000010,1,0]).a IS NULL):boolean,coalesce(variablereference(system.session.var1=[1,0,1800000010,1,0]).a, -1):int,c:int,(variablereference(system.session.var1=[1,0,1800000010,1,0]).b.c IS NULL):boolean>
+struct<a:int,(variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).a IS NULL):boolean,coalesce(variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).a, -1):int,c:int,(variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT), 'b', NAMED_STRUCT('c', CAST(NULL AS INT)))).b.c IS NULL):boolean>
 -- !query output
 NULL	true	-1	NULL	true
 
@@ -2534,7 +2534,7 @@ struct<>
 -- !query
 SELECT var1.a IS NULL
 -- !query schema
-struct<(variablereference(system.session.var1=[1,0]).a IS NULL):boolean>
+struct<(variablereference(system.session.var1=NAMED_STRUCT('a', CAST(NULL AS INT))).a IS NULL):boolean>
 -- !query output
 true
 
