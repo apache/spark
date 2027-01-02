@@ -1658,6 +1658,10 @@ private[history] class FsHistoryProvider(conf: SparkConf, clock: Clock)
         override def onSwitchToDiskStoreSuccess(): Unit = {
           logInfo(log"Completely switched to diskStore for app" +
             log" ${MDC(APP_ID, appId)} / ${MDC(LogKeys.APP_ATTEMPT_ID, attempt.info.attemptId)}.")
+          diskStore match {
+            case db: RocksDB => db.flush()
+            case _ =>
+          }
           diskStore.close()
           val newStorePath = lease.commit(appId, attempt.info.attemptId)
           hybridStore.setDiskStore(KVUtils.open(newStorePath, metadata, conf, live = false))

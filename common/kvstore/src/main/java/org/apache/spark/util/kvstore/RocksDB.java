@@ -328,6 +328,15 @@ public class RocksDB implements KVStore {
     return idx.getCount(idx.end(null, indexedValue));
   }
 
+  /** Flushes pending data before a close and reopen, avoiding WAL replay at the new path. */
+  public void flush() throws RocksDBException {
+    synchronized (this._db) {
+      try (FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
+        db().flush(options);
+      }
+    }
+  }
+
   @Override
   public void close() throws IOException {
     synchronized (this._db) {
