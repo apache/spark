@@ -171,6 +171,19 @@ object DecorrelateInnerQuery extends PredicateHelper {
   }
 
   /**
+   * Under LIMIT or OFFSET, the pulled-up predicates that reference inner attributes are
+   * equalities, including those introduced by domain joins. Partition by their inner sides.
+   * For example, x = lower(outer(a)) requires partitioning by x even though x cannot replace
+   * outer(a). Keep casts on the inner side since distinct values may cast to the same key.
+   */
+  private def limitPartitionKeys(joinCond: Seq[Expression]): Seq[Expression] = {
+    joinCond.collect {
+      case Equality(left, _) if left.references.nonEmpty => left
+      case Equality(_, right) if right.references.nonEmpty => right
+    }.distinct
+  }
+
+  /**
    * Replace all outer references using the expressions in the given outer reference map.
    */
   private def replaceOuterReference[E <: Expression](
@@ -688,17 +701,13 @@ object DecorrelateInnerQuery extends PredicateHelper {
             // Limit and Offset situation are handled by limit branch as offset is the child
             // of limit in that case. This branch is for the case where there's no limit operator
             // above offset.
-            val (child, ordering) = input match {
-              case Sort(order, _, child, _) => (child, order)
-              case _ => (input, Seq())
+            val ordering = input match {
+              case Sort(order, _, _, _) => order
+              case _ => Seq()
             }
             val (newChild, joinCond, outerReferenceMap) =
               decorrelate(input, parentOuterReferences, aggregated = true, underSetOp)
-            val collectedChildOuterReferences = collectOuterReferencesInPlanTree(child)
-            // Add outer references to the PARTITION BY clause
-            val partitionFields = collectedChildOuterReferences
-              .filter(outerReferenceMap.contains(_))
-              .map(outerReferenceMap(_)).toSeq
+            val partitionFields = limitPartitionKeys(joinCond)
             if (partitionFields.isEmpty) {
               // Underlying subquery has no predicates connecting inner and outer query.
               // In this case, offset can be computed over the inner query directly.
@@ -742,11 +751,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
             }
             val (newChild, joinCond, outerReferenceMap) =
               decorrelate(child, parentOuterReferences, aggregated = true, underSetOp)
-            val collectedChildOuterReferences = collectOuterReferencesInPlanTree(child)
-            // Add outer references to the PARTITION BY clause
-            val partitionFields = collectedChildOuterReferences
-              .filter(outerReferenceMap.contains(_))
-              .map(outerReferenceMap(_)).toSeq
+            val partitionFields = limitPartitionKeys(joinCond)
             if (partitionFields.isEmpty) {
               // Underlying subquery has no predicates connecting inner and outer query.
               // In this case, limit can be computed over the inner query directly.
