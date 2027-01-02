@@ -73,6 +73,18 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   A rewrite that adds, removes or replaces a stateful operator must start from a new checkpoint
   location. (See [SPARK-62617](https://issues.apache.org/jira/browse/SPARK-62617) for more details.)
 
+- Since Spark 5.0, a streaming query in Append output mode fails when it starts if it groups by
+  `GROUPING SETS`, `ROLLUP` or `CUBE` and one of the grouping sets does not contain the event time
+  column with the watermark, for example `GROUP BY ROLLUP(window(time, '10 minutes'), city)`.
+  Earlier, such a query ran, but it never wrote the groups of these sets, such as the grand total,
+  and gave no error. A query that restarts from an existing checkpoint fails too, and so does a
+  query that removes the groups of these sets itself, for example with `HAVING window IS NOT NULL`.
+  To get these groups, use Update or Complete output mode. If you do not need them, keep the event
+  time column in each set, for example `GROUP BY window(time, '10 minutes'), ROLLUP(city)`. If a
+  session sets `spark.sql.streaming.unsupportedOperationCheck` to `false`, which turns off all
+  streaming unsupported-operation checks, the query runs as before. (See
+  [SPARK-63558](https://issues.apache.org/jira/browse/SPARK-63558) for more details.)
+
 ## Upgrading from Structured Streaming 4.4 to 4.5
 
 - Since Spark 4.5, in a new streaming query, a streaming union no longer merges two of its inputs

@@ -25,7 +25,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{ANALYSIS_ERROR, MESSAGE, QUERY_PLAN}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.ExtendedAnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, CurrentDate, CurrentTimestampLike, EqualTo, Expression, GroupingSets, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, WindowExpression}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, CurrentDate, CurrentTimestampLike, EqualTo, Expression, Literal, LocalTimestamp, LocalTimestampNanos, MonotonicallyIncreasingID, NamedExpression, SessionWindow, WindowExpression}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans._
@@ -564,6 +564,32 @@ object UnsupportedOperationChecker extends Logging {
     }
   }
 
+  /**
+   * Whether the aggregate has grouping sets and groups by a column with a watermark, but at least
+   * one of the sets does not contain such a column. The analyzer has replaced GROUPING SETS,
+   * ROLLUP and CUBE by an [[Expand]] with one projection for each set, in which the grouping
+   * columns that are not in the set are NULL literals. The watermark never passes a NULL.
+   */
+  private def hasGroupingSetWithoutWatermark(aggregate: Aggregate): Boolean = {
+    aggregate.child match {
+      case expand: Expand =>
+        val groupingAttributes = AttributeSet(aggregate.groupingExpressions)
+        val watermarkOrdinals = expand.output.zipWithIndex.collect {
+          case (a, i) if groupingAttributes.contains(a) &&
+              a.metadata.contains(EventTimeWatermark.delayKey) => i
+        }
+        watermarkOrdinals.nonEmpty && expand.projections.exists { projection =>
+          watermarkOrdinals.forall { i =>
+            projection(i) match {
+              case Literal(null, _) => true
+              case _ => false
+            }
+          }
+        }
+      case _ => false
+    }
+  }
+
   def checkForStreaming(plan: LogicalPlan, outputMode: OutputMode): Unit = {
     if (!plan.isStreaming) {
       throwError(
@@ -644,6 +670,13 @@ object UnsupportedOperationChecker extends Logging {
         if (watermarkAttributes.isEmpty) {
           throw QueryCompilationErrors.unsupportedOutputModeForStreamingOperationError(
             outputMode, "streaming aggregations without watermark")
+        }
+
+        // With GROUPING SETS, ROLLUP or CUBE, this also holds for each grouping set on its own.
+        if (aggregates.exists(hasGroupingSetWithoutWatermark)) {
+          throw QueryCompilationErrors.unsupportedOutputModeForStreamingOperationError(
+            outputMode, "streaming aggregations with a grouping set that does not contain the " +
+              "event time column with the watermark")
         }
 
       case InternalOutputModes.Update if aggregates.nonEmpty =>
@@ -728,21 +761,15 @@ object UnsupportedOperationChecker extends Logging {
       // Operations that cannot exists anywhere in a streaming plan
       subPlan match {
 
-        case Aggregate(groupingExpressions, aggregateExpressions, child, _) =>
+        case Aggregate(_, aggregateExpressions, child, _) =>
           val distinctAggExprs = aggregateExpressions.flatMap { expr =>
             expr.collect { case ae: AggregateExpression if ae.isDistinct => ae }
           }
-          val haveGroupingSets = groupingExpressions.exists(_.isInstanceOf[GroupingSets])
 
           throwErrorIf(
             child.isStreaming && distinctAggExprs.nonEmpty,
             "Distinct aggregations are not supported on streaming DataFrames/Datasets. Consider " +
               "using approx_count_distinct() instead.")
-
-          throwErrorIf(
-            child.isStreaming && haveGroupingSets,
-            "Grouping Sets is not supported on streaming DataFrames/Datasets"
-          )
 
         case _: Command =>
           throwError("Commands like CreateTable*, AlterTable*, Show* are not supported with " +
