@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.plans.{AsOfJoinDirection, Cross, Inner, Lef
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.errors.DataTypeErrorsBase
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.metricview.logical.ResolvedMetricView
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
@@ -1080,6 +1081,108 @@ class AnalysisErrorSuite extends AnalysisTest with DataTypeErrorsBase {
       LocalRelation(a))
     assertAnalysisError(plan3,
                         "Accessing outer query column is not allowed in" :: Nil)
+  }
+
+  gridTest("SPARK-63011: metric-view wrappers preserve correlation validation context")(
+    for {
+      decorrelate <- Seq(false, true)
+      predicate <- Seq("=", ">")
+      aggregated <- Seq(false, true)
+      wrapped <- Seq(false, true)
+    } yield (decorrelate, predicate, aggregated, wrapped)) {
+    case (decorrelate, predicate, aggregated, wrapped) =>
+      withSQLConf(
+        SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> decorrelate.toString,
+        SQLConf.DECORRELATE_EXISTS_IN_SUBQUERY_LEGACY_INCORRECT_COUNT_HANDLING_ENABLED.key ->
+          "false") {
+        val a = $"a".int
+        val b = $"b".int
+        val condition = if (predicate == "=") {
+          EqualTo(b, OuterReference(a))
+        } else {
+          GreaterThan(b, OuterReference(a))
+        }
+        val child = Project(Seq(b), Filter(condition, LocalRelation(b)))
+        val view = if (wrapped) ResolvedMetricView(Seq("mv"), child) else child
+        val plan = if (aggregated) {
+          Aggregate(Nil, Seq(Count(Literal(1)).toAggregateExpression().as("n")), view)
+        } else {
+          view
+        }
+        val subquery = Exists(plan, Seq(a))
+        val outer = Filter(subquery, LocalRelation(a))
+        if (aggregated && predicate == ">" && !decorrelate) {
+          val error = intercept[AnalysisException] {
+            ValidateSubqueryExpression(outer, subquery)
+          }
+          assert(error.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
+            "CORRELATED_COLUMN_IS_NOT_ALLOWED_IN_PREDICATE")
+        } else {
+          ValidateSubqueryExpression(outer, subquery)
+        }
+      }
+  }
+
+  gridTest("SPARK-63011: metric-view wrappers retain unsupported correlation restrictions")(
+    Seq("forbidding ancestor", "unsupported child", "mixed aggregate refs",
+      "invalid aggregate ref", "filter wrapper", "aggregate wrapper")) { scenario =>
+    withSQLConf(
+      SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+      SQLConf.DECORRELATE_EXISTS_IN_SUBQUERY_LEGACY_INCORRECT_COUNT_HANDLING_ENABLED.key ->
+        "false") {
+      val a = $"a".int
+      val b = $"b".int
+      val child = Filter(EqualTo(b, OuterReference(a)), LocalRelation(b))
+      val projection = Project(Seq(b), child)
+      val mixed = Max(Add(b, OuterReference(a))).toAggregateExpression()
+      val (plan, condition) = scenario match {
+        case "forbidding ancestor" =>
+          Sample(0.0, 0.5, false, 1L, ResolvedMetricView(Seq("mv"), projection)) ->
+            "ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED"
+        case "unsupported child" =>
+          ResolvedMetricView(Seq("mv"),
+            Project(Seq(b), Sample(0.0, 0.5, false, 1L, child))) ->
+            "ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED"
+        case "mixed aggregate refs" =>
+          val aggregate = Aggregate(Nil, Seq(mixed.as("m")), LocalRelation(b))
+          ResolvedMetricView(Seq("mv"), Project(aggregate.output, aggregate)) ->
+            "AGGREGATE_FUNCTION_MIXED_OUTER_LOCAL_REFERENCES"
+        case "invalid aggregate ref" =>
+          val aggregate = Aggregate(Nil, Seq(OuterReference(a).as("a")), LocalRelation(b))
+          ResolvedMetricView(Seq("mv"), Project(aggregate.output, aggregate)) ->
+            "CORRELATED_REFERENCE"
+        case "filter wrapper" =>
+          ResolvedMetricView(Seq("mv"), child) ->
+            "ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED"
+        case "aggregate wrapper" =>
+          ResolvedMetricView(Seq("mv"), Aggregate(Seq(b), Seq(b), child)) ->
+            "ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED"
+      }
+      val subquery = Exists(plan, Seq(a))
+      val error = intercept[AnalysisException] {
+        ValidateSubqueryExpression(Filter(subquery, LocalRelation(a)), subquery)
+      }
+      assert(error.getCondition == s"UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY.$condition")
+    }
+  }
+
+  gridTest("SPARK-63011: metric-view definition projections cannot capture outer columns")(
+    Seq(false, true)) { decorrelate =>
+    withSQLConf(
+      SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> decorrelate.toString,
+      SQLConf.DECORRELATE_EXISTS_IN_SUBQUERY_LEGACY_INCORRECT_COUNT_HANDLING_ENABLED.key ->
+        "false") {
+      val a = $"a".int
+      val b = $"b".int
+      val projection = Project(Seq(b, OuterReference(a).as("dim")),
+        Filter(EqualTo(b, OuterReference(a)), LocalRelation(b)))
+      val subquery = Exists(ResolvedMetricView(Seq("mv"), projection), Seq(a))
+      val error = intercept[AnalysisException] {
+        ValidateSubqueryExpression(Filter(subquery, LocalRelation(a)), subquery)
+      }
+      assert(error.getCondition == "UNSUPPORTED_SUBQUERY_EXPRESSION_CATEGORY." +
+        "ACCESSING_OUTER_QUERY_COLUMN_IS_NOT_ALLOWED")
+    }
   }
 
   test("Error on filter condition containing aggregate expressions") {
