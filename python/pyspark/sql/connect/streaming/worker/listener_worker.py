@@ -37,6 +37,7 @@ from pyspark.sql.streaming.listener import (
     QueryProgressEvent,
     QueryStartedEvent,
     QueryTerminatedEvent,
+    QueryTriggerStartEvent,
 )
 from pyspark.util import handle_worker_exception
 from pyspark.worker_util import check_python_version, get_sock_file_to_executor
@@ -88,6 +89,8 @@ def main(infile: IO, outfile: IO) -> None:
             listener.onQueryIdle(QueryIdleEvent.fromJson(listener_event))
         elif listener_event_type == 3:
             listener.onQueryTerminated(QueryTerminatedEvent.fromJson(listener_event))
+        elif listener_event_type == 4:
+            listener.onQueryTriggerStart(QueryTriggerStartEvent.fromJson(listener_event))
 
     while True:
         event = utf8_deserializer.loads(infile)

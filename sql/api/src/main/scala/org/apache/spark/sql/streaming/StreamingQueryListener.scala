@@ -24,7 +24,7 @@ import scala.jdk.CollectionConverters._
 import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
 import com.fasterxml.jackson.databind.node.TreeTraversingParser
 import com.fasterxml.jackson.module.scala.{ClassTagExtensions, DefaultScalaModule}
-import org.json4s.{JArray, JObject, JString}
+import org.json4s.{JArray, JInt, JObject, JString}
 import org.json4s.JsonAST.JValue
 import org.json4s.JsonDSL.{jobject2assoc, pair2Assoc}
 import org.json4s.jackson.JsonMethods.{compact, render}
@@ -54,6 +54,26 @@ abstract class StreamingQueryListener extends Serializable {
    * @since 2.0.0
    */
   def onQueryStarted(event: QueryStartedEvent): Unit
+
+  /**
+   * Called when a trigger has found work to do and is about to execute a micro-batch. The event
+   * is only posted for queries started with `spark.sql.streaming.triggerStartEvent.enabled` set
+   * to true.
+   *
+   * Exactly one `QueryTriggerStartEvent` is posted for every micro-batch that gets executed, and
+   * it is posted before the `QueryProgressEvent` of the same batch. The two events can be
+   * correlated with `batchId`. Triggers that do not execute a batch (e.g. there is no new data)
+   * do not post this event; see `onQueryIdle` for those. A batch that fails does not post a
+   * `QueryProgressEvent`, in which case this event is followed by `onQueryTerminated`.
+   *
+   * @note
+   *   This method is asynchronous, so the batch may already be running, or even have completed,
+   *   by the time the event is handled. It reports that a batch has started; it cannot be used to
+   *   hold a batch back. This event is not posted for queries running in continuous processing
+   *   mode, which do not execute micro-batches.
+   * @since 4.5.0
+   */
+  def onQueryTriggerStart(event: QueryTriggerStartEvent): Unit = {}
 
   /**
    * Called when there is some status update (ingestion rate updated, etc.)
@@ -93,6 +113,8 @@ private[spark] trait PythonStreamingQueryListener {
   def onQueryIdle(event: QueryIdleEvent): Unit
 
   def onQueryTerminated(event: QueryTerminatedEvent): Unit
+
+  def onQueryTriggerStart(event: QueryTriggerStartEvent): Unit
 }
 
 private[spark] class PythonStreamingQueryListenerWrapper(listener: PythonStreamingQueryListener)
@@ -106,6 +128,9 @@ private[spark] class PythonStreamingQueryListenerWrapper(listener: PythonStreami
   override def onQueryIdle(event: QueryIdleEvent): Unit = listener.onQueryIdle(event)
 
   def onQueryTerminated(event: QueryTerminatedEvent): Unit = listener.onQueryTerminated(event)
+
+  override def onQueryTriggerStart(event: QueryTriggerStartEvent): Unit =
+    listener.onQueryTriggerStart(event)
 }
 
 /**
@@ -125,6 +150,11 @@ object StreamingQueryListener extends Serializable {
     private val tree = mapper.readTree(json)
     def getString(name: String): String = tree.get(name).asText()
     def getUUID(name: String): UUID = UUID.fromString(getString(name))
+    def getLong(name: String): Long = tree.get(name).asLong()
+    def getStringOrNull(name: String): String = {
+      val node = tree.get(name)
+      if (node == null || node.isNull) null else node.asText()
+    }
     def getStringArray(name: String): List[String] = {
       val node = tree.get(name)
       if (node.isArray()) {
@@ -305,6 +335,58 @@ object StreamingQueryListener extends Serializable {
         parser.getUUID("runId"),
         Option(parser.getString("exception")),
         Option(parser.getString("errorClassOnException")))
+    }
+  }
+
+  /**
+   * Event representing that a trigger of a query is about to execute a micro-batch.
+   *
+   * @param id
+   *   A unique query id that persists across restarts. See `StreamingQuery.id()`.
+   * @param runId
+   *   A query id that is unique for every start/restart. See `StreamingQuery.runId()`.
+   * @param name
+   *   User-specified name of the query, null if not specified.
+   * @param batchId
+   *   The id of the micro-batch that is about to be executed. It matches
+   *   `StreamingQueryProgress.batchId` in the `QueryProgressEvent` posted when the batch
+   *   completes.
+   * @param timestamp
+   *   The timestamp when the trigger started. It matches `StreamingQueryProgress.timestamp` in
+   *   the `QueryProgressEvent` posted when the batch completes.
+   * @since 4.5.0
+   */
+  @Evolving
+  class QueryTriggerStartEvent private[sql] (
+      val id: UUID,
+      val runId: UUID,
+      val name: String,
+      val batchId: Long,
+      val timestamp: String)
+      extends Event
+      with Serializable {
+
+    def json: String = compact(render(jsonValue))
+
+    private def jsonValue: JValue = {
+      ("id" -> JString(id.toString)) ~
+        ("runId" -> JString(runId.toString)) ~
+        ("name" -> JString(name)) ~
+        ("batchId" -> JInt(batchId)) ~
+        ("timestamp" -> JString(timestamp))
+    }
+  }
+
+  private[spark] object QueryTriggerStartEvent {
+
+    private[spark] def fromJson(json: String): QueryTriggerStartEvent = {
+      val parser = EventParser(json)
+      new QueryTriggerStartEvent(
+        parser.getUUID("id"),
+        parser.getUUID("runId"),
+        parser.getStringOrNull("name"),
+        parser.getLong("batchId"),
+        parser.getString("timestamp"))
     }
   }
 }

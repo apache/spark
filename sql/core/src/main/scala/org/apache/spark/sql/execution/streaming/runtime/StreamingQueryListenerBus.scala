@@ -142,6 +142,10 @@ class StreamingQueryListenerBus(sparkListenerBus: Option[LiveListenerBus])
         if (shouldReport(queryTerminated.runId)) {
           listener.onQueryTerminated(queryTerminated)
         }
+      case queryTriggerStart: QueryTriggerStartEvent =>
+        if (shouldReport(queryTriggerStart.runId)) {
+          listener.onQueryTriggerStart(queryTriggerStart)
+        }
       case _ =>
     }
   }

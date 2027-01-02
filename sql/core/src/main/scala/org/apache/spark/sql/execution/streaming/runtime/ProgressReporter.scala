@@ -43,7 +43,7 @@ import org.apache.spark.sql.execution.streaming.checkpointing.OffsetSeqMetadataB
 import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeWatermarkExec, StateStoreWriter}
 import org.apache.spark.sql.execution.streaming.state.StateStoreCoordinatorRef
 import org.apache.spark.sql.streaming._
-import org.apache.spark.sql.streaming.StreamingQueryListener.{QueryIdleEvent, QueryProgressEvent}
+import org.apache.spark.sql.streaming.StreamingQueryListener.{QueryIdleEvent, QueryProgressEvent, QueryTriggerStartEvent}
 import org.apache.spark.util.{Clock, Utils}
 
 /**
@@ -68,6 +68,9 @@ class ProgressReporter(
 
   val noDataProgressEventInterval: Long =
     sparkSession.sessionState.conf.streamingNoDataProgressEventInterval
+
+  val triggerStartEventEnabled: Boolean =
+    sparkSession.sessionState.conf.streamingTriggerStartEventEnabled
 
   val coordinatorReportSnapshotUploadLag: Boolean =
     sparkSession.sessionState.conf.stateStoreCoordinatorReportSnapshotUploadLag
@@ -124,6 +127,24 @@ class ProgressReporter(
       }
 
       lastNoExecutionProgressEventTime = now
+    }
+  }
+
+  /**
+   * Posts the event saying that the trigger is about to execute the given batch, if the event
+   * is enabled. This is not throttled: it is called once per executed batch, the same as
+   * `updateProgress`.
+   */
+  def reportTriggerStart(
+      id: UUID,
+      runId: UUID,
+      name: String,
+      batchId: Long,
+      currentTriggerStartTimestamp: Long): Unit = {
+    if (triggerStartEventEnabled) {
+      postEvent(
+        new QueryTriggerStartEvent(
+          id, runId, name, batchId, formatTimestamp(currentTriggerStartTimestamp)))
     }
   }
 
@@ -229,6 +250,15 @@ abstract class ProgressContext(
     currentTriggerEndOffsets = null
     currentTriggerLatestOffsets = null
     currentDurationsMs.clear()
+  }
+
+  /**
+   * Reports that the current trigger is about to execute the batch `batchId`. Call this once
+   * per executed batch, after the batch is constructed and before it runs, so that every
+   * progress update posted by `finishTrigger` is preceded by exactly one of these.
+   */
+  def reportTriggerStart(batchId: Long): Unit = {
+    progressReporter.reportTriggerStart(id, runId, name, batchId, currentTriggerStartTimestamp)
   }
 
   /**
