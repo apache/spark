@@ -54,6 +54,7 @@ import org.apache.spark.sql.classic.TypedAggUtils.withInputType
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.aggregate.TypedAggregateExpression
+import org.apache.spark.sql.execution.analysis.DetectAmbiguousSelfJoin
 import org.apache.spark.sql.execution.arrow.{ArrowBatchStreamWriter, ArrowConverters}
 import org.apache.spark.sql.execution.command._
 import org.apache.spark.sql.execution.datasources.LogicalRelationWithTable
@@ -1527,7 +1528,11 @@ class Dataset[T] private[sql](
   /** @inheritdoc */
   @scala.annotation.varargs
   def drop(col: Column, cols: Column*): DataFrame = withPlan {
-    DataFrameDropColumns((col +: cols).map(_.expr), logicalPlan)
+    val dropList = (col +: cols).map(_.expr).flatMap {
+      case a: AttributeReference => DetectAmbiguousSelfJoin.resolveColumnReference(a, logicalPlan)
+      case e => Some(e)
+    }
+    DataFrameDropColumns(dropList, logicalPlan)
   }
 
   /** @inheritdoc */

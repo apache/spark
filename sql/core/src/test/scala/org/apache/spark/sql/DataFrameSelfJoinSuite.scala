@@ -22,7 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Ascending, AttributeRef
 import org.apache.spark.sql.catalyst.plans.logical.{Expand, Generate, Join, ScriptInputOutputSchema, ScriptTransformation, Window => WindowPlan}
 import org.apache.spark.sql.classic.{Dataset => DatasetImpl}
 import org.apache.spark.sql.expressions.Window
-import org.apache.spark.sql.functions.{col, count, explode, sum, year}
+import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.test.SQLTestData.TestData
@@ -562,6 +562,325 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
           .join(df.alias("df1"), usingColumns = Seq("id"))
           .join(df.alias("df2"), joinExprs = $"df1.id" === $"df2.id", joinType = "left")
           .count() == 1)
+    }
+  }
+
+  private def withOrdersAndTotals(f: (DataFrame, DataFrame) => Unit): Unit = {
+    val orders = Seq((1, 10), (2, 20), (3, 5)).toDF("id", "amount")
+    // The third order has no total, so the "id" columns differ in the result of an outer join.
+    f(orders, orders.where($"amount" > 9).groupBy("id").agg(sum("amount").as("total")))
+  }
+
+  test("SPARK-63331: drop the column of the Dataset it was taken from after a self-join") {
+    withOrdersAndTotals { (orders, totals) =>
+      val withoutRight = Seq(Row(1, 10, 10), Row(2, 20, 20), Row(3, 5, null))
+      val withoutLeft = Seq(Row(10, 1, 10), Row(20, 2, 20), Row(5, null, null))
+      val joined = orders.join(totals, orders("id") === totals("id"), "left")
+      checkAnswer(joined.drop(totals("id")), withoutRight)
+      checkAnswer(joined.drop(orders("id")), withoutLeft)
+      checkAnswer(joined.drop(orders("id"), totals("id")),
+        Seq(Row(10, 10), Row(20, 20), Row(5, null)))
+      // Other operators above the join, or between the join and the Dataset.
+      checkAnswer(joined.filter($"amount" > 0).drop(totals("id")), withoutRight)
+      checkAnswer(
+        orders.join(totals.filter($"total" > 0), orders("id") === totals("id"), "left")
+          .drop(totals("id")),
+        withoutRight)
+      // Both sides contain `orders`, but only the right side is `orders`.
+      checkAnswer(
+        totals.join(orders, totals("id") === orders("id"), "right").drop(orders("id")),
+        Seq(Row(1, 10, 10), Row(2, 20, 20), Row(null, null, 5)))
+    }
+  }
+
+  test("SPARK-63331: drop a column that was dropped before is a no-op after a self-join") {
+    withOrdersAndTotals { (orders, totals) =>
+      val dropped = orders.join(totals, orders("id") === totals("id"), "left").drop(totals("id"))
+      assert(dropped.drop(totals("id")).columns === Array("id", "amount", "total"))
+
+      // The other copies of the column stay, even if only one of them is left.
+      def dropTwice(df: DataFrame): Array[String] =
+        df.drop(orders("id")).drop(orders("id")).columns
+      val big = orders.where($"amount" > 9)
+      val joined = big.join(totals, big("id") === totals("id"))
+      assert(dropTwice(joined) === Array("amount", "id", "total"))
+      assert(dropTwice(joined.crossJoin(totals)) === Array("amount", "id", "total", "id", "total"))
+      assert(dropTwice(orders.crossJoin(orders)) === Array("amount", "id", "amount"))
+      assert(joined.drop(big("id")).drop(orders("id")).columns === Array("amount", "id", "total"))
+    }
+  }
+
+  test("SPARK-63331: drop a column after joins with other Datasets and a self-join") {
+    withOrdersAndTotals { (orders, totals) =>
+      val names = Seq((1, "a"), (2, "b"), (3, "c")).toDF("order", "name")
+      val joined = orders.join(names, $"id" === $"order").filter($"name" =!= "")
+        .join(totals, orders("id") === totals("id"), "left")
+      checkAnswer(joined.drop(orders("id")).select("amount", "id"),
+        Seq(Row(10, 1), Row(20, 2), Row(5, null)))
+      checkAnswer(joined.drop(totals("id")).select("amount", "id"),
+        Seq(Row(10, 1), Row(20, 2), Row(5, 3)))
+    }
+  }
+
+  test("SPARK-63331: drop a column of a Dataset that is joined more than once") {
+    withOrdersAndTotals { (orders, totals) =>
+      // Both sides are the same Dataset, and the reference keeps its meaning: the left side.
+      assert(orders.crossJoin(orders).drop(orders("id")).columns ===
+        Array("amount", "id", "amount"))
+      // Neither copy of `totals` has the expression ID of the reference.
+      val twice = orders.join(totals, orders("id") === totals("id"), "left").crossJoin(totals)
+      assertAmbiguousSelfJoin(twice.drop(totals("id")))
+      // One copy was dropped before, which does not tell that the reference means the other one.
+      val rest = orders.join(totals, orders("id") === totals("id"), "left").drop(totals("id"))
+        .crossJoin(totals.filter($"total" > 0))
+      assertAmbiguousSelfJoin(rest.drop(totals("id")))
+    }
+  }
+
+  test("SPARK-63331: drop a column after a self-join that outputs only the left side") {
+    withOrdersAndTotals { (orders, totals) =>
+      val big = orders.where($"amount" > 9)
+      Seq("left_semi", "left_anti").foreach { joinType =>
+        // `big` outputs the column of `orders`, and the join does not output the right side.
+        val derived = big.join(orders, big("id") === orders("id"), joinType)
+        assert(derived.drop(orders("id")).columns === Array("amount"))
+        val joined = orders.join(totals, orders("id") === totals("id"), joinType)
+        assert(joined.drop(orders("id")).columns === Array("amount"))
+        assert(joined.drop(totals("id")).columns === Array("id", "amount"))
+        // Only `big` outputs the column of `orders`.
+        val hidden = Seq(1).toDF("x").join(orders, $"x" > 0, joinType).crossJoin(big)
+        assert(hidden.drop(orders("id")).columns === Array("x", "amount"))
+      }
+    }
+  }
+
+  test("SPARK-63331: drop a column after a self-join with USING columns") {
+    withOrdersAndTotals { (orders, totals) =>
+      val joined = orders.join(totals, Seq("id"), "left")
+      assert(joined.drop(orders("id")).columns === Array("amount", "total"))
+      // The join outputs only the key of the left side.
+      assert(joined.drop(totals("id")).columns === Array("id", "amount", "total"))
+    }
+  }
+
+  test("SPARK-63331: drop a column after other operators with two inputs") {
+    withOrdersAndTotals { (orders, totals) =>
+      assert(orders.union(orders).drop(orders("id")).columns === Array("amount"))
+      val big = orders.where($"amount" > 9)
+      assert(big.union(orders).drop(orders("id")).columns === Array("amount"))
+      assert(orders.union(big).drop(big("id")).columns === Array("amount"))
+      assert(big.except(orders).drop(orders("id")).columns === Array("amount"))
+      assert(orders.as("l").crossJoin(orders.as("r")).drop(orders("id")).columns ===
+        Array("amount", "id", "amount"))
+      assert(orders.join(totals.withColumnRenamed("id", "key"), $"id" === $"key", "left")
+        .drop(totals("id")).columns === Array("id", "amount", "key", "total"))
+    }
+  }
+
+  test("SPARK-63331: drop a column after other kinds of self-joins") {
+    withOrdersAndTotals { (orders, totals) =>
+      val joins = Seq[(DataFrame, DataFrame) => DataFrame](
+        (left, right) => left.lateralJoin(right),
+        (left, right) => left.nearestByJoin(right, left("id"), 1, "exact", "distance"),
+        (left, right) => left.asInstanceOf[classic.DataFrame].joinAsOf(
+          right.asInstanceOf[classic.DataFrame], left("id"), right("id"), null: Column, "left",
+          tolerance = null, allowExactMatches = true, direction = "backward"))
+      joins.foreach { join =>
+        val joined = join(orders, totals)
+        assert(joined.drop(totals("id")).columns === Array("id", "amount", "total"))
+        assert(joined.drop(orders("id")).columns === Array("amount", "id", "total"))
+        // Both sides contain `orders`, but only the right side is `orders`.
+        assert(join(totals, orders).drop(orders("id")).columns === Array("id", "total", "amount"))
+      }
+    }
+  }
+
+  test("SPARK-63331: drop a column of a Dataset that refers to an outer query") {
+    val outer = Seq(7).toDF("x")
+    val df = Seq((1, 10)).toDF("id", "amount")
+    // The plan of `inner` is not analyzed before the lateral join.
+    val inner = df.select($"id", $"amount", $"amount" + $"x".outer())
+    checkAnswer(outer.lateralJoin(inner.drop(df("id"))), Row(7, 10, 17))
+  }
+
+  test("SPARK-63331: drop a metadata column of a Dataset") {
+    withTempPath { path =>
+      spark.range(1).write.parquet(path.getCanonicalPath)
+      val df = spark.read.parquet(path.getCanonicalPath)
+      val withMetadata = df.select($"id", $"_metadata")
+      assert(withMetadata.drop(df("_metadata")).columns === Array("id"))
+    }
+  }
+
+  test("SPARK-63331: drop uses the expression ID if the ambiguity check is disabled") {
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "false") {
+      withOrdersAndTotals { (orders, totals) =>
+        val joined = orders.join(totals, orders("id") === totals("id"), "left")
+        checkAnswer(
+          joined.drop(totals("id")),
+          Seq(Row(10, 1, 10), Row(20, 2, 20), Row(5, null, null)))
+      }
+    }
+  }
+
+  private def withOrdersJoinedWithBig(f: (DataFrame, DataFrame, DataFrame) => Unit): Unit = {
+    val orders = Seq((1, 10), (2, 20), (3, 5)).toDF("id", "amount")
+    val big = orders.filter($"amount" > 9)
+    f(orders, big, orders.join(big, orders("id") === big("id"), "left"))
+  }
+
+  test("SPARK-63544: fail ambiguous self join - column ref in window function") {
+    withOrdersJoinedWithBig { (_, big, joined) =>
+      val window = Window.partitionBy(lit(1))
+      assertAmbiguousSelfJoin(joined.select(sum(big("amount")).over(window)))
+      assertAmbiguousSelfJoin(joined.select(sum(big("amount") + 1).over(window) + 1))
+      assertAmbiguousSelfJoin(joined.withColumn("r", rank().over(window.orderBy(big("amount")))))
+      assertAmbiguousSelfJoin(joined.select(count("*").over(Window.partitionBy(big("id")))))
+      // Two window specifications, which the analyzer puts into two nodes.
+      assertAmbiguousSelfJoin(joined.select(
+        count("*").over(window), count("*").over(Window.partitionBy(big("id")))))
+    }
+  }
+
+  test("SPARK-63544: fail ambiguous self join - column ref that neither side outputs as is") {
+    withOrdersJoinedWithBig { (orders, _, _) =>
+      // The right side gets a new `id`, and the left side has none.
+      val joined = orders.select($"amount").join(orders)
+      assertAmbiguousSelfJoin(joined.select(orders("id")))
+      assertAmbiguousSelfJoin(joined.select(sum(orders("id")).over(Window.partitionBy(lit(1)))))
+      assertAmbiguousSelfJoin(joined.select(explode(array(orders("id")))))
+    }
+  }
+
+  test("SPARK-63544: fail ambiguous self join - column ref in generator") {
+    withOrdersJoinedWithBig { (_, big, joined) =>
+      assertAmbiguousSelfJoin(joined.select(explode(array(big("id")))))
+      assertAmbiguousSelfJoin(joined.select(explode_outer(array(big("id"))).as("x")))
+      assertAmbiguousSelfJoin(joined.select(posexplode(array(coalesce(big("id"), lit(0))))))
+    }
+  }
+
+  test("SPARK-63544: fail ambiguous self join - column ref in pivot") {
+    withOrdersJoinedWithBig { (_, big, joined) =>
+      val grouped = joined.groupBy(lit(1).as("g"))
+      assertAmbiguousSelfJoin(joined.groupBy(big("id")).pivot(lit(1), Seq(1)).count())
+      assertAmbiguousSelfJoin(grouped.pivot(big("amount"), Seq(10)).count())
+      assertAmbiguousSelfJoin(grouped.pivot(lit(1), Seq(1)).agg(sum(big("amount"))))
+    }
+  }
+
+  test("SPARK-63544: fail ambiguous self join - column ref of the left side") {
+    withOrdersJoinedWithBig { (orders, _, joined) =>
+      // `big` is made from `orders`, so `orders("id")` can be a column of either side.
+      assertAmbiguousSelfJoin(joined.select(orders("id")))
+      assertAmbiguousSelfJoin(joined.select(count("*").over(Window.partitionBy(orders("id")))))
+      assertAmbiguousSelfJoin(joined.select(explode(array(orders("id")))))
+      assertAmbiguousSelfJoin(joined.groupBy(orders("id")).pivot(lit(1), Seq(1)).count())
+    }
+  }
+
+  test("SPARK-63544: don't fail if the column of a window function, generator or pivot is not " +
+    "ambiguous") {
+    withOrdersJoinedWithBig { (orders, big, _) =>
+      // Not a self-join, but the analyzer copies the metadata of the column to new attributes.
+      val names = Seq((1, "a"), (2, "b"), (3, "a")).toDF("key", "name")
+      val joined = orders.join(names, orders("id") === names("key"))
+      checkAnswer(
+        joined.select(names("name"),
+          sum(orders("amount")).over(Window.partitionBy(names("name")).orderBy(orders("id")))),
+        Row("a", 10) :: Row("a", 15) :: Row("b", 20) :: Nil)
+      checkAnswer(
+        joined.select(explode(array(orders("id"), names("key")))),
+        Seq(1, 1, 2, 2, 3, 3).map(Row(_)))
+      checkAnswer(
+        joined.groupBy(names("name")).pivot(orders("id"), Seq(1, 3)).agg(sum(orders("amount"))),
+        Row("a", 10, 5) :: Row("b", null, null) :: Nil)
+
+      // The join is below a Dataset with a window function, and has no ambiguous column.
+      val ranked = joined.select(orders("id"), rank().over(Window.orderBy(orders("id"))).as("r"))
+      checkAnswer(
+        ranked.select(ranked("id"), sum(ranked("r")).over(Window.partitionBy(ranked("id")))),
+        Row(1, 1) :: Row(2, 2) :: Row(3, 3) :: Nil)
+
+      // The self-join is over, as only one side is left.
+      val semi = orders.join(big, orders("id") === big("id"), "left_semi")
+      checkAnswer(
+        semi.select(sum(orders("amount")).over(Window.partitionBy(orders("id")))),
+        Row(10) :: Row(20) :: Nil)
+
+      // Aliases name the side.
+      val aliased = orders.as("o").join(big.as("b"), $"o.id" === $"b.id", "left")
+      checkAnswer(
+        aliased.select(sum($"b.amount").over(Window.partitionBy(lit(1)))),
+        Seq.fill(3)(Row(30)))
+      checkAnswer(
+        aliased.select(explode_outer(array($"b.id"))),
+        Row(1) :: Row(2) :: Row(null) :: Nil)
+    }
+  }
+
+  test("SPARK-63544: don't fail if the other copy of the column was dropped") {
+    withOrdersJoinedWithBig { (orders, big, joined) =>
+      val left = joined.drop(big("id"))
+      checkAnswer(
+        left.select(orders("id"), count("*").over(Window.partitionBy(orders("id")))),
+        Row(1, 1) :: Row(2, 1) :: Row(3, 1) :: Nil)
+      checkAnswer(left.select(explode(array(orders("id")))), Row(1) :: Row(2) :: Row(3) :: Nil)
+      checkAnswer(
+        left.groupBy(orders("id")).pivot(lit(1), Seq(1)).count(),
+        Row(1, 1) :: Row(2, 1) :: Row(3, 1) :: Nil)
+      // Both copies of the other column are left.
+      assertAmbiguousSelfJoin(left.select(explode(array(big("amount")))))
+    }
+  }
+
+  test("SPARK-63544: report a column that does not exist as before") {
+    withOrdersJoinedWithBig { (orders, _, _) =>
+      val joined = orders.join(Seq(1, 2).toDF("key"), orders("id") === $"key")
+      Seq(
+        () => joined.select(orders("id"), $"missing" + 1),
+        () => joined.select(sum(orders("id")).over(Window.partitionBy($"missing"))),
+        () => joined.select(orders("id"), explode($"missing")),
+        () => joined.groupBy(orders("id")).pivot($"missing", Seq(1)).count()
+      ).foreach { query =>
+        val e = intercept[AnalysisException](query())
+        assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION", e.getMessage)
+      }
+    }
+  }
+
+  test("SPARK-63544: don't fail if a window function, generator or pivot has a metadata column") {
+    withTempPath { dir =>
+      Seq((1, 10), (2, 20)).toDF("id", "amount").coalesce(1).write.parquet(dir.getPath)
+      val files = spark.read.parquet(dir.getPath)
+      val joined = files.join(Seq(1, 2).toDF("key"), files("id") === $"key")
+      // A metadata column is not in the output of `files`, so its column position is -1.
+      val name = files("_metadata.file_name")
+      checkAnswer(
+        joined.select(count("*").over(Window.partitionBy(name))),
+        Row(2) :: Row(2) :: Nil)
+      assert(joined.select(explode(array(name))).distinct().count() == 1)
+      assert(joined.groupBy(name).pivot(lit(1), Seq(1)).count().count() == 1)
+    }
+  }
+
+  test("SPARK-63501: don't fail rollup and cube after a join that is not a self-join") {
+    val orders = Seq((1, 10), (2, 20), (3, 5)).toDF("id", "amount")
+    val names = Seq((1, "a"), (2, "b"), (3, "a")).toDF("key", "name")
+    val joined = orders.join(names, orders("id") === names("key"))
+    val expected = Row("a", 15) :: Row("b", 20) :: Row(null, 35) :: Nil
+    checkAnswer(joined.rollup(names("name")).agg(sum(orders("amount"))), expected)
+    checkAnswer(joined.cube(names("name")).agg(sum(orders("amount"))), expected)
+    checkAnswer(joined.rollup("name").agg(sum("amount")), expected)
+  }
+
+  test("SPARK-63544: keep the column of the left side if the ambiguity check is disabled") {
+    withSQLConf(SQLConf.FAIL_AMBIGUOUS_SELF_JOIN_ENABLED.key -> "false") {
+      withOrdersJoinedWithBig { (_, big, joined) =>
+        checkAnswer(
+          joined.select(sum(big("amount")).over(Window.partitionBy(lit(1)))),
+          Seq.fill(3)(Row(35)))
+      }
     }
   }
 }
