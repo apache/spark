@@ -103,8 +103,9 @@ object OptimizeMetadataOnlyDeleteFromTable extends Rule[LogicalPlan] with Predic
   private def tryTranslateToV2(
       relation: DataSourceV2Relation,
       predicates: Seq[Expression]): Option[Array[Predicate]] = {
+    val acceptsObjects = relation.acceptsObjectType
     val filters = predicates.flatMap { p =>
-      val filter = DataSourceV2Strategy.translateFilterV2(p, relation.acceptsObjectType)
+      val filter = DataSourceV2Strategy.translateFilterV2(p, acceptsObjects)
       if (filter.isEmpty) {
         logDebug(s"Cannot translate expression to data source filter: $p")
       }

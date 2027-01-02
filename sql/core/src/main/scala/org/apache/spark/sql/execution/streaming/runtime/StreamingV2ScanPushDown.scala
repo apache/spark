@@ -41,7 +41,7 @@ import org.apache.spark.sql.catalyst.trees.TreePatternBits
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{truncatedString, ArrayData, CharVarcharUtils, MapData}
 import org.apache.spark.sql.classic.SparkSession
-import org.apache.spark.sql.connector.catalog.{CatalogPlugin, CatalogV2Util, Identifier, SupportsRead, Table, TableCapability}
+import org.apache.spark.sql.connector.catalog.{CatalogPlugin, Identifier, SupportsRead, Table, TableCapability}
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns}
 import org.apache.spark.sql.connector.read.streaming.SparkDataStream
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -554,6 +554,8 @@ private[sql] object StreamingV2ScanPushDown
    * @param reads what the query reads from the relation, or None to read all its columns with no
    *              filter
    * @param source the name of the source in the errors of its scan, see `sourceName`
+   * @param acceptsObjects whether the source gets predicates with an OBJECT, see
+   *                       `CatalogV2Util.acceptsObjectType`
    */
   def buildScan(
       table: SupportsRead,
@@ -561,7 +563,8 @@ private[sql] object StreamingV2ScanPushDown
       output: Seq[AttributeReference],
       conf: SQLConf,
       reads: => Option[Reads],
-      source: Seq[String])(
+      source: Seq[String],
+      acceptsObjects: Boolean)(
       createStream: Scan => SparkDataStream): StreamingScan = {
     val capabilities = table.capabilities()
     val returnsReadSchema = capabilities.contains(TableCapability.STREAMING_COLUMN_PRUNING)
@@ -587,7 +590,6 @@ private[sql] object StreamingV2ScanPushDown
     // These builders also get the other filters that all the reads apply and that cannot fail
     // (see `ExprUtils.canEvaluateUnconditionally`), wherever they are, after the leading ones.
     // `PushDownUtils.pushFilters` decides which filters the builder gets in the same way.
-    val acceptsObjects = CatalogV2Util.hasObjectColumn(table)
     def gets(filter: Expression): Boolean =
       PushDownUtils.getsFilter(builder, filter, acceptsObjects)
     val filters = known.filter(_ => pushesFilters)

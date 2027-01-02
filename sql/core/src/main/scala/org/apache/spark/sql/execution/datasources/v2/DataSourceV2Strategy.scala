@@ -751,9 +751,10 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
           }
           // fail if any filter cannot be converted.
           // correctness depends on removing all matching data.
+          val acceptsObjects = r.acceptsObjectType
           val filters = DataSourceStrategy.normalizeExprs(Seq(condition), output)
               .flatMap(splitConjunctivePredicates(_).map {
-                f => DataSourceV2Strategy.translateFilterV2(f, r.acceptsObjectType).getOrElse(
+                f => DataSourceV2Strategy.translateFilterV2(f, acceptsObjects).getOrElse(
                   throw QueryCompilationErrors.cannotTranslateExpressionToSourceFilterError(f))
               }).toArray
 

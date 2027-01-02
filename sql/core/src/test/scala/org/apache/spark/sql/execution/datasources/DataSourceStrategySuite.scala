@@ -17,11 +17,11 @@
 
 package org.apache.spark.sql.execution.datasources
 
+import org.apache.spark.sql.{sources, Row}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.sources
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{IntegerType, SqlObjectType, StringType, StructField, StructType}
 
 class DataSourceStrategySuite extends SharedSparkSession {
   val attrInts = Seq(
@@ -330,6 +330,14 @@ class DataSourceStrategySuite extends SharedSparkSession {
     assertResult(result) {
       DataSourceStrategy.translateFilter(catalystFilter, true)
     }
+  }
+
+  test("SPARK-63486: a collated filter on an OBJECT has the type of a STRUCT") {
+    val fields = Array(StructField("c", StringType("UTF8_LCASE")))
+    val o = AttributeReference("o", SqlObjectType(fields))()
+    val value = Literal.create(Row("x"), o.dataType)
+    testTranslateFilter(EqualTo(o, value),
+      Some(sources.CollatedEqualTo("o", Row("x"), StructType(fields))))
   }
 
   test("SPARK-41636: selectFilters returns predicates in deterministic order") {

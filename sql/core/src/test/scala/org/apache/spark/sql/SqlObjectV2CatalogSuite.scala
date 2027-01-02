@@ -177,7 +177,10 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
       val t = s"$catalog.ns.t"
       withTable(t) {
         val ts = "TIMESTAMP'2020-01-01 00:00:00'"
-        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+        // Only an ANSI cast to a STRING has a V2 expression.
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
           sql(s"""CREATE TABLE $t (
                  |  id INT,
                  |  o OBJECT<t TIMESTAMP> DEFAULT object('t', $ts),
@@ -191,7 +194,9 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
                  |    id = 1 OR CAST(c AS STRING) <> CAST(object('t', $ts) AS STRING))) USING foo
                  |""".stripMargin)
         }
-        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
           sql(s"INSERT INTO $t (id) VALUES (1)")
           checkAnswer(
             sql(s"SELECT o.t = r.t, n.p.t = r.t, s = CAST(r AS STRING), h.t = r.t, g.t = r.t, " +
@@ -439,8 +444,11 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
   test("SPARK-63486: pushed expressions have an OBJECT only if the connector accepts it") {
     Seq("filtercat", "objectfiltercat").foreach { name =>
       val t = s"$name.ns.t"
-      withTable(t) {
-        checkPushedExpressions(t, pushDowns(name), acceptsObjects = name == "objectfiltercat")
+      // Only an ANSI cast to a STRING has a V2 expression.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        withTable(t) {
+          checkPushedExpressions(t, pushDowns(name), acceptsObjects = name == "objectfiltercat")
+        }
       }
     }
   }
@@ -513,7 +521,8 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
       Seq(
         ("filtercat", "o = object('a', 1)", false),
         ("filtercat", "variant_get(v, '$.x', 'OBJECT<y INT>') IS NOT NULL", false),
-        ("objectfiltercat", "o = object('a', 1)", true)
+        ("objectfiltercat", "o = object('a', 1)", true),
+        ("objectfiltercat", "variant_get(v, '$.x', 'OBJECT<y INT>') IS NOT NULL", true)
       ).foreach { case (catalog, filter, pushed) =>
         val t = s"$catalog.ns.t"
         withTable(t) {

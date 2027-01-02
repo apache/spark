@@ -947,8 +947,9 @@ private[sql] object CatalogV2Util {
    * columns of the table decide, and `catalog` if they have neither the type nor its stored form.
    */
   def acceptsObjectType(table: Table, catalog: Option[CatalogPlugin]): Boolean = {
-    hasObjectColumn(table) ||
-      (!table.columns.exists(hasObjectMarkers) && catalog.forall(supportsObjectType))
+    val columns = table.columns
+    columns.exists(col => hasObjectType(col.dataType)) ||
+      (!columns.exists(hasObjectMarkers) && catalog.forall(supportsObjectType))
   }
 
   /**
