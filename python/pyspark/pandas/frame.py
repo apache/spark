@@ -4147,6 +4147,7 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
                     (
                         cond._internal.spark_column_for(label)
                         if label in cond._internal.column_labels
+                        and not isinstance(cond._internal.spark_type_for(label), NullType)
                         else F.lit(False)
                     ).alias(name)
                     for label, name in zip(self._internal.column_labels, tmp_cond_col_names)
@@ -4210,7 +4211,12 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
         return DataFrame(
             psdf._internal.with_new_columns(
                 data_spark_columns,
-                column_labels=self._internal.column_labels,  # TODO: dtypes?
+                column_labels=self._internal.column_labels,
+                data_fields=(
+                    [InternalField(field.dtype) for field in self._internal.data_fields]
+                    if other is None
+                    else None
+                ),
             )
         )
 
@@ -14201,6 +14207,13 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             raise KeyError("none key")
         elif isinstance(key, Series):
             return self.loc[key.astype(bool)]
+        elif isinstance(key, DataFrame):
+            labels = set(self._internal.column_labels)
+            for label, field in zip(key._internal.column_labels, key._internal.data_fields):
+                if label in labels and not isinstance(field.spark_type, (BooleanType, NullType)):
+                    error = ValueError if LooseVersion(pd.__version__) < "3.0.0" else TypeError
+                    raise error(f"Boolean array expected for the condition, not {field.dtype}")
+            return self.where(key, other=None)
         elif isinstance(key, slice):
             if any(isinstance(n, int) or None for n in [key.start, key.stop]):
                 # Seems like pandas Frame always uses int as positional search when slicing
