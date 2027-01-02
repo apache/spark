@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+import datetime
 import numbers
 from abc import ABCMeta
 from itertools import chain
@@ -114,30 +115,123 @@ def transform_boolean_operand_to_numeric(
 
 def _should_return_all_false(left: IndexOpsLike, right: Any) -> bool:
     """
-    Determine if binary comparison should short-circuit to all False,
-    based on incompatible dtypes: non-numeric vs. numeric (including bools).
+    Determine if an equality comparison should short-circuit to all False
+    (all True for !=), based on incompatible types.
+
+    pandas returns False for every row when the two sides can never be
+    equal, e.g. a numeric column compared with a string. Spark would
+    instead try to cast one side to the other and, in ANSI mode, raise
+    an error, so those comparisons are short-circuited here.
+
+    The pandas dtype alone is not enough to decide this: a DECIMAL column
+    has dtype object but is numeric, and string columns can have dtype
+    object, a unicode dtype or StringDtype depending on how they were
+    created. The Spark type is used for Series/Index operands instead.
     """
     from pandas.api.types import is_list_like
 
     from pyspark.pandas.base import IndexOpsMixin
 
-    def are_both_numeric(left_dtype: Dtype, right_dtype: Dtype) -> bool:
-        return is_numeric_dtype(left_dtype) and is_numeric_dtype(right_dtype)
+    def spark_type_kind(data_type: DataType) -> Optional[str]:
+        if isinstance(data_type, NumericType):
+            return "numeric"
+        elif isinstance(data_type, BooleanType):
+            return "boolean"
+        elif isinstance(data_type, StringType):
+            return "string"
+        elif isinstance(data_type, DateType):
+            return "date"
+        elif isinstance(data_type, (TimestampType, TimestampNTZType)):
+            return "timestamp"
+        elif isinstance(data_type, BinaryType):
+            return "binary"
+        elif isinstance(data_type, DayTimeIntervalType):
+            return "timedelta"
+        else:
+            # Null, array, map, struct, UDT and other types keep the
+            # existing comparison path.
+            return None
 
-    left_dtype = left.dtype
+    def scalar_kind(value: Any) -> Optional[str]:
+        if value is None or value is pd.NA or value is pd.NaT:
+            return "null"
+        elif isinstance(value, (bool, np.bool_)):
+            return "boolean"
+        elif isinstance(value, numbers.Number):
+            return "numeric"
+        elif isinstance(value, str):
+            return "string"
+        elif isinstance(value, (bytes, bytearray)):
+            return "binary"
+        elif isinstance(value, datetime.datetime):
+            return "timestamp"
+        elif isinstance(value, datetime.date):
+            return "date"
+        elif isinstance(value, (datetime.timedelta, np.timedelta64)):
+            return "timedelta"
+        elif isinstance(value, np.datetime64):
+            return "timestamp"
+        else:
+            return None
+
+    left_kind = spark_type_kind(left.spark.data_type)
 
     if isinstance(right, IndexOpsMixin):
-        right_dtype = right.dtype
+        if isinstance(right.dtype, CategoricalDtype):
+            # The Spark type of a categorical is its integer codes, not
+            # the category type, so it cannot be classified here.
+            return True
+        right_kind = spark_type_kind(right.spark.data_type)
+        right_form = "series"
     elif isinstance(right, (list, tuple)):
-        right_dtype = pd.Series(right).dtype
+        if len(right) != len(left):
+            # Let the caller raise ValueError for the length mismatch.
+            return False
+        kinds = {scalar_kind(value) for value in right if value is not None}
+        right_kind = kinds.pop() if len(kinds) == 1 else None
+        right_form = "list"
     else:
         assert not is_list_like(right), (
             "Only ps.Series, ps.Index, list, tuple, or scalar is supported as the "
             "right-hand operand."
         )
-        right_dtype = pd.Series([right]).dtype
+        right_kind = scalar_kind(right)
+        right_form = "scalar"
 
-    return left_dtype != right_dtype and not are_both_numeric(left_dtype, right_dtype)
+    if left_kind is None:
+        return False
+    elif right_kind is None:
+        # Unrecognised scalar or mixed-type list: keep the previous
+        # dtype-based rule instead of handing it to Spark, which would
+        # cast e.g. [1, '2'] to integers and match where pandas does not.
+        if isinstance(right, (list, tuple)):
+            right_dtype = pd.Series(right).dtype
+        else:
+            right_dtype = pd.Series([right]).dtype
+        return left.dtype != right_dtype and not (
+            is_numeric_dtype(left.dtype) and is_numeric_dtype(right_dtype)
+        )
+    elif right_kind == "null":
+        # x == None is False for every row in pandas, except that
+        # extension dtypes propagate <NA> for missing values.
+        return not handle_dtype_as_extension_dtype(left.dtype)
+    elif left_kind == right_kind:
+        return False
+    elif {left_kind, right_kind} == {"numeric", "boolean"}:
+        # Booleans compare with numbers in pandas (True == 1).
+        return False
+    elif left_kind == "timestamp" and right_kind == "string" and right_form != "list":
+        # pandas parses the string; Spark casts it to timestamp. A list
+        # of strings is not parsed by pandas.
+        return False
+    elif left_kind == "string" and right_kind == "timestamp" and right_form == "series":
+        return False
+    elif {left_kind, right_kind} == {"date", "timestamp"} and right_form == "series":
+        return False
+    elif left_kind == "timestamp" and right_kind == "date" and right_form == "list":
+        return False
+    else:
+        return True
 
 
 def _as_categorical_type(

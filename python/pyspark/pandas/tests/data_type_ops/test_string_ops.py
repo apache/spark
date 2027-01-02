@@ -209,6 +209,53 @@ class StringOpsTestsMixin:
         self.assert_eq(pser != other_pser, psser != other_psser)
         self.assert_eq(pser != pser, psser != psser)
 
+    def test_eq_ne_with_differing_dtypes(self):
+        # SPARK-63333: == and != must not return a constant just because
+        # the pandas dtypes of the two sides differ. A DECIMAL column has
+        # dtype object, astype(str) and astype("string") do not have dtype
+        # object, and a timestamp column compared with a string is parsed
+        # by pandas.
+        psdf = self.spark.sql(
+            "SELECT * FROM VALUES "
+            "(1, 'a', 10.50BD, TIMESTAMP'2024-01-01'), "
+            "(2, 'b', 20.00BD, TIMESTAMP'2024-01-02') "
+            "AS t(id, name, price, day)"
+        ).pandas_api()
+        pdf = psdf.to_pandas()
+
+        self.assert_eq(pdf["price"] == 20, psdf["price"] == 20)
+        self.assert_eq(pdf["price"] != 20, psdf["price"] != 20)
+        self.assert_eq(pdf["id"].astype(str) == "2", psdf["id"].astype(str) == "2")
+        self.assert_eq(
+            pdf["name"].astype(str) == pdf["name"], psdf["name"].astype(str) == psdf["name"]
+        )
+        if extension_object_dtypes_available:
+            self.assert_eq(
+                pdf["name"].astype("string") == "b", psdf["name"].astype("string") == "b"
+            )
+            self.assert_eq(
+                pdf["name"].astype("string") == pdf["name"],
+                psdf["name"].astype("string") == psdf["name"],
+            )
+        self.assert_eq(pdf["day"] == "2024-01-02", psdf["day"] == "2024-01-02")
+        self.assert_eq(pdf["day"] != "2024-01-02", psdf["day"] != "2024-01-02")
+
+        # Truly incompatible types still match pandas: False for == and
+        # True for != on every row.
+        self.assert_eq(pdf["id"] == "2", psdf["id"] == "2")
+        self.assert_eq(pdf["id"] != "2", psdf["id"] != "2")
+        self.assert_eq(pdf["name"] == 2, psdf["name"] == 2)
+        self.assert_eq(pdf["price"] == "20.00", psdf["price"] == "20.00")
+        self.assert_eq(pdf["id"] == [1, 2], psdf["id"] == [1, 2])
+        self.assert_eq(pdf["id"] == ["1", "2"], psdf["id"] == ["1", "2"])
+        with self.assertRaisesRegex(ValueError, "Lengths must be equal"):
+            psdf["id"] == []
+        if extension_object_dtypes_available:
+            self.assertEqual(
+                ps.get_dummies(psdf["name"].astype("string")).to_dict("list"),
+                {"a": [1, 0], "b": [0, 1]},
+            )
+
     def test_lt(self):
         pdf, psdf = self.str_non_numeric_pdf, self.str_non_numeric_psdf
         pser, psser = pdf["this"], psdf["this"]
