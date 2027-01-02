@@ -669,6 +669,35 @@ class CsvFunctionsSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-62951: from_csv pruned to some fields of a schema with a corrupt record column") {
+    withSQLConf(
+        SQLConf.CSV_EXPRESSION_OPTIMIZATION.key -> "true",
+        SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_corrupt_record") {
+      def parse(lines: Seq[String], schema: String): DataFrame =
+        sparkContext.parallelize(lines).toDF("csv").selectExpr(s"from_csv(csv, '$schema') as p")
+      val meters = parse(Seq("120", "75", "40"), "_corrupt_record string, kwh int")
+      checkAnswer(meters.selectExpr("p.kwh"), Seq(Row(120), Row(75), Row(40)))
+      checkAnswer(parse(Seq("alpha", "beta,gamma"), "_corrupt_record string, tag string")
+        .selectExpr("p.tag"), Seq(Row("alpha"), Row("beta")))
+      checkAnswer(parse(Seq("1,2", "3,4"), "a int, _corrupt_record string, b int")
+        .selectExpr("p.b"), Seq(Row(2), Row(4)))
+      checkAnswer(parse(Seq("th-01,21,ok"), "a string, b int, status string, " +
+        "_corrupt_record string").selectExpr("p.status"), Row("ok"))
+      // A malformed value, an empty line and a NULL input give NULL.
+      checkAnswer(parse(Seq("bad", "", null), "_corrupt_record string, kwh int")
+        .selectExpr("p.kwh"), Seq(Row(null), Row(null), Row(null)))
+      // A literal child may be constant-folded; it gives the same answer.
+      checkAnswer(spark.range(1).selectExpr(
+        "from_csv('120', '_corrupt_record string, kwh int').kwh"), Row(120))
+      // Unchanged inputs: the whole struct, the corrupt record column last with one data
+      // field, and a schema without a corrupt record column.
+      checkAnswer(meters.selectExpr("p"),
+        Seq(Row(Row(null, 120)), Row(Row(null, 75)), Row(Row(null, 40))))
+      checkAnswer(parse(Seq("7"), "kwh int, _corrupt_record string").selectExpr("p.kwh"), Row(7))
+      checkAnswer(parse(Seq("1,2", "3,4"), "a int, b int").selectExpr("p.b"), Seq(Row(2), Row(4)))
+    }
+  }
+
   test("SPARK-62960: from_csv with a repeated field name and a corrupt record column") {
     withSQLConf(SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_corrupt_record") {
       val df = Seq("10,20,ok", "12,x,bad").toDF("line")

@@ -82,7 +82,7 @@ case class CsvToStructsEvaluator(
     new FailureSafeParser[String](
       input => rawParser.parse(input),
       mode,
-      nullableSchema,
+      requiredSchema.map(_.asNullable).getOrElse(nullableSchema),
       parsedOptions.columnNameOfCorruptRecord)
   }
 
