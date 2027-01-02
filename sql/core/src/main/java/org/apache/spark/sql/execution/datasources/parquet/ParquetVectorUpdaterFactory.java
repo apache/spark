@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources.parquet;
 
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Dictionary;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation;
@@ -35,6 +36,7 @@ import org.apache.spark.sql.catalyst.util.RebaseDateTime;
 import org.apache.spark.sql.execution.datasources.DataSourceUtils;
 import org.apache.spark.sql.execution.datasources.SchemaColumnConvertNotSupportedException;
 import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeOps$;
+import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector;
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector;
 import org.apache.spark.sql.types.*;
 
@@ -1867,19 +1869,30 @@ public class ParquetVectorUpdaterFactory {
     }
   }
 
-private static class BinaryToDecimalUpdater extends DecimalUpdater {
-    private final int parquetScale;
+  private static class BinaryToDecimalUpdater extends DecimalUpdater {
+    private final DecimalLogicalTypeAnnotation parquetType;
+    // The destination decimal vector may store ints or longs and have no byte array child.
+    private final OnHeapColumnVector binary = new OnHeapColumnVector(1, DataTypes.BinaryType);
 
-  BinaryToDecimalUpdater(ColumnDescriptor descriptor, DecimalType sparkType) {
+    BinaryToDecimalUpdater(ColumnDescriptor descriptor, DecimalType sparkType) {
       super(sparkType);
-      LogicalTypeAnnotation typeAnnotation =
+      this.parquetType = (DecimalLogicalTypeAnnotation)
         descriptor.getPrimitiveType().getLogicalTypeAnnotation();
-      this.parquetScale = ((DecimalLogicalTypeAnnotation) typeAnnotation).getScale();
+    }
+
+    private BigDecimal decodeDecimal(byte[] bytes) {
+      BigDecimal decimal = new BigDecimal(new BigInteger(bytes), parquetType.getScale());
+      // A malformed value could otherwise be silently truncated by intValue or longValue.
+      if (decimal.precision() > parquetType.getPrecision()) {
+        throw new ParquetDecodingException(
+          "Binary decimal exceeds the declared precision of " + parquetType.getPrecision());
+      }
+      return decimal;
     }
 
     @Override
     public void skipValues(int total, VectorizedValuesReader valuesReader) {
-        valuesReader.skipBinary(total);
+      valuesReader.skipBinary(total);
     }
 
     @Override
@@ -1887,10 +1900,9 @@ private static class BinaryToDecimalUpdater extends DecimalUpdater {
         int offset,
         WritableColumnVector values,
         VectorizedValuesReader valuesReader) {
-      valuesReader.readBinary(1, values, offset);
-      BigInteger value = new BigInteger(values.getBinary(offset));
-      BigDecimal decimal = new BigDecimal(value, parquetScale);
-      writeDecimal(offset, values, decimal);
+      binary.reset();
+      valuesReader.readBinary(1, binary, 0);
+      writeDecimal(offset, values, decodeDecimal(binary.getBinary(0)));
     }
 
     @Override
@@ -1899,10 +1911,8 @@ private static class BinaryToDecimalUpdater extends DecimalUpdater {
         WritableColumnVector values,
         WritableColumnVector dictionaryIds,
         Dictionary dictionary) {
-      BigInteger value =
-        new BigInteger(dictionary.decodeToBinary(dictionaryIds.getDictId(offset)).getBytesUnsafe());
-      BigDecimal decimal = new BigDecimal(value, parquetScale);
-      writeDecimal(offset, values, decimal);
+      Binary value = dictionary.decodeToBinary(dictionaryIds.getDictId(offset));
+      writeDecimal(offset, values, decodeDecimal(value.getBytesUnsafe()));
     }
   }
 
