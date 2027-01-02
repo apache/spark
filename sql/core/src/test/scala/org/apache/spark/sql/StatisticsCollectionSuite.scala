@@ -292,6 +292,12 @@ class StatisticsCollectionSuite extends StatisticsCollectionTestBase with Shared
   private val firstClassCharVarcharConfs = Seq(
     SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS, SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO)
 
+  // The default CHAR/VARCHAR mode, set explicitly, since the padding that a comparison adds
+  // depends on it. A mode below sets the confs it turns on after these.
+  private val defaultCharVarcharMode = (firstClassCharVarcharConfs ++ Seq(
+    SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING, SQLConf.LEGACY_NO_CHAR_PADDING_IN_PREDICATE))
+    .map(_.key -> "false")
+
   // 1000 rows of 10 distinct 5-character values, which CHAR(5) stores without padding, so that
   // the predicates below match the same rows for CHAR(5), VARCHAR(5) and STRING.
   private val fiveCharValues = "CAST(10000 + id % 10 AS STRING) FROM range(1000)"
@@ -411,6 +417,199 @@ class StatisticsCollectionSuite extends StatisticsCollectionTestBase with Shared
           assert(projected.queryExecution.optimizedPlan.collectFirst { case j: Join => j }.isEmpty,
             clue)
           assert(projected.count() == 1000, clue)
+        }
+      }
+    }
+  }
+
+  test("SPARK-61871: CBO estimates an equi-join of CHAR/VARCHAR keys of different types") {
+    // Without first-class CHAR/VARCHAR types the comparison pads the shorter of two CHAR keys
+    // with rpad, and with read-side padding off pads both, while other keys are compared as they
+    // are. As first-class types it casts the keys to their common type. Each pair joins
+    // 1000 x 1000 rows with 10 values on each side.
+    val paddingOff = Seq(SQLConf.READ_SIDE_CHAR_PADDING.key -> "false")
+    val modes = Seq(Seq.empty[(String, String)], paddingOff) ++
+      firstClassCharVarcharConfs.map(c => Seq(c.key -> "true"))
+    val pairs =
+      Seq("CHAR(5)" -> "CHAR(10)", "VARCHAR(5)" -> "VARCHAR(10)", "CHAR(5)" -> "VARCHAR(5)")
+    for (modeConfs <- modes; (leftType, rightType) <- pairs) {
+      withSQLConf(Seq(SQLConf.CBO_ENABLED.key -> "true") ++ defaultCharVarcharMode ++
+          modeConfs: _*) {
+        val (left, right) = ("char_varchar_join_left", "char_varchar_join_right")
+        withTable(left, right) {
+          sql(s"CREATE TABLE $left(a $leftType) USING parquet")
+          sql(s"CREATE TABLE $right(b $rightType) USING parquet")
+          Seq(left, right).foreach { t =>
+            sql(s"INSERT INTO $t SELECT $fiveCharValues")
+          }
+          sql(s"ANALYZE TABLE $left COMPUTE STATISTICS FOR COLUMNS a")
+          sql(s"ANALYZE TABLE $right COMPUTE STATISTICS FOR COLUMNS b")
+          Seq(s"$left JOIN $right ON a = b", s"$right JOIN $left ON b = a").foreach { join =>
+            checkRows(s"SELECT * FROM $join", 100000, s"$modeConfs, $leftType, $rightType") {
+              case j: Join => j
+            }
+          }
+          val firstClass = modeConfs.exists(c => firstClassCharVarcharConfs.exists(_.key == c._1))
+          // As first-class types, an explicit cast of the key to the other key's type as well.
+          if (firstClass) {
+            checkRows(s"SELECT * FROM $left JOIN $right ON CAST(a AS $rightType) = b", 100000,
+                s"$modeConfs, cast to $rightType") {
+              case j: Join => j
+            }
+          }
+          // As first-class types a union of the columns casts them to their common type and has
+          // 10 groups. Without first-class types a union of CHAR(5) and CHAR(10) keeps the
+          // CHAR(10) values padded to 10 characters next to the 5-character ones, so it has 20
+          // groups; the other pairs have 10.
+          if (rightType != "CHAR(10)" || firstClass) {
+            checkRows(s"SELECT k, count(*) FROM (SELECT a AS k FROM $left UNION ALL " +
+                s"SELECT b FROM $right) GROUP BY k", 10, s"$modeConfs, union") {
+              case g: Aggregate => g
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-61871: CBO estimates CHAR predicates that a comparison pads") {
+    // A CHAR column compared with a longer literal is padded to the literal's length, and with
+    // read-side padding off to its own length as well. All are estimated as the column. Under
+    // `preserveCharVarcharTypeInfo` with read-side padding off, a comparison with a literal casts
+    // the column to STRING instead, and one with a CHAR column of the same type pads with a pad
+    // of as many spaces as its length.
+    val paddingOff = SQLConf.READ_SIDE_CHAR_PADDING.key -> "false"
+    val preserve = SQLConf.PRESERVE_CHAR_VARCHAR_TYPE_INFO.key -> "true"
+    Seq(Nil, Seq(paddingOff), Seq(paddingOff, preserve)).foreach { modeConfs =>
+      withSQLConf(Seq(SQLConf.CBO_ENABLED.key -> "true") ++ defaultCharVarcharMode ++
+          modeConfs: _*) {
+        val (left, right) = ("char_padded_predicate_left", "char_padded_predicate_right")
+        withTable(left, right) {
+          Seq(left, right).foreach { t =>
+            sql(s"CREATE TABLE $t(c CHAR(5)) USING parquet")
+            sql(s"INSERT INTO $t SELECT $fiveCharValues")
+            sql(s"ANALYZE TABLE $t COMPUTE STATISTICS FOR COLUMNS c")
+          }
+          val clue = modeConfs.toString
+          val longerLiterals = if (modeConfs.contains(preserve)) {
+            Nil
+          } else {
+            Seq("c = '10003  '" -> 100, "c IN ('10003  ', '10004')" -> 200)
+          }
+          val predicates = Seq("c = '10003'" -> 100, "c IN ('10003', '10004')" -> 200)
+          (predicates ++ longerLiterals).foreach { case (condition, expectedRows) =>
+            checkRows(s"SELECT * FROM $left WHERE $condition", expectedRows, clue) {
+              case f: Filter => f
+            }
+          }
+          checkRows(s"SELECT * FROM $left l JOIN $right r ON l.c = r.c", 100000, clue) {
+            case j: Join => j
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-61871: CBO estimates an explicit rpad of a CHAR column unless CHAR is a STRING") {
+    // A quarter of the rows hold 'ab', a quarter 'ab ' and half 'cd'. `rpad(c, 5, ' ')` makes
+    // the first two equal. Writes pad both to 'ab   ', so the column's stats show 2 values and
+    // estimate the 500 rows that match. On the legacy path that treats CHAR as STRING, writes
+    // store the values as they are, and the column's stats show 3 values, which would estimate
+    // 334 rows. So that rpad is not estimated from them, which keeps all 1000 rows.
+    val legacy = Seq(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true")
+    Seq(Nil -> 500, legacy -> 1000).foreach { case (modeConfs, expectedEstimate) =>
+      withSQLConf(Seq(SQLConf.CBO_ENABLED.key -> "true") ++ defaultCharVarcharMode ++
+          modeConfs: _*) {
+        val tableName = "char_explicit_rpad_stats"
+        withTable(tableName) {
+          sql(s"CREATE TABLE $tableName(c CHAR(5)) USING parquet")
+          sql(s"INSERT INTO $tableName SELECT " +
+            "CASE id % 4 WHEN 0 THEN 'ab' WHEN 1 THEN 'ab ' ELSE 'cd' END FROM range(1000)")
+          sql(s"ANALYZE TABLE $tableName COMPUTE STATISTICS FOR COLUMNS c")
+          // The premise of the estimates: writes pad 'ab' and 'ab ' to 'ab   ' by default, so the
+          // column holds 2 values, and the legacy insert below stores them as they are, 3 values.
+          val expectedNdv = if (modeConfs.isEmpty) 2 else 3
+          val cStat = getCatalogTable(tableName).stats.get.colStats("c")
+          assert(cStat.distinctCount.contains(BigInt(expectedNdv)), s"$modeConfs, $cStat")
+          val query = s"SELECT * FROM $tableName WHERE rpad(c, 5, ' ') = 'ab   '"
+          assert(estimatedRows(query) { case f: Filter => f }
+            .contains(BigInt(expectedEstimate)), s"$modeConfs, $query")
+          assert(sql(query).count() == 500, s"$modeConfs, $query")
+        }
+      }
+    }
+  }
+
+  test("SPARK-61871: CBO does not estimate the padding of CHAR values longer than their type") {
+    // On the legacy path that treats CHAR as STRING, writes do not check the length, so a CHAR(3)
+    // column can hold 'ab   ' next to 'ab ', which other writes pad 'ab' to. ANALYZE counts two
+    // values, but the comparison with a 5-character literal pads both to 'ab   '.
+    withSQLConf(Seq(SQLConf.CBO_ENABLED.key -> "true") ++ defaultCharVarcharMode: _*) {
+      val tableName = "char_values_longer_than_type_stats"
+      withTable(tableName) {
+        sql(s"CREATE TABLE $tableName(c CHAR(3)) USING parquet")
+        sql(s"INSERT INTO $tableName SELECT 'ab' FROM range(500)")
+        withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+          sql(s"INSERT INTO $tableName SELECT 'ab   ' FROM range(500)")
+        }
+        sql(s"ANALYZE TABLE $tableName COMPUTE STATISTICS FOR COLUMNS c")
+        // The premise: the legacy insert stores 'ab   ' without padding, so the column holds 2
+        // values with a maximum length of 5, above the declared length of 3.
+        val cStat = getCatalogTable(tableName).stats.get.colStats("c")
+        assert(cStat.distinctCount.contains(BigInt(2)), cStat)
+        assert(cStat.maxLen.contains(5L), cStat)
+        checkRows(s"SELECT * FROM $tableName WHERE c = 'ab   '", 1000, "longer values") {
+          case f: Filter => f
+        }
+      }
+    }
+  }
+
+  test("SPARK-61871: partition pruning estimates a padded CHAR filter with only planStats on") {
+    // A CHAR partition column compared with a longer literal is padded to the literal's length.
+    // Partition pruning estimates the filter when only `planStats` is on, and saves the result
+    // as the pruned relation's statistics.
+    withSQLConf(Seq(
+        SQLConf.CBO_ENABLED.key -> "false",
+        SQLConf.PLAN_STATS_ENABLED.key -> "true") ++ defaultCharVarcharMode: _*) {
+      val tableName = "char_padded_partition_pruning_stats"
+      withTable(tableName) {
+        sql(s"CREATE TABLE $tableName(v INT, p CHAR(5)) USING parquet PARTITIONED BY (p)")
+        sql(s"INSERT INTO $tableName SELECT CAST(id AS INT), $fiveCharValues")
+        sql(s"ANALYZE TABLE $tableName COMPUTE STATISTICS FOR COLUMNS v, p")
+
+        val query = s"SELECT * FROM $tableName WHERE p = '10003  '"
+        val plan = sql(query).queryExecution.optimizedPlan
+        val prunedStats = plan.collectFirst {
+          case l: LogicalRelation => l.catalogTable.flatMap(_.stats)
+        }.flatten.getOrElse(fail(s"no catalog statistics in\n${plan.treeString}"))
+        assert(prunedStats.rowCount.contains(BigInt(100)), plan.treeString)
+        assert(sql(query).count() == 100)
+      }
+    }
+  }
+
+  test("SPARK-61871: CBO estimates zero rows for a CHAR literal that cannot match") {
+    // When a comparison pads a CHAR(5) column to match a 7-character literal, only values that
+    // pad to the literal can match. A literal whose length without trailing spaces is above 5
+    // can never match, so the estimate is 0, not the column's distinct count. NOT IN drops it
+    // from the set, and the remaining literals are estimated normally.
+    withSQLConf(Seq(SQLConf.CBO_ENABLED.key -> "true") ++ defaultCharVarcharMode: _*) {
+      val tableName = "char_impossible_literal_stats"
+      withTable(tableName) {
+        sql(s"CREATE TABLE $tableName(c CHAR(5)) USING parquet")
+        sql(s"INSERT INTO $tableName SELECT $fiveCharValues")
+        sql(s"ANALYZE TABLE $tableName COMPUTE STATISTICS FOR COLUMNS c")
+        checkRows(s"SELECT * FROM $tableName WHERE c = '10003  x'", 0, "impossible =") {
+          case f: Filter => f
+        }
+        checkRows(s"SELECT * FROM $tableName WHERE c IN ('10003  x', '10004  y')", 0,
+            "all impossible IN") {
+          case f: Filter => f
+        }
+        checkRows(
+          s"SELECT * FROM $tableName WHERE c IN ('10003  x', '10004     ')", 100, "one match") {
+          case f: Filter => f
         }
       }
     }
