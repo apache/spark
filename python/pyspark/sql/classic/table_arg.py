@@ -15,11 +15,10 @@
 # limitations under the License.
 #
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Sequence, Union
 
-from pyspark.sql.classic.column import _to_java_column, _to_seq
+from pyspark.sql.classic.window import _to_java_cols
 from pyspark.sql.table_arg import TableArg as ParentTableArg
-from pyspark.sql.utils import get_active_spark_context
 
 if TYPE_CHECKING:
     from py4j.java_gateway import JavaObject
@@ -31,20 +30,12 @@ class TableArg(ParentTableArg):
     def __init__(self, j_table_arg: "JavaObject"):
         self._j_table_arg = j_table_arg
 
-    def partitionBy(self, *cols: "ColumnOrName") -> "TableArg":
-        sc = get_active_spark_context()
-        if len(cols) == 1 and isinstance(cols[0], list):
-            cols = cols[0]
-        j_cols = _to_seq(sc, cols, _to_java_column)
-        new_j_table_arg = self._j_table_arg.partitionBy(j_cols)
+    def partitionBy(self, *cols: Union["ColumnOrName", Sequence["ColumnOrName"]]) -> "TableArg":
+        new_j_table_arg = self._j_table_arg.partitionBy(_to_java_cols(cols))
         return TableArg(new_j_table_arg)
 
-    def orderBy(self, *cols: "ColumnOrName") -> "TableArg":
-        sc = get_active_spark_context()
-        if len(cols) == 1 and isinstance(cols[0], list):
-            cols = cols[0]
-        j_cols = _to_seq(sc, cols, _to_java_column)
-        new_j_table_arg = self._j_table_arg.orderBy(j_cols)
+    def orderBy(self, *cols: Union["ColumnOrName", Sequence["ColumnOrName"]]) -> "TableArg":
+        new_j_table_arg = self._j_table_arg.orderBy(_to_java_cols(cols))
         return TableArg(new_j_table_arg)
 
     def withSinglePartition(self) -> "TableArg":
