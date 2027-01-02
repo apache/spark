@@ -354,6 +354,31 @@ class MapInArrowTestsMixin:
                 result.collect(), [Row(o=Row(x=1, d=2.0), arr=[Row(x=3, d=None), None])]
             )
 
+    def test_return_object_with_schema_validation(self):
+        def rebuild(iterator):
+            # The new batch does not have the field metadata that marks an OBJECT.
+            for batch in iterator:
+                yield pa.RecordBatch.from_arrays(batch.columns, batch.schema.names)
+
+        with self.sql_conf(
+            {
+                "spark.sql.objectType.enabled": True,
+                "spark.sql.execution.arrow.pyspark.validateSchema.enabled": True,
+            }
+        ):
+            for value in ["id", "nullif(id, 1)"]:
+                df = self.spark.range(1).selectExpr(
+                    f"object('a', {value}) AS o", f"object('a', {value}) AS s"
+                )
+                schema = "o object<a: long>, s struct<a: long>"
+                for func in [lambda it: it, rebuild]:
+                    with self.subTest(value=value, func=func.__name__):
+                        self.assertEqual(
+                            df.mapInArrow(func, schema).collect(), [Row(o=Row(a=0), s=Row(a=0))]
+                        )
+                with self.assertRaisesRegex(Exception, "ARROW_TYPE_MISMATCH"):
+                    df.mapInArrow(lambda it: it, "o object<b: long>, s struct<a: long>").collect()
+
     @unittest.skipIf(is_remote_only(), "Requires JVM access")
     def test_map_in_arrow_with_logging(self):
         import pyarrow as pa

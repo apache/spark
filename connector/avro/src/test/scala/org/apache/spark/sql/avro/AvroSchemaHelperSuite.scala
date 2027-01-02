@@ -25,8 +25,8 @@ import org.apache.spark.sql.types.{ArrayType, IntegerType, SqlObjectType, String
 
 class AvroSchemaHelperSuite extends SharedSparkSession {
 
-  test("OBJECT physical conversion and matching use RECORD while inference and unions remain " +
-      "STRUCT") {
+  test("OBJECT physical conversion and matching use RECORD, inference restores OBJECT, and " +
+      "unions remain STRUCT") {
     val nested = SqlObjectType(Array(StructField("leaf", IntegerType)))
     val objectType = SqlObjectType(Array(StructField("nested", nested)))
     val root = StructType(Seq(StructField("outer", objectType)))
@@ -35,10 +35,16 @@ class AvroSchemaHelperSuite extends SharedSparkSession {
     assert(avro.getField("nested").schema().getTypes.get(0).getType === Schema.Type.RECORD)
     val defaults = SchemaConverters.toAvroTypeWithDefaults(root)
     assert(defaults.getField("outer").schema().getTypes.get(1).getType === Schema.Type.RECORD)
+    // The schema of a streaming state does not depend on the property.
+    assert(avro.toString.contains("spark.sql.catalyst.type"))
+    assert(!defaults.toString.contains("spark.sql.catalyst.type"))
     val helper = new AvroUtils.AvroSchemaHelper(avro, objectType, Nil, Nil, false)
     assert(helper.matchedFields.head.catalystField.dataType === nested)
-    val inferred = SchemaConverters.toSqlType(avro).dataType.asInstanceOf[StructType]
-    assert(inferred("nested").dataType.isInstanceOf[StructType])
+    assert(SchemaConverters.toSqlType(avro).dataType === objectType)
+    assert(SchemaConverters.toSqlType(new Schema.Parser().parse(avro.toString)).dataType ===
+      objectType)
+    val struct = StructType(Seq(StructField("nested", nested)))
+    assert(SchemaConverters.toSqlType(SchemaConverters.toAvroType(struct)).dataType === struct)
     val union = new Schema.Parser().parse("[\"string\",\"int\",\"boolean\"]")
     assert(SchemaConverters.toSqlType(union).dataType.isInstanceOf[StructType])
   }

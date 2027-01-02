@@ -96,6 +96,9 @@ object SchemaConverters extends Logging {
 
   // The property specifies Catalyst type of the given field
   private val CATALYST_TYPE_PROP_NAME = "spark.sql.catalyst.type"
+  // The value of the property for a record that stores an OBJECT. Spark versions without the OBJECT
+  // type ignore the property of a record.
+  private val OBJECT_TYPE_NAME = "object"
   // Avro map keys are always STRING; stamp CHAR/VARCHAR key types on the map schema.
   private val CATALYST_MAP_KEY_TYPE_PROP_NAME = "spark.sql.catalyst.mapKey.type"
 
@@ -266,7 +269,12 @@ object SchemaConverters extends Logging {
             }
           }.filter(_ != null).toSeq
 
-          SchemaType(StructType(fields), nullable = false)
+          val dataType = if (avroSchema.getProp(CATALYST_TYPE_PROP_NAME) == OBJECT_TYPE_NAME) {
+            SqlObjectType(fields.toArray)
+          } else {
+            StructType(fields)
+          }
+          SchemaType(dataType, nullable = false)
         }
 
       case ARRAY =>
@@ -454,7 +462,11 @@ object SchemaConverters extends Logging {
         avroMapSchema(kt, toAvroType(vt, valueContainsNull, recordName, nameSpace))
       case StructLike(fields) =>
         val childNameSpace = if (nameSpace != "") s"$nameSpace.$recordName" else recordName
-        val fieldsAssembler = builder.record(recordName).namespace(nameSpace).fields()
+        val recordBuilder = builder.record(recordName).namespace(nameSpace)
+        if (catalystType.isInstanceOf[SqlObjectType]) {
+          recordBuilder.prop(CATALYST_TYPE_PROP_NAME, OBJECT_TYPE_NAME)
+        }
+        val fieldsAssembler = recordBuilder.fields()
         fields.foreach { f =>
           val fieldAvroType =
             toAvroType(f.dataType, f.nullable, f.name, childNameSpace)
@@ -489,6 +501,8 @@ object SchemaConverters extends Logging {
   /**
    * Main entry point for converting a Spark SQL StructType to an Avro schema.
    * This method gives all fields default 'nulls' while preserving the structure.
+   * The schema of a streaming state has no need to tell an OBJECT from a STRUCT, so an OBJECT gets
+   * the record of a STRUCT.
    *
    * @param structType The Spark SQL StructType to convert
    * @return An Avro Schema representation of the input StructType

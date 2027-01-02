@@ -2009,6 +2009,46 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new NoSuchTableException(catalogName +: ident.asMultipartIdentifier)
   }
 
+  def objectMetadataInvalidValueError(
+      columnName: Seq[String],
+      metadataKey: String,
+      value: String): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_OBJECT_TYPE_METADATA.INVALID_VALUE",
+      messageParameters = Map(
+        "columnName" -> toSQLId(columnName),
+        "metadataKey" -> metadataKey,
+        "value" -> value))
+  }
+
+  def objectMetadataUnresolvedPathError(
+      columnName: Seq[String],
+      metadataKey: String,
+      path: String,
+      dataType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_OBJECT_TYPE_METADATA.UNRESOLVED_PATH",
+      messageParameters = Map(
+        "columnName" -> toSQLId(columnName),
+        "metadataKey" -> metadataKey,
+        "path" -> quoteByDefault(path),
+        "dataType" -> toSQLType(dataType)))
+  }
+
+  def objectMetadataPathNotStructError(
+      columnName: Seq[String],
+      metadataKey: String,
+      path: String,
+      dataType: DataType): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_OBJECT_TYPE_METADATA.NOT_A_STRUCT",
+      messageParameters = Map(
+        "columnName" -> toSQLId(columnName),
+        "metadataKey" -> metadataKey,
+        "path" -> quoteByDefault(path),
+        "dataType" -> toSQLType(dataType)))
+  }
+
   def objectNotSelectableError(
       catalogName: String,
       ident: Identifier,
@@ -2818,6 +2858,12 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
     new AnalysisException(
       errorClass = "MISSING_CATALOG_ABILITY.TABLE_VALUED_FUNCTIONS",
       messageParameters = Map("plugin" -> plugin.name))
+  }
+
+  def unsupportedProcedureCatalogError(plugin: CatalogPlugin): Throwable = {
+    new AnalysisException(
+      errorClass = "UNSUPPORTED_PROCEDURE_CATALOG",
+      messageParameters = Map("catalog" -> plugin.name))
   }
 
   def missingCatalogCreateFunctionAbilityError(plugin: CatalogPlugin): Throwable = {

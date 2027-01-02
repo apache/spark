@@ -733,7 +733,7 @@ def assertSchemaEqual(
             elif dt1.typeName() == "decimal":
                 # Fix for SPARK-51062: Compare precision and scale for decimal types
                 return dt1.precision == dt2.precision and dt1.scale == dt2.scale
-            elif dt1.typeName() == "struct":
+            elif dt1.typeName() in ("struct", "object"):
                 return compare_schemas_ignore_nullable(dt1, dt2)
             else:
                 return dt1 == dt2

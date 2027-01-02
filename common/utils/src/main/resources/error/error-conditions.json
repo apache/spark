@@ -1949,6 +1949,70 @@
     ],
     "sqlState" : "22018"
   },
+  "COPY_FILE_AUTHORIZATION_ERROR" : {
+    "message" : [
+      "Authorization error while copying a file."
+    ],
+    "subClass" : {
+      "READ_UNAUTHORIZED" : {
+        "message" : [
+          "User is not authorized to read the source file at path <path>."
+        ]
+      },
+      "WRITE_UNAUTHORIZED" : {
+        "message" : [
+          "User is not authorized to write the file to the destination path <path>."
+        ]
+      }
+    },
+    "sqlState" : "42501"
+  },
+  "COPY_FILE_ERROR" : {
+    "message" : [
+      "Error copying a file."
+    ],
+    "subClass" : {
+      "FAILED_TO_COPY_FILE" : {
+        "message" : [
+          "Failed to copy <sourcePath> to <destinationPath>. Cause: <cause>."
+        ]
+      },
+      "FILE_ALREADY_EXISTS" : {
+        "message" : [
+          "A file already exists at the path <path>. Set if_file_exists to \"skip\" to keep the existing file, or to \"overwrite\" to replace it."
+        ]
+      },
+      "FILE_NOT_EXISTS" : {
+        "message" : [
+          "The file at path <path> does not exist. Use TRY_COPY_FILE to return NULL for a file that does not exist."
+        ]
+      },
+      "NO_URI" : {
+        "message" : [
+          "The FILE value references no data, so there is no file to copy."
+        ]
+      }
+    },
+    "sqlState" : "58030"
+  },
+  "COPY_FILE_ILLEGAL_USAGE" : {
+    "message" : [
+      "Illegal usage of <functionName>."
+    ],
+    "subClass" : {
+      "DESTINATION_PATH_REQUIRED" : {
+        "message" : [
+          "<functionName> requires a destination, the path of the copy."
+        ]
+      },
+      "IF_FILE_EXISTS_MODE" : {
+        "message" : [
+          "Unrecognized mode for if_file_exists: <input>. Supported modes are: \"error\", \"skip\", and \"overwrite\"."
+        ]
+      }
+    },
+    "sqlState" : "22023"
+  },
   "CORRUPTED_CATALOG_FUNCTION" : {
     "message" : [
       "Cannot convert the catalog function '<identifier>' into a SQL function due to corrupted function information in catalog. If the function is not a SQL function, please make sure the class name '<className>' is loadable."
@@ -1978,6 +2042,60 @@
       "CREATE EXTERNAL TABLE must be accompanied by LOCATION."
     ],
     "sqlState" : "42601"
+  },
+  "CREATE_FILE_AUTHORIZATION_ERROR" : {
+    "message" : [
+      "Authorization error while creating a file."
+    ],
+    "subClass" : {
+      "WRITE_UNAUTHORIZED" : {
+        "message" : [
+          "User is not authorized to write the file to the destination path <path>."
+        ]
+      }
+    },
+    "sqlState" : "42501"
+  },
+  "CREATE_FILE_ERROR" : {
+    "message" : [
+      "Error creating a file."
+    ],
+    "subClass" : {
+      "FAILED_TO_WRITE_FILE" : {
+        "message" : [
+          "Failed to write the file at path <path>. Cause: <cause>."
+        ]
+      },
+      "FILE_ALREADY_EXISTS" : {
+        "message" : [
+          "A file already exists at the path <path>. Set if_file_exists to \"skip\" to keep the existing file, or to \"overwrite\" to replace it."
+        ]
+      }
+    },
+    "sqlState" : "58030"
+  },
+  "CREATE_FILE_ILLEGAL_USAGE" : {
+    "message" : [
+      "Illegal usage of CREATE_FILE."
+    ],
+    "subClass" : {
+      "CONTENT_REQUIRED" : {
+        "message" : [
+          "CREATE_FILE requires the content argument, which is the content of the file."
+        ]
+      },
+      "DESTINATION_PATH_REQUIRED" : {
+        "message" : [
+          "CREATE_FILE requires the destination_path argument, the path of the file to write."
+        ]
+      },
+      "IF_FILE_EXISTS_MODE" : {
+        "message" : [
+          "Unrecognized mode for if_file_exists: <input>. Supported modes are: \"error\", \"skip\", and \"overwrite\"."
+        ]
+      }
+    },
+    "sqlState" : "22023"
   },
   "CREATE_PERMANENT_VIEW_WITHOUT_ALIAS" : {
     "message" : [
@@ -2275,7 +2393,7 @@
       },
       "INVALID_XML_SCHEMA" : {
         "message" : [
-          "Input schema <schema> must be a struct or a variant."
+          "Input schema <schema> must be a struct, an object or a variant."
         ]
       },
       "IN_SUBQUERY_DATA_TYPE_MISMATCH" : {
@@ -3426,6 +3544,29 @@
       "No such struct field <fieldName> in <fields>."
     ],
     "sqlState" : "42704"
+  },
+  "FILE_CREATING_EXPRESSION_NOT_ALLOWED" : {
+    "message" : [
+      "<functionName> may write a file and is not allowed here."
+    ],
+    "subClass" : {
+      "JOIN_INPUT" : {
+        "message" : [
+          "The join can evaluate its input multiple times, so files may be written more than once."
+        ]
+      },
+      "NOT_DML" : {
+        "message" : [
+          "It runs only in a statement that stores its result, such as INSERT or CREATE TABLE AS SELECT. Set spark.sql.fileType.restrictWriteFunctionsToDml.enabled to false to lift this restriction."
+        ]
+      },
+      "RANGE_PARTITIONED_INPUT" : {
+        "message" : [
+          "It would be evaluated again when Spark samples the input of a global sort or range repartition to choose partition bounds, so files would be written twice. Sort by columns that do not depend on the function's result, or write without ORDER BY."
+        ]
+      }
+    },
+    "sqlState" : "42K0E"
   },
   "FILE_TYPE_IN_ROUTINE_SIGNATURE_UNSUPPORTED_MAP_KEY" : {
     "message" : [
@@ -4763,9 +4904,19 @@
       "The value '<confValue>' in the config \"<confName>\" is invalid."
     ],
     "subClass" : {
+      "MUST_BE_NON_NEGATIVE" : {
+        "message" : [
+          "The value must be greater than or equal to 0."
+        ]
+      },
       "OUT_OF_RANGE_OF_OPTIONS" : {
         "message" : [
           "It should be one of '<confOptions>'."
+        ]
+      },
+      "POSITIVE_VALUE" : {
+        "message" : [
+          "It must be positive."
         ]
       },
       "REQUIREMENT" : {
@@ -4781,6 +4932,11 @@
       "TYPE_MISMATCH" : {
         "message" : [
           "It should be a/an '<confType>' value."
+        ]
+      },
+      "WHOLE_MILLISECONDS" : {
+        "message" : [
+          "It must be a whole number of milliseconds, such as 500ms, 5s or 10m."
         ]
       }
     },
@@ -5054,7 +5210,7 @@
       },
       "DURATION" : {
         "message" : [
-          "It must be a non-negative duration, such as 500ms, 5s or 10m."
+          "It must be a non-negative duration of whole milliseconds, such as 500ms, 5s or 10m."
         ]
       },
       "SIZE" : {
@@ -5764,6 +5920,29 @@
       "Numeric literal <rawStrippedQualifier> is outside the valid range for <typeName> with minimum value of <minValue> and maximum value of <maxValue>. Please adjust the value accordingly."
     ],
     "sqlState" : "22003"
+  },
+  "INVALID_OBJECT_TYPE_METADATA" : {
+    "message" : [
+      "Cannot restore the OBJECT types of column <columnName>. The metadata <metadataKey> in the stored schema does not match the column."
+    ],
+    "subClass" : {
+      "INVALID_VALUE" : {
+        "message" : [
+          "<value> is not a valid list of paths."
+        ]
+      },
+      "NOT_A_STRUCT" : {
+        "message" : [
+          "The path <path> leads to the type <dataType>, but only a STRUCT can be stored for an OBJECT."
+        ]
+      },
+      "UNRESOLVED_PATH" : {
+        "message" : [
+          "The path <path> does not exist in the stored type <dataType>."
+        ]
+      }
+    },
+    "sqlState" : "XX001"
   },
   "INVALID_OBSERVED_METRICS" : {
     "message" : [
@@ -11504,6 +11683,12 @@
   "UNSUPPORTED_PIPELINE_SPARK_SQL_COMMAND" : {
     "message" : [
       "'<command>' is not supported in spark.sql(\"...\") API in Spark Declarative Pipeline."
+    ],
+    "sqlState" : "0A000"
+  },
+  "UNSUPPORTED_PROCEDURE_CATALOG" : {
+    "message" : [
+      "CREATE and DROP PROCEDURE are only supported in the session catalog; <catalog> is not the session catalog."
     ],
     "sqlState" : "0A000"
   },

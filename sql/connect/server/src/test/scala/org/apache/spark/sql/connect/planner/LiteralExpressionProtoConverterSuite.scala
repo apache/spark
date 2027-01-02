@@ -25,6 +25,7 @@ import org.scalatest.funsuite.AnyFunSuite // scalastyle:ignore funsuite
 
 import org.apache.spark.SparkException
 import org.apache.spark.connect.proto
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{expressions, CatalystTypeConverters}
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
@@ -229,6 +230,40 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
     }
   }
 
+  test("SPARK-63466: OBJECT DataType proto round-trip") {
+    val metadata = new MetadataBuilder().putString("comment", "c").build()
+    val obj = SqlObjectType(
+      Array(
+        StructField("a", IntegerType, nullable = false, metadata),
+        StructField("A", new StructType().add("b", StringType))))
+    val nested = SqlObjectType(Array(StructField("o", obj), StructField("arr", ArrayType(obj))))
+    val conf = new SQLConf()
+    conf.setConf(SQLConf.OBJECT_TYPE_ENABLED, false)
+    SQLConf.withExistingConf(conf) {
+      Seq(
+        obj,
+        nested,
+        SqlObjectType(Array.empty),
+        ArrayType(obj, containsNull = false),
+        MapType(StringType, obj),
+        new StructType().add("o", obj)).foreach { dt =>
+        val encoded = DataTypeProtoConverter.toConnectProtoType(dt)
+        assertResult(dt)(DataTypeProtoConverter.toCatalystType(encoded))
+      }
+    }
+    val encoded = DataTypeProtoConverter.toConnectProtoType(obj)
+    assert(encoded.getKindCase == proto.DataType.KindCase.OBJECT)
+    assert(encoded.getKindCase.getNumber == 34)
+
+    // The names are checked like the ones of any other OBJECT.
+    val field = encoded.getObject.getFields(0)
+    val repeated = encoded.toBuilder
+      .setObject(encoded.getObject.toBuilder.addFields(field))
+      .build()
+    val e = intercept[AnalysisException](DataTypeProtoConverter.toCatalystType(repeated))
+    assert(e.getCondition == "OBJECT_DUPLICATE_ATTRIBUTE")
+  }
+
   test("SPARK-59276: CHAR/VARCHAR DataType proto round-trip preserves collations") {
     val dataTypes = Seq(
       CharType(4),
@@ -401,6 +436,24 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
           StructField(
             "b",
             StructType(Seq(StructField("c", IntegerType), StructField("d", IntegerType))))))),
+    (
+      (1, Array((2, "x"), null), (3, "y")),
+      SqlObjectType(
+        Array(
+          StructField("a", IntegerType),
+          StructField(
+            "b",
+            ArrayType(
+              SqlObjectType(Array(StructField("c", IntegerType), StructField("d", StringType))))),
+          StructField(
+            "e",
+            StructType(Seq(StructField("f", IntegerType), StructField("g", StringType))))))),
+    (
+      Map("k" -> ((3, "y"))),
+      MapType(
+        StringType,
+        SqlObjectType(Array(StructField("f", IntegerType), StructField("g", StringType))))),
+    (null, SqlObjectType(Array(StructField("a", IntegerType)))),
     (Array(true, false, true), ArrayType(BooleanType)),
     (Array(1.toShort, 2.toShort, 3.toShort), ArrayType(ShortType)),
     (Array(1, 2, 3), ArrayType(IntegerType)),

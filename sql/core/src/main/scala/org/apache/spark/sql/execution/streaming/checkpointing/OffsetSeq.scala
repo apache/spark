@@ -225,6 +225,7 @@ object OffsetSeqMetadata extends Logging {
     LEGACY_DATAFRAME_AS_OF_JOIN_KEEP_BOTH_USING_COLUMNS,
     STREAMING_JOIN_LEGACY_ACCEPT_UNSAFE_WATERMARK_DIRECTION,
     STREAMING_WATERMARK_READ_WINDOW_END,
+    STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER,
     REGEX_PATTERN_COST_ESTIMATE_VERSION,
     RLIKE_SIMPLIFICATION_ENABLED,
     AVOID_DOUBLE_FILTER_EVAL,
@@ -323,6 +324,11 @@ object OffsetSeqMetadata extends Logging {
     // A checkpoint written before Spark 4.4 keeps reading a window struct the old way: its
     // stored dedup expiries and join state format 4 time indexes come from that read.
     STREAMING_WATERMARK_READ_WINDOW_END.key -> "false",
+    // A checkpoint written before Spark 4.5 keeps reading allowMultiple where the operators
+    // built on WatermarkSupport first use it, as such a query ran: a task of another session's
+    // job got the value of that session. False on the driver still wins. The stream-stream
+    // join uses the value read on the driver for every checkpoint.
+    STATEFUL_OPERATOR_ALLOW_MULTIPLE_READ_ON_DRIVER.key -> "false",
     REGEX_PATTERN_COST_ESTIMATE_VERSION.key -> "0",
     RLIKE_SIMPLIFICATION_ENABLED.key -> "false",
     AVOID_DOUBLE_FILTER_EVAL_FOR_PYTHON_UDF.key -> "false",

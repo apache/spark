@@ -1367,6 +1367,51 @@ class FileBasedDataSourceSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-63483: file sources that support STRUCT also support OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq(true, false).foreach { useV1 =>
+        val useV1List = if (useV1) "csv,json,orc,parquet,text" else ""
+        withSQLConf(SQLConf.USE_V1_SOURCE_LIST.key -> useV1List) {
+          val value = "object('a', 1, 'n', array(object('b', 'x')))"
+          val schema = "o OBJECT<a INT, n ARRAY<OBJECT<b STRING>>>"
+          Seq("json", "orc", "parquet").foreach { format =>
+            withClue(s"$format, useV1 = $useV1: ") {
+              withTempDir { dir =>
+                val path = new File(dir, "t").getCanonicalPath
+                sql(s"SELECT $value AS o").write.format(format).mode("append").save(path)
+                val df = spark.read.schema(schema).format(format).load(path)
+                checkAnswer(df, Row(Row(1, Seq(Row("x")))))
+                checkAnswer(df.where("o.a = 1").selectExpr("o.n[0].b"), Row("x"))
+              }
+            }
+          }
+          Seq("csv" -> "CSV", "text" -> "Text").foreach { case (format, name) =>
+            withClue(s"$format, useV1 = $useV1: ") {
+              withTempDir { dir =>
+                val path = new File(dir, "t").getCanonicalPath
+                val write = intercept[AnalysisException] {
+                  sql("SELECT object('a', 1) AS o").write.format(format).mode("append").save(path)
+                }
+                val parameters = Map("columnName" -> "`o`", "format" -> name)
+                checkError(
+                  exception = write,
+                  condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+                  parameters = parameters + ("columnType" -> "\"OBJECT<a: INT NOT NULL>\""))
+                Seq("x").toDF().write.format(format).mode("overwrite").save(path)
+                checkError(
+                  exception = intercept[AnalysisException] {
+                    spark.read.schema("o OBJECT<a INT>").format(format).load(path).collect()
+                  },
+                  condition = "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE",
+                  parameters = parameters + ("columnType" -> "\"OBJECT<a: INT>\""))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-60518: Geospatial types cannot be used as partition columns") {
     // All of these file formats, including Parquet, do NOT support geospatial partition columns.
     val dataSources = Seq("csv", "json", "orc", "parquet", "text", "xml")

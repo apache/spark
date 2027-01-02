@@ -597,9 +597,78 @@ SELECT e.a FROM (SELECT array(object('a', 1), object('a', 2)) AS objs)
 SELECT transform(arr, x -> x.o.a), transform(arr, x -> x.o)
   FROM (SELECT array(named_struct('o', object('a', 1, 'b', 'x'))) AS arr);
 
--- ASSERT ERROR: a nested field of an OBJECT cannot be excluded, but the whole column can.
-SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o);
-SELECT * EXCEPT (o) FROM (SELECT 1 AS id, object('a', 1, 'b', 2) AS o);
+-- Star expansion returns the attributes in declaration order, as for a STRUCT (SPARK-63480).
+CREATE TEMPORARY VIEW object_star AS
+SELECT id, CASE WHEN id < 3 THEN object('b', id, 'a', 'x', 'n', object('y', id * 10, 'x', 'z')) END
+  AS o FROM VALUES (1), (2), (3) AS t(id);
+SELECT o.* FROM object_star ORDER BY b;
+SELECT id, object_star.o.n.*, o.* FROM object_star ORDER BY id;
+SELECT s.o.* FROM (SELECT named_struct('o', object('a', 1, 'b', named_struct('c', 2))) AS s);
+SELECT 1 AS id, o.* FROM (SELECT object() AS o);
+SELECT struct(o.*) AS s, coalesce(o.*) AS c FROM (SELECT object('a', 1, 'b', 2) AS o);
+-- ASSERT: the column names are those of the same query over a STRUCT.
+SELECT count(o.*), count(DISTINCT o.*) FROM object_star;
+SELECT count(o.*) FROM (SELECT named_struct('b', 1, 'a', 'x') AS o);
+SELECT o.b, count(*) FROM (SELECT o.* FROM object_star) AS o GROUP BY o.b ORDER BY o.b;
+SELECT o.* FROM (SELECT object('a', id % 2, 'b', 0) AS o FROM object_star)
+  GROUP BY o.a, o.b ORDER BY a;
+
+-- EXCEPT removes columns of the expansion, or attributes of an OBJECT, which stays an OBJECT.
+SELECT o.* EXCEPT (a, n) FROM object_star ORDER BY b;
+SELECT o.* EXCEPT (a, n.x) FROM object_star ORDER BY b;
+SELECT * EXCEPT (o) FROM object_star ORDER BY id;
+SELECT * EXCEPT (o.a) FROM object_star ORDER BY id;
+SELECT * EXCEPT (o.A, o.n.Y) FROM object_star ORDER BY id;
+SELECT typeof(o) FROM (SELECT * EXCEPT (o.b, o.n.y) FROM object_star) LIMIT 1;
+-- ASSERT: an OBJECT without attributes is left, and a NULL stays NULL.
+SELECT *, o IS NULL AS is_null, typeof(o) AS type
+  FROM (SELECT * EXCEPT (o.a, o.b, o.n) FROM object_star) ORDER BY id;
+SELECT * EXCEPT (s.o.a) FROM (SELECT named_struct('o', object('a', 1, 'b', 2), 'c', 3) AS s);
+SELECT * EXCEPT (o.s.a) FROM (SELECT object('s', named_struct('a', 1, 'b', 2), 'c', 3) AS o);
+-- ASSERT: the other attributes stay NOT NULL, so these casts are allowed.
+SELECT CAST(o AS OBJECT<b INT NOT NULL, n OBJECT<y INT NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.a, o.n.x) FROM object_star) ORDER BY id;
+SELECT CAST(o AS OBJECT<s STRUCT<n: OBJECT<y INT NOT NULL> NOT NULL> NOT NULL>)
+  FROM (SELECT * EXCEPT (o.s.n.x)
+    FROM (SELECT object('s', named_struct('n', object('x', 1, 'y', 2))) AS o));
+-- ASSERT: a NULL STRUCT or OBJECT around the rebuilt OBJECT stays NULL.
+SELECT * EXCEPT (o.s.n.x), o.s.n IS NULL AS is_null
+  FROM (SELECT object('s', IF(id = 1, named_struct('n', object('x', 1, 'y', 2)), NULL)) AS o
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null;
+SELECT * EXCEPT (s.o.a), s.o IS NULL AS is_null
+  FROM (SELECT IF(id = 1, named_struct('o', object('a', 1, 'b', 2)), NULL) AS s
+    FROM VALUES (1), (2) AS t(id)) ORDER BY is_null;
+SELECT * EXCEPT (rid, o.a, o.n.x) FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o)
+  ON id = rid ORDER BY id;
+SELECT id, o, o.n, o.n.y FROM VALUES (1), (2) AS l(id)
+  LEFT JOIN (SELECT * EXCEPT (o.a, o.n.x)
+    FROM (SELECT 1 AS rid, object('a', 1, 'b', 2, 'n', object('x', 3, 'y', 4)) AS o))
+  ON id = rid ORDER BY id;
+-- ASSERT: the generated column name shows the rebuilt value, as for a STRUCT.
+SELECT struct(* EXCEPT (o.a, o.n.x)) FROM object_star ORDER BY id;
+SELECT count(* EXCEPT (o.a, o.n.x)) FROM object_star;
+SELECT struct(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o);
+SELECT struct(* EXCEPT (o.n.x))
+  FROM (SELECT named_struct('n', named_struct('x', 1, 'y', 2)) AS o);
+-- ASSERT: the total of a ROLLUP is a NULL OBJECT.
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY ROLLUP (o)
+  ORDER BY o NULLS LAST;
+SELECT * EXCEPT (o.n.x) FROM (SELECT object('a', 1, 'n', object('x', 1, 'y', 2)) AS o)
+  GROUP BY ROLLUP (o) ORDER BY o NULLS LAST;
+
+-- ASSERT ERROR: the attribute does not exist, or is removed twice, or the value is not an OBJECT.
+SELECT o.* EXCEPT (missing) FROM object_star;
+SELECT * EXCEPT (o.missing) FROM object_star;
+SELECT * EXCEPT (o, o.a) FROM object_star;
+SELECT o.a.* FROM object_star;
+SELECT * EXCEPT (o.a) FROM (SELECT array(object('a', 1)) AS o);
+-- ASSERT ERROR: the error for an OBJECT rebuilt by * EXCEPT shows the rebuilt value.
+SELECT upper(* EXCEPT (o.n.x)) FROM (SELECT object('n', object('x', 1, 'y', 2)) AS o);
+-- ASSERT ERROR: the rebuilt OBJECT needs the whole `o`, not only the attributes that are left.
+SELECT * EXCEPT (o.a) FROM (SELECT object('a', 1, 'b', 2) AS o) GROUP BY o.b;
+
+DROP VIEW object_star;
 
 -- ASSERT ERROR: collection-wide field access is not supported on ARRAY<OBJECT>.
 SELECT array(object('a', 1)).a;
@@ -676,6 +745,53 @@ SELECT from_json('{"a":1}', 'OBJECT<_corrupt_record STRING, a INT>');
 SELECT from_json('{', 'OBJECT<a INT>', map('mode', 'FAILFAST'));
 -- ASSERT ERROR: the corrupt record column must be a nullable STRING.
 SELECT from_json('{', 'OBJECT<a INT, _corrupt_record INT>');
+
+-- ASSERT: to_xml writes an OBJECT like a STRUCT, at any depth (SPARK-63481).
+SELECT to_xml(object('a', 1, 'b', 'x'));
+SELECT to_xml(object('_id', 7, '_VALUE', 'x'), map('rowTag', 'r'));
+SELECT to_xml(object(
+  'o', object('_id', 1, 'x', 2),
+  'a', array(object('x', 3), object('x', 4)),
+  'm', map('k', object('x', 5)),
+  's', named_struct('o', object('x', 6))), map('rowTag', 'r'));
+SELECT to_xml(object('e', object(), 'n', CAST(NULL AS OBJECT<x INT>)));
+SELECT to_xml(object());
+SELECT to_xml(CAST(NULL AS OBJECT<a INT>));
+SELECT to_xml(object('v', parse_json('{"a":1}')), map('singleVariantColumn', 'v'));
+
+-- ASSERT: from_xml reads an OBJECT by attribute name, at any depth.
+SELECT from_xml('<p><b>x</b><a>1</a><c>true</c></p>', 'OBJECT<a INT, b STRING>');
+SELECT from_xml('<p id="7">x</p>', 'OBJECT<_id INT, _VALUE STRING>');
+SELECT from_xml('<p><o id="1"><x>2</x></o><s><o><x>3</x></o></s></p>',
+  'OBJECT<o OBJECT<x INT, _id INT>, s STRUCT<o OBJECT<x INT>>>');
+SELECT from_xml('<p><o><a>1</a></o></p>', 'o OBJECT<a INT>');
+SELECT from_xml('<p><o><a>1</a></o><o><a>2</a></o></p>', 'o ARRAY<OBJECT<a INT>>');
+SELECT from_xml('<p><m><k><a>1</a></k></m></p>', 'm MAP<STRING, OBJECT<a INT>>');
+SELECT from_xml('<p><o/><n>x</n></p>', 'OBJECT<o OBJECT<a INT>, n OBJECT<_VALUE STRING>>');
+SELECT from_xml('<p><d>31/12/2026</d></p>', 'OBJECT<d DATE>', map('dateFormat', 'dd/MM/yyyy'));
+SELECT from_xml('<p><o><a>1</a><b>2</b></o><c>3</c></p>',
+  'OBJECT<o OBJECT<a INT, xs_any STRING>, xs_any STRING>');
+SELECT from_xml('<p><O><A>1</A></O></p>', 'OBJECT<o OBJECT<a INT>>');
+SELECT from_xml(CAST(NULL AS STRING), 'OBJECT<a INT>');
+SELECT typeof(from_xml(to_xml(object('a', 1)), 'OBJECT<a INT>'));
+-- ASSERT: the inferred schema stays a STRUCT.
+SELECT schema_of_xml('<p><o><a>1</a></o></p>');
+
+-- ASSERT: malformed input follows the parse mode, and the corrupt record column is filled.
+SELECT from_xml('<p><a>1</p>', 'OBJECT<a INT>');
+SELECT from_xml('<p><a>x</a></p>', 'OBJECT<a INT, _corrupt_record STRING>');
+SELECT from_xml('<p><a>1</a></p>', 'OBJECT<_corrupt_record STRING, a INT>');
+-- ASSERT ERROR: FAILFAST rejects malformed input.
+SELECT from_xml('<p><a>1</p>', 'OBJECT<a INT>', map('mode', 'FAILFAST'));
+-- ASSERT ERROR: the corrupt record column must be a nullable STRING.
+SELECT from_xml('<p/>', 'OBJECT<a INT, _corrupt_record INT>');
+-- ASSERT ERROR: the names differ only in case, or the schema is not a row.
+SELECT from_xml('<p/>', 'OBJECT<a INT, A INT>');
+SELECT from_xml('<p/>', 'ARRAY<OBJECT<a INT>>');
+-- ASSERT ERROR: the type is disabled.
+SET spark.sql.objectType.enabled=false;
+SELECT from_xml('<p><a>1</a></p>', 'OBJECT<a INT>');
+SET spark.sql.objectType.enabled=true;
 
 -- ASSERT ERROR: a STRING does not cast to an OBJECT.
 SELECT CAST('{"a":1}' AS OBJECT<a INT>);

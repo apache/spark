@@ -2499,4 +2499,30 @@ class DataTypeSuite extends SparkFunSuite with SQLHelper {
       }
     }
   }
+
+  test("SPARK-63484: take the field metadata of another type at any depth") {
+    // Types that differ only in the field metadata, which is different for each field of a type.
+    def types(source: String, a: String, nullable: Boolean): Seq[DataType] = {
+      var count = 0
+      def field(name: String, dataType: DataType): StructField = {
+        count += 1
+        StructField(name, dataType, nullable,
+          new MetadataBuilder().putString("source", s"$source$count").build())
+      }
+      def obj: DataType = SqlObjectType(Array(field(a, IntegerType), field("b", StringType)))
+      Seq(
+        obj,
+        ArrayType(obj, nullable),
+        MapType(obj, obj, nullable),
+        StructType(Array(field("s", obj), field("t", ArrayType(obj, nullable)))),
+        SqlObjectType(Array(field("s", obj), field("m", MapType(obj, obj, nullable)))))
+    }
+    // The names and the nullability of `like` are not used.
+    val like = types("like", "x", nullable = true)
+    types("own", "a", nullable = false).zip(like).zip(types("like", "a", nullable = false))
+      .foreach { case ((dataType, like), expected) =>
+        assert(dataType !== expected)
+        assert(DataTypeUtils.withFieldMetadataOf(dataType, like) === expected)
+      }
+  }
 }

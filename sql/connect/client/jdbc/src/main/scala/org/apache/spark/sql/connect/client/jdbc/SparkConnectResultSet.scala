@@ -28,7 +28,7 @@ import java.util.Calendar
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.connect.client.SparkResult
 import org.apache.spark.sql.connect.client.jdbc.util.{JdbcErrorUtils, JdbcTypeUtils}
-import org.apache.spark.sql.types.{ArrayType, MapType, StructType, TimestampNTZType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, MapType, StructLike, TimestampNTZType, TimestampType}
 
 class SparkConnectResultSet(
     sparkResult: SparkResult[Row],
@@ -120,7 +120,7 @@ class SparkConnectResultSet(
   override def getString(columnIndex: Int): String = {
     getColumnValue(columnIndex, null: String) { idx =>
       sparkResult.schema(idx).dataType match {
-        case dt @ (_: ArrayType | _: MapType | _: StructType) =>
+        case dt @ (_: ArrayType | _: MapType | StructLike(_)) =>
           JdbcTypeUtils.toJson(currentRow.get(idx), dt)
         case _ =>
           currentRow.get(idx) match {

@@ -113,6 +113,9 @@ private[spark] class TaskContextImpl(
   @transient @volatile private[spark] var listenerHandoverWarnIntervalMs: Long =
     DEFAULT_LISTENER_HANDOVER_WARN_INTERVAL_MS
 
+  // The thread running the task and its completion listeners.
+  @transient private[spark] val taskThreadId: Long = Thread.currentThread().threadId
+
   // If defined, the corresponding task has been killed and this option contains the reason.
   @volatile private var reasonIfKilled: Option[String] = None
 

@@ -109,7 +109,9 @@ private[sql] object AvroUtils extends Logging {
       parsedOptions.useStableIdForUnionType,
       parsedOptions.stableIdPrefixForUnionType,
       parsedOptions.recursiveFieldMaxDepth).dataType match {
-      case t: StructType => Some(t)
+      // The schema of the rows is a STRUCT, also if the record is the one of an OBJECT, e.g. in a
+      // schema that the user gives.
+      case StructLike(fields) => Some(StructType(fields))
       case _ => throw new RuntimeException(
         s"""Avro schema cannot be converted to a Spark SQL StructType:
            |
@@ -125,7 +127,7 @@ private[sql] object AvroUtils extends Logging {
 
     case _: AtomicType => true
 
-    case st: StructType => st.forall { f => supportsDataType(f.dataType) }
+    case StructLike(fields) => fields.forall { f => supportsDataType(f.dataType) }
 
     case ArrayType(elementType, _) => supportsDataType(elementType)
 

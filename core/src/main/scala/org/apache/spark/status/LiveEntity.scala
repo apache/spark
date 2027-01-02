@@ -149,6 +149,7 @@ private class LiveTask(
         metrics.resultSerializationTime,
         metrics.memoryBytesSpilled,
         metrics.diskBytesSpilled,
+        metrics.diskSpillWriteTime,
         metrics.peakExecutionMemory,
         metrics.inputMetrics.bytesRead,
         metrics.inputMetrics.recordsRead,
@@ -235,6 +236,7 @@ private class LiveTask(
       taskMetrics.resultSerializationTime,
       taskMetrics.memoryBytesSpilled,
       taskMetrics.diskBytesSpilled,
+      taskMetrics.diskSpillWriteTime,
       taskMetrics.peakExecutionMemory,
       taskMetrics.inputMetrics.bytesRead,
       taskMetrics.inputMetrics.recordsRead,
@@ -407,6 +409,7 @@ private class LiveExecutorStageSummary(
       metrics.shuffleWriteMetrics.recordsWritten,
       metrics.memoryBytesSpilled,
       metrics.diskBytesSpilled,
+      metrics.diskSpillWriteTime,
       isExcluded,
       Some(peakExecutorMetrics).filter(_.isSet()),
       isExcluded)
@@ -510,6 +513,7 @@ private class LiveStage(var info: StageInfo) extends LiveEntity {
       resultSerializationTime = metrics.resultSerializationTime,
       memoryBytesSpilled = metrics.memoryBytesSpilled,
       diskBytesSpilled = metrics.diskBytesSpilled,
+      diskSpillWriteTime = metrics.diskSpillWriteTime,
       peakExecutionMemory = metrics.peakExecutionMemory,
       inputBytes = metrics.inputMetrics.bytesRead,
       inputRecords = metrics.inputMetrics.recordsRead,
@@ -761,6 +765,7 @@ private[spark] object LiveEntityHelpers {
       resultSerializationTime: Long,
       memoryBytesSpilled: Long,
       diskBytesSpilled: Long,
+      diskSpillWriteTime: Long,
       peakExecutionMemory: Long,
       inputBytesRead: Long,
       inputRecordsRead: Long,
@@ -796,6 +801,7 @@ private[spark] object LiveEntityHelpers {
       resultSerializationTime,
       memoryBytesSpilled,
       diskBytesSpilled,
+      diskSpillWriteTime,
       peakExecutionMemory,
       new v1.InputMetrics(
         inputBytesRead,
@@ -831,7 +837,7 @@ private[spark] object LiveEntityHelpers {
   // scalastyle:on argcount
 
   def createMetrics(default: Long): v1.TaskMetrics = {
-    createMetrics(default, default, default, default, default, default, default, default,
+    createMetrics(default, default, default, default, default, default, default, default, default,
       default, default, default, default, default, default, default, default, default,
       default, default, default, default, default, default, default, default, default,
       default, default, default, default, default, default, default, default)
@@ -868,6 +874,7 @@ private[spark] object LiveEntityHelpers {
       resultSerializationTime = updateMetricValue(m.resultSerializationTime),
       memoryBytesSpilled = updateMetricValue(m.memoryBytesSpilled),
       diskBytesSpilled = updateMetricValue(m.diskBytesSpilled),
+      diskSpillWriteTime = updateMetricValue(m.diskSpillWriteTime),
       peakExecutionMemory = updateMetricValue(m.peakExecutionMemory),
       inputBytesRead = updateMetricValue(m.inputMetrics.bytesRead),
       inputRecordsRead = updateMetricValue(m.inputMetrics.recordsRead),
@@ -915,6 +922,7 @@ private[spark] object LiveEntityHelpers {
       m1.resultSerializationTime + m2.resultSerializationTime * mult,
       m1.memoryBytesSpilled + m2.memoryBytesSpilled * mult,
       m1.diskBytesSpilled + m2.diskBytesSpilled * mult,
+      m1.diskSpillWriteTime + m2.diskSpillWriteTime * mult,
       m1.peakExecutionMemory + m2.peakExecutionMemory * mult,
       m1.inputMetrics.bytesRead + m2.inputMetrics.bytesRead * mult,
       m1.inputMetrics.recordsRead + m2.inputMetrics.recordsRead * mult,

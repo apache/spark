@@ -55,7 +55,7 @@ case class OrcTable(
 
     case _: AtomicType => true
 
-    case st: StructType => st.forall { f => supportsDataType(f.dataType) }
+    case StructLike(fields) => fields.forall { f => supportsDataType(f.dataType) }
 
     case ArrayType(elementType, _) => supportsDataType(elementType)
 

@@ -21,7 +21,7 @@ import java.sql.Connection
 
 import scala.util.Using
 
-import org.apache.spark.{SparkConf, SparkSQLFeatureNotSupportedException}
+import org.apache.spark.{SparkConf, SparkException, SparkSQLFeatureNotSupportedException}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -431,6 +431,37 @@ class MsSqlServerIntegrationSuite extends DockerJDBCIntegrationV2Suite with V2JD
       val grp = sql(s"SELECT flag IS NULL, COUNT(*) FROM $table GROUP BY flag")
       val grpRows = grp.collect().map(r => (r.getBoolean(0), r.getLong(1))).toSet
       assert(grpRows === Set((false, 1L), (true, 1L)))
+    }
+  }
+
+  test("SPARK-63226: boolean literals in IN are pushed down as 1 and 0") {
+    withSQLConf(SQLConf.LEGACY_MSSQLSERVER_BOOLEAN_IN_PUSHDOWN_ENABLED.key -> "false") {
+      val table = s"$catalogName.bit_in"
+      withTable(table) {
+        sql(s"CREATE TABLE $table (id INT, b BOOLEAN)")
+        sql(s"INSERT INTO $table VALUES (1, true), (2, false), (3, NULL)")
+        val df = sql(s"SELECT id FROM $table WHERE b IN (true, false)")
+        checkFilterPushed(df)
+        val query = getExternalEngineQuery(df.queryExecution.executedPlan)
+        assert(query.contains("\"b\" IN (1, 0)"), query)
+        checkAnswer(df, Seq(Row(1), Row(2)))
+        // Pushed, the NULL row would match as IIF("b" IN (1, 0), 1, 0) = 0.
+        val nullSafe = sql(s"SELECT id FROM $table WHERE (b IN (true, false)) <=> false")
+        checkFilterPushed(nullSafe, false)
+        checkAnswer(nullSafe, Seq.empty)
+
+        // `inputFiles` pushes the filter under the legacy conf. Recompiled in the tasks without
+        // it, the filter would be refused and drop out of the WHERE clause.
+        val legacy =
+          withSQLConf(SQLConf.LEGACY_MSSQLSERVER_BOOLEAN_IN_PUSHDOWN_ENABLED.key -> "true") {
+            val df = sql(s"SELECT id FROM $table WHERE (b IN (true, false)) <=> false")
+            df.inputFiles
+            df
+          }
+        // SQL Server rejects the legacy SQL, so the error shows the filter reached it.
+        val e = intercept[SparkException](legacy.collect())
+        assert(e.getMessage.contains("Incorrect syntax"), e.getMessage)
+      }
     }
   }
 

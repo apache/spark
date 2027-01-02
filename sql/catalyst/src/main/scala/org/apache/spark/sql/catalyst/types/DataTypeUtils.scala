@@ -61,6 +61,49 @@ object DataTypeUtils {
     equalsAsNullable(left, right, _ == _)
 
   /**
+   * Returns `dataType` with the metadata of the fields of `like`, which must have the same
+   * structure. Fields are matched by position.
+   */
+  def withFieldMetadataOf(dataType: DataType, like: DataType): DataType = {
+    def withMetadata(fields: Array[StructField], likeFields: Array[StructField]) =
+      fields.zip(likeFields).map { case (field, likeField) =>
+        field.copy(
+          dataType = withFieldMetadataOf(field.dataType, likeField.dataType),
+          metadata = likeField.metadata)
+      }
+
+    (dataType, like) match {
+      case (StructType(fields), StructType(likeFields)) =>
+        StructType(withMetadata(fields, likeFields))
+      case (obj: SqlObjectType, likeObj: SqlObjectType) =>
+        SqlObjectType(withMetadata(obj.fields, likeObj.fields))
+      case (ArrayType(elementType, containsNull), ArrayType(likeElementType, _)) =>
+        ArrayType(withFieldMetadataOf(elementType, likeElementType), containsNull)
+      case (MapType(keyType, valueType, containsNull), MapType(likeKeyType, likeValueType, _)) =>
+        MapType(
+          withFieldMetadataOf(keyType, likeKeyType),
+          withFieldMetadataOf(valueType, likeValueType),
+          containsNull)
+      case _ => dataType
+    }
+  }
+
+  /**
+   * Returns `dataType` with every OBJECT in it, at any depth, replaced by a STRUCT of the same
+   * fields. Values of both types have the same layout.
+   */
+  def objectsAsStructs(dataType: DataType): DataType = {
+    if (dataType.existsRecursively(_.isInstanceOf[SqlObjectType])) {
+      dataType.transformRecursively {
+        case SqlObjectType(fields) =>
+          StructType(fields.map(f => f.copy(dataType = objectsAsStructs(f.dataType))))
+      }
+    } else {
+      dataType
+    }
+  }
+
+  /**
    * Whether the types are equal except for nullability and field metadata. `sameName` compares the
    * field names of STRUCTs. In an OBJECT, all names must be equal, as for
    * [[DataType.equalsIgnoreFieldMetadata]].

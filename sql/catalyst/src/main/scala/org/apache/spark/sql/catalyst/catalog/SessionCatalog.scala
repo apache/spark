@@ -1274,6 +1274,9 @@ class SessionCatalog(
       case SchemaTypeEvolution => col
       case other => throw SparkException.internalError("Unexpected ViewSchemaMode")
     }
+    if (schemaMode != SchemaTypeEvolution) {
+      cast.setTagValue(Cast.BY_VIEW_SCHEMA, ())
+    }
     // TODO: views stored before SPARK-60876 can lack the CHAR/VARCHAR type of an outer column
     // returned by a subquery, and views stored before SPARK-62512 can lack the CHAR/VARCHAR type
     // of a column that has a comment in the CREATE VIEW column list. The stored metadata wins here
@@ -1883,7 +1886,9 @@ class SessionCatalog(
   }
 
   /**
-   * Replaces an existing procedure. The old procedure is read, and the new definition is
+   * Replaces an existing procedure. With `createIfMissing`, a name that holds no routine gets the
+   * new procedure, created from the same check and read of the name, and a name that holds a
+   * function fails with ROUTINE_KIND_CONFLICT. The old procedure is read, and the new definition is
    * serialized and size-checked, before anything is dropped, so a missing old procedure, or a new
    * definition that cannot be stored, for example one that is too large, fails before anything
    * changes. The metastore cannot replace the resources of a function, so the stored record of
@@ -1898,11 +1903,27 @@ class SessionCatalog(
    * another session completes between the second read and the drop is lost, and if creating the
    * new definition then fails, the record put back is the one that the second read found.
    */
-  def replaceProcedure(procedure: StoredProcedure): Unit = {
+  def replaceProcedure(procedure: StoredProcedure, createIfMissing: Boolean = false): Unit = {
     val ident = qualifyIdentifier(procedure.ident)
-    procedure.copyWithNewName(ident).toCatalogFunction
-    getProcedure(ident)
+    val record = procedure.copyWithNewName(ident).toCatalogFunction
     val db = ident.database.get
+    requireDbExists(db)
+    // This read decides the outcome, so a missing procedure is not read again.
+    storedFunction(db, ident.funcName) match {
+      case Some(old) if StoredProcedure.isSQLProcedure(old.className) =>
+        // The old record is decoded, as it is when the procedure is read.
+        StoredProcedure.fromCatalogFunction(old.copy(identifier = ident))
+      case None if createIfMissing =>
+        externalCatalog.createFunction(db, record)
+        // Another session may have dropped a function of this name that this session cached.
+        functionRegistry.dropFunction(ident)
+        tableFunctionRegistry.dropFunction(ident)
+        return
+      case Some(_) if createIfMissing =>
+        throw routineKindConflict(ident, "procedure", "function")
+      case _ =>
+        throw noSuchProcedure(ident)
+    }
     val dropped = dropStoredProcedure(db, ident.funcName).getOrElse(throw noSuchProcedure(ident))
     try {
       // Created under the name that was dropped, whatever the current database is by now.

@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.catalog._
 import org.apache.spark.sql.catalyst.catalog.ExternalCatalogUtils._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, QuotingUtils, TypeUtils}
+import org.apache.spark.sql.catalyst.util.{CaseInsensitiveMap, CharVarcharUtils, ObjectTypeEncoding, QuotingUtils, TypeUtils}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.DDLUtils
 import org.apache.spark.sql.execution.datasources.{PartitioningUtils, SourceOptions}
@@ -505,7 +505,9 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
     // clear the `varchar(n)` and `char(n)` and replace them with `string` as Spark 2 does not have
     // a type mapping for them in `DataType.nameToType`.
     // See `restoreHiveSerdeTable` for example.
-    val newSchema = CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema)
+    // OBJECT is stored as a STRUCT, which Spark versions without the OBJECT type can read.
+    val newSchema = ObjectTypeEncoding.encode(
+      CharVarcharUtils.replaceCharVarcharWithStringInSchema(schema))
     CatalogTable.splitLargeTableProp(
       DATASOURCE_SCHEMA,
       newSchema.json,
@@ -891,7 +893,7 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
       case None if table.isViewLike =>
         // If this is a view created by Spark 2.2 or higher versions, we should restore its schema
         // from table properties.
-        getSchemaFromTableProperties(table.properties).foreach { schemaFromTableProps =>
+        getSchemaFromTableProperties(table).foreach { schemaFromTableProps =>
           table = table.copy(schema = schemaFromTableProps)
         }
 
@@ -943,7 +945,10 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
 
     // If this is a Hive serde table created by Spark 2.1 or higher versions, we should restore its
     // schema from table properties.
-    val maybeSchemaFromTableProps = getSchemaFromTableProperties(table.properties)
+    // A Hive serde table cannot have an OBJECT, so a marker in the schema is only a copy that a
+    // Spark version without the type made from the metadata of another table's column.
+    val maybeSchemaFromTableProps =
+      readSchemaFromTableProperties(table)(ObjectTypeEncoding.removeMarkers)
     if (maybeSchemaFromTableProps.isDefined) {
       val schemaFromTableProps = maybeSchemaFromTableProps.get
       val partColumnNames = getPartitionColumnsFromTableProperties(table)
@@ -972,11 +977,14 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
     }
   }
 
-  private def getSchemaFromTableProperties(
-      tableProperties: Map[String, String]): Option[StructType] = {
-    CatalogTable.readLargeTableProp(tableProperties, DATASOURCE_SCHEMA).map { schemaJson =>
+  private def getSchemaFromTableProperties(table: CatalogTable): Option[StructType] =
+    readSchemaFromTableProperties(table)(ObjectTypeEncoding.decode(_, table.identifier.nameParts))
+
+  private def readSchemaFromTableProperties(table: CatalogTable)(
+      convertStored: StructType => StructType): Option[StructType] = {
+    CatalogTable.readLargeTableProp(table.properties, DATASOURCE_SCHEMA).map { schemaJson =>
       val parsed = DataType.fromJson(schemaJson).asInstanceOf[StructType]
-      CharVarcharUtils.getRawSchema(parsed)
+      CharVarcharUtils.getRawSchema(convertStored(parsed))
     }
   }
 
@@ -996,7 +1004,7 @@ private[spark] class HiveExternalCatalog(conf: SparkConf, hadoopConf: Configurat
     val partitionProvider = table.properties.get(TABLE_PARTITION_PROVIDER)
 
     val schemaFromTableProps =
-      getSchemaFromTableProperties(table.properties).getOrElse(new StructType())
+      getSchemaFromTableProperties(table).getOrElse(new StructType())
     val partColumnNames = getPartitionColumnsFromTableProperties(table)
     val reorderedSchema = reorderSchema(schema = schemaFromTableProps, partColumnNames)
 
@@ -1649,15 +1657,16 @@ object HiveExternalCatalog {
   }
 
   /**
-   * Reject TIMESTAMP_NTZ, FILE and UUID in Hive SerDe data columns before calling the
-   * metastore. For UUID, also check the storage type that Hive sees for a UDT.
+   * Reject TIMESTAMP_NTZ, FILE, UUID and OBJECT in Hive SerDe data columns before calling the
+   * metastore. For UUID and OBJECT, also check the storage type that Hive sees for a UDT.
    */
   private[hive] def verifyHiveSerdeDataColumnTypes(table: CatalogTable): Unit = {
     table.schema
       .filterNot(f => table.partitionColumnNames.contains(f.name))
       .find(_.dataType.existsRecursively {
-        case _: TimestampNTZType | _: FileType | _: UuidType => true
-        case udt: UserDefinedType[_] => TypeUtils.containsUuid(udt.sqlType)
+        case _: TimestampNTZType | _: FileType | _: UuidType | _: SqlObjectType => true
+        case udt: UserDefinedType[_] =>
+          TypeUtils.containsUuid(udt.sqlType) || TypeUtils.hasObjectType(udt.sqlType)
         case _ => false
       })
       .foreach { f =>

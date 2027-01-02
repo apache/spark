@@ -42,6 +42,9 @@ CREATE OR REPLACE TEMPORARY VIEW w AS SELECT o FROM u;
 SELECT o FROM w;
 CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', id) AS o FROM range(3);
 SELECT o, o.a FROM w;
+-- The attribute has a narrower type now, which the view casts to BIGINT.
+CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', int(id)) AS o FROM range(3);
+SELECT o, typeof(o) FROM w;
 -- ASSERT ERROR: the attribute has another type now.
 CREATE OR REPLACE TEMPORARY VIEW u AS SELECT object('a', string(id)) AS o FROM range(3);
 SELECT o FROM w;

@@ -248,9 +248,10 @@ private[sql] class AvroSerializer(
         val numFields = fields.length
         (getter, ordinal) => structConverter(getter.getStruct(ordinal, numFields))
 
-      case (st: StructType, UNION) =>
-        val unionConvertor = newComplexUnionConverter(st, avroType, catalystPath, avroPath)
-        val numFields = st.length
+      case (StructLike(fields), UNION) =>
+        val unionConvertor =
+          newComplexUnionConverter(StructType(fields), avroType, catalystPath, avroPath)
+        val numFields = fields.length
         (getter, ordinal) => unionConvertor(getter.getStruct(ordinal, numFields))
 
       case (DoubleType, UNION) if nonNullUnionTypes(avroType) == Set(FLOAT, DOUBLE) =>

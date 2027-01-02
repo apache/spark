@@ -21,7 +21,7 @@ import java.util.Locale
 
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.sources.{And, Filter}
-import org.apache.spark.sql.types.{AtomicType, BinaryType, DataType, StructField, StructType}
+import org.apache.spark.sql.types.{AtomicType, BinaryType, DataType, StructField, StructLike, StructType}
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -60,8 +60,8 @@ trait OrcFiltersBase {
         parentFieldNames: Seq[String] = Seq.empty): Seq[(String, OrcPrimitiveField)] = {
       fields.flatMap { f =>
         f.dataType match {
-          case st: StructType =>
-            getPrimitiveFields(st.fields.toImmutableArraySeq, parentFieldNames :+ f.name)
+          case StructLike(nested) =>
+            getPrimitiveFields(nested.toImmutableArraySeq, parentFieldNames :+ f.name)
           case BinaryType => None
           case _: AtomicType =>
             val fieldName = (parentFieldNames :+ f.name).quoted

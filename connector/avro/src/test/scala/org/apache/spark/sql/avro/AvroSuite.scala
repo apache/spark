@@ -4025,6 +4025,123 @@ abstract class AvroSuite
     }
   }
 
+  test("SPARK-63483: attribute names that Avro does not support") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t") {
+        Seq("STRUCT", "OBJECT").foreach { rowType =>
+          val e = intercept[AnalysisException] {
+            sql(s"CREATE TABLE t (o $rowType<`a b`: INT>) USING avro")
+          }
+          assert(e.getCondition === "INVALID_COLUMN_NAME_AS_PATH", rowType)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63483: an Avro union as an OBJECT") {
+    val avroSchema =
+      """{"type": "record", "name": "r", "fields": [
+        |  {"name": "u", "type": ["null", "int", "string"]}]}""".stripMargin
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      Seq("STRUCT<member0: INT, member1: STRING>", "OBJECT<member0 INT, member1 STRING>").foreach {
+        rowType =>
+          withTempPath { dir =>
+            val path = dir.getCanonicalPath
+            sql(s"SELECT CAST(col1 AS $rowType) AS u FROM VALUES " +
+              "(named_struct('member0', 1, 'member1', CAST(NULL AS STRING))), " +
+              "(named_struct('member0', NULL, 'member1', 'x')), (NULL)")
+              .write.format("avro").option("avroSchema", avroSchema).save(path)
+            val df = spark.read.schema(s"u $rowType").format("avro").load(path)
+            checkAnswer(df, Seq(Row(Row(1, null)), Row(Row(null, "x")), Row(null)))
+          }
+      }
+    }
+  }
+
+  test("SPARK-63485: read OBJECT columns of Avro files by path") {
+    withTempPath { dir =>
+      val path = dir.getCanonicalPath
+      val row = Row(Row(1, Seq(Row("x"))), Map("k" -> Row(2)), Row(Row(3)))
+      val columns = "o OBJECT<a: INT, n: ARRAY<OBJECT<b: STRING>>>, " +
+        "m MAP<STRING, OBJECT<c: INT>>, s STRUCT<p: OBJECT<d: INT>>"
+      val schema = withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+        sql("SELECT object('a', 1, 'n', array(object('b', 'x'))) AS o, " +
+          "map('k', object('c', 2)) AS m, named_struct('p', object('d', 3)) AS s")
+          .write.format("avro").save(path)
+        StructType.fromDDL(columns)
+      }
+      Seq("true", "false").foreach { enabled =>
+        withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> enabled) {
+          val df = spark.read.format("avro").load(path)
+          assert(df.schema.toNullable === schema)
+          checkAnswer(df, row)
+          val structs = columns.replace("OBJECT", "STRUCT")
+          checkAnswer(spark.read.schema(structs).format("avro").load(path), row)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63485: the root record of an Avro file is the one of an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        val df = sql("SELECT 1 AS a, object('b', 'x') AS o")
+        val root = SchemaConverters.toAvroType(SqlObjectType(df.schema.fields)).toString
+        df.write.format("avro").option("avroSchema", root).save(path)
+        val read = spark.read.format("avro").load(path)
+        assert(read.schema.simpleString === "struct<a:int,o:object<b:string>>")
+        checkAnswer(read, Row(1, Row("x")))
+      }
+    }
+  }
+
+  test("SPARK-63485: from_avro of a malformed OBJECT") {
+    // As for a STRUCT, the result is a row of NULLs.
+    val fields = Array(StructField("a", IntegerType), StructField("b", StringType))
+    val df = Seq(Array.empty[Byte]).toDF("v")
+    Seq(StructType(fields), SqlObjectType(fields)).foreach { dataType =>
+      val avroSchema = SchemaConverters.toAvroType(dataType).toString
+      val options = java.util.Collections.singletonMap("mode", "PERMISSIVE")
+      val read = df.select(avro.functions.from_avro($"v", avroSchema, options).as("r"))
+      assert(read.schema("r").dataType.typeName === dataType.typeName)
+      checkAnswer(read, Row(Row(null, null)))
+    }
+  }
+
+  test("SPARK-63485: to_avro and from_avro keep an OBJECT") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      val df = sql("SELECT object('a', 1, 'n', object('b', 'x')) AS o")
+      val avroSchema = SchemaConverters.toAvroType(df.schema("o").dataType).toString
+      val binary = avro.functions.to_avro($"o")
+      val read = df.select(avro.functions.from_avro(binary, avroSchema).as("o"))
+      assert(read.schema("o").dataType.sql === "OBJECT<a: INT NOT NULL, n: OBJECT<b: STRING " +
+        "NOT NULL> NOT NULL>")
+      checkAnswer(read, Row(Row(1, Row("x"))))
+    }
+  }
+
+  test("SPARK-63483: OBJECT columns of an Avro table") {
+    withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
+      withTable("t", "t2") {
+        sql("CREATE TABLE t (id INT, o OBJECT<a INT, n ARRAY<OBJECT<b STRING>>>) USING avro")
+        sql("INSERT INTO t VALUES " +
+          "(1, object('a', 1, 'n', array(object('b', 'x'), NULL))), (2, NULL)")
+        val rows = Seq(Row(1, Row(1, Seq(Row("x"), null))), Row(2, null))
+        checkAnswer(sql("SELECT * FROM t"), rows)
+        checkAnswer(sql("SELECT o.n[0].b FROM t WHERE o.a = 1"), Row("x"))
+        sql("CREATE TABLE t2 USING avro AS SELECT * FROM t")
+        checkAnswer(sql("SELECT * FROM t2"), rows)
+        assert(spark.table("t2").schema("o").dataType === spark.table("t").schema("o").dataType)
+      }
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        sql("SELECT object('a', 1) AS o").write.format("avro").save(path)
+        checkAnswer(spark.read.schema("o OBJECT<a INT>").format("avro").load(path), Row(Row(1)))
+      }
+    }
+  }
+
   test("SPARK-58814: Avro infers nested CHAR/VARCHAR schema and values") {
     withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
       withTempPath { dir =>
