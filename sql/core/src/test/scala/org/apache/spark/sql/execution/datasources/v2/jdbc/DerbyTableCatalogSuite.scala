@@ -35,6 +35,7 @@ class DerbyTableCatalogSuite extends SharedSparkSession {
       .set("spark.sql.catalog.derby", classOf[JDBCTableCatalog].getName)
       .set("spark.sql.catalog.derby.url", url)
       .set("spark.sql.catalog.derby.driver", "org.apache.derby.jdbc.EmbeddedDriver")
+      .set("spark.sql.catalog.derby.pushDownLimit", "true")
   }
 
   test("SPARK-42978: RENAME cannot qualify a new-table-Name with a schema-Name.") {
@@ -62,6 +63,16 @@ class DerbyTableCatalogSuite extends SharedSparkSession {
       sql("CREATE TABLE derby.test1.table1 (c1 decimal(38, 18))")
       sql("INSERT INTO derby.test1.table1 VALUES (1.123456789123456789)")
       checkAnswer(sql("SELECT * FROM derby.test1.table1"), Row(1.12345678912))
+    }
+  }
+
+  test("SPARK-63490: enforce LIMIT after ORDER BY when Derby cannot push down the limit") {
+    val table = "derby.test1.scores"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (score INT)")
+      sql(s"INSERT INTO $table VALUES (20), (10), (30)")
+      checkAnswer(sql(s"SELECT score FROM $table ORDER BY score DESC LIMIT 2"),
+        Seq(Row(30), Row(20)))
     }
   }
 }
