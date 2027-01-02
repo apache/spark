@@ -211,7 +211,16 @@ private[spark] object UIUtils extends Logging {
       request: HttpServletRequest,
       basePath: String = "",
       resource: String = ""): String = {
-    uiRoot(request) + basePath + resource
+    val root = uiRoot(request).stripSuffix("/")
+    val isAbsolute = basePath.startsWith("/") ||
+      basePath.startsWith("http://") || basePath.startsWith("https://")
+    val cleanBase = if (isAbsolute) basePath
+                    else if (basePath.nonEmpty) "/" + basePath
+                    else ""
+    val cleanResource = if (resource.startsWith("/")) resource
+                        else if (resource.nonEmpty) "/" + resource
+                        else ""
+    s"$root$cleanBase$cleanResource"
   }
 
   def commonHeaderNodes(request: HttpServletRequest): Seq[Node] = {
