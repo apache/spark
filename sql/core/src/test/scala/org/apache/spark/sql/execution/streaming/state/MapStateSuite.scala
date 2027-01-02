@@ -75,6 +75,30 @@ class MapStateSuite extends StateVariableSuiteBase {
     }
   }
 
+  test("overlapping MapState iterators return all entries") {
+    tryWithProviderResource(newStoreProviderWithStateVariable(true)) { provider =>
+      val handle = new StatefulProcessorHandleImpl(provider.getStore(0), UUID.randomUUID(),
+        stringEncoder, TimeMode.None())
+      val state = handle.getMapState[Int, Int]("testState", TTLConfig.NONE)
+      ImplicitGroupingKeyTracker.setImplicitKey("test_key")
+      state.updateValue(1, 101)
+      state.updateValue(2, 202)
+
+      val first = state.iterator()
+      val second = state.iterator()
+      val head = second.next()
+      // Both iterators now prefetch a different entry before either consumes it.
+      assert(first.hasNext)
+      assert(second.hasNext)
+
+      val expected = List(1 -> 101, 2 -> 202)
+      assert(first.toList.sorted === expected)
+      assert((head :: second.toList).sorted === expected)
+      assert(state.getValue(1) === 101)
+      assert(state.getValue(2) === 202)
+    }
+  }
+
   test("Map state operations for multiple map instances") {
     tryWithProviderResource(newStoreProviderWithStateVariable(true)) { provider =>
       val store = provider.getStore(0)

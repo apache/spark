@@ -6328,6 +6328,31 @@ class RocksDBSuite extends AlsoTestWithRocksDBFeatures with SharedSparkSession
     }
   }
 
+  test("overlapping RocksDB scans retain their prefetched rows") {
+    withTempDir { dir =>
+      withDB(dir.getCanonicalPath) { db =>
+        db.put("k1", "v1")
+        db.put("k2", "v2")
+        val expected = List("k1" -> "v1", "k2" -> "v2")
+
+        def checkScan(scan: => NextIterator[ByteArrayPair]): Unit = {
+          val first = scan
+          try {
+            assert(first.hasNext)
+            assert(scan.map(toStr).toList === expected)
+            assert(first.map(toStr).toList === expected)
+          } finally {
+            first.closeIfNeeded()
+          }
+        }
+
+        checkScan(db.iterator())
+        checkScan(db.prefixScan("k"))
+        checkScan(db.rangeScan(None, None))
+      }
+    }
+  }
+
   testWithColumnFamilies(
     "prefixScan returns only keys matching the prefix",
     TestWithBothChangelogCheckpointingEnabledAndDisabled) { colFamiliesEnabled =>

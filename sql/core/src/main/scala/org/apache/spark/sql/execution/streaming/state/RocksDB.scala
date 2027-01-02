@@ -196,7 +196,6 @@ class RocksDB(
     storeConf = conf.stateStoreConf
   )
 
-  private val byteArrayPair = new ByteArrayPair()
   // The open prefix and range scans of each task, which one completion listener per task closes.
   // A scan leaves its task's set when it is closed. Every task that opens a scan on this instance,
   // even a single one, stays a key until it completes, so its listener is registered once. Keyed
@@ -1642,6 +1641,8 @@ class RocksDB(
     }
 
     new NextIterator[ByteArrayPair] {
+      private val byteArrayPair = new ByteArrayPair()
+
       override protected def getNext(): ByteArrayPair = {
         if (iter.isValid) {
           val key = if (useColumnFamilies) {
@@ -1758,6 +1759,7 @@ class RocksDB(
    */
   private abstract class ScanIterator(releaseResources: () => Unit, pooled: Boolean)
     extends NextIterator[ByteArrayPair] {
+    protected final val byteArrayPair = new ByteArrayPair()
     val taskContext: TaskContext = TaskContext.get()
 
     override protected def close(): Unit = {
