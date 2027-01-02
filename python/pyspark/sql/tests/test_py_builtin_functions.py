@@ -20,13 +20,14 @@ from io import StringIO
 from pyspark.errors import PySparkTypeError, PySparkValueError
 from pyspark.sql import Column
 from pyspark.sql import functions as sf
-from pyspark.testing.utils import PySparkErrorTestUtils, ReusedPySparkTestCase
+from pyspark.testing.sqlutils import ReusedSQLTestCase
 
 
 class ColumnPyBuiltinFunctionsTestsMixin:
     def setUp(self):
         super().setUp()
-        self.column = sf.col("value")
+        self.df = self.spark.range(3).withColumnRenamed("id", "value")
+        self.columns = {"sf.col": sf.col("value"), "df.value": self.df.value}
 
     def assert_not_iterable(self, operation):
         with self.assertRaises(PySparkTypeError) as error:
@@ -38,206 +39,314 @@ class ColumnPyBuiltinFunctionsTestsMixin:
         )
 
     def test_iter(self):
-        self.assert_not_iterable(lambda: iter(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: iter(column))
 
     def test_len(self):
-        with self.assertRaises(TypeError):
-            len(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    len(column)
 
     def test_list(self):
-        self.assert_not_iterable(lambda: list(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: list(column))
 
     def test_tuple(self):
-        self.assert_not_iterable(lambda: tuple(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: tuple(column))
 
     def test_slice(self):
-        self.assertIsInstance(self.column[slice(1, 3)], Column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertIsInstance(column[slice(1, 3)], Column)
 
     def test_set(self):
-        self.assert_not_iterable(lambda: set(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: set(column))
 
     def test_frozenset(self):
-        self.assert_not_iterable(lambda: frozenset(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: frozenset(column))
 
     def test_dict(self):
-        with self.assertRaises(TypeError):
-            dict(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    dict(column)
 
     def test_sorted(self):
-        self.assert_not_iterable(lambda: sorted(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: sorted(column))
 
     def test_reversed(self):
-        with self.assertRaises(TypeError):
-            reversed(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    reversed(column)
 
     def test_enumerate(self):
-        self.assert_not_iterable(lambda: enumerate(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: enumerate(column))
 
     def test_zip(self):
-        self.assert_not_iterable(lambda: zip(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: zip(column))
 
     def test_map(self):
-        self.assert_not_iterable(lambda: map(str, self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: map(str, column))
 
     def test_filter(self):
-        self.assert_not_iterable(lambda: filter(None, self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: filter(None, column))
 
     def test_all(self):
-        self.assert_not_iterable(lambda: all(self.column))
-        with self.assertRaises(PySparkValueError) as error:
-            all([self.column])
-        self.assertEqual(error.exception.getCondition(), "CANNOT_CONVERT_COLUMN_INTO_BOOL")
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: all(column))
+                with self.assertRaises(PySparkValueError) as error:
+                    all([column])
+                self.assertEqual(error.exception.getCondition(), "CANNOT_CONVERT_COLUMN_INTO_BOOL")
 
     def test_any(self):
-        self.assert_not_iterable(lambda: any(self.column))
-        with self.assertRaises(PySparkValueError) as error:
-            any([self.column])
-        self.assertEqual(error.exception.getCondition(), "CANNOT_CONVERT_COLUMN_INTO_BOOL")
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: any(column))
+                with self.assertRaises(PySparkValueError) as error:
+                    any([column])
+                self.assertEqual(error.exception.getCondition(), "CANNOT_CONVERT_COLUMN_INTO_BOOL")
 
     def test_min(self):
-        self.assert_not_iterable(lambda: min(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: min(column))
 
     def test_max(self):
-        self.assert_not_iterable(lambda: max(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: max(column))
 
     def test_sum(self):
-        self.assert_not_iterable(lambda: sum(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assert_not_iterable(lambda: sum(column))
 
     def test_aiter(self):
-        with self.assertRaises(TypeError):
-            aiter(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    aiter(column)
 
     def test_anext(self):
-        with self.assertRaises(TypeError):
-            anext(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    anext(column)
 
     def test_next(self):
-        with self.assertRaises(TypeError):
-            next(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    next(column)
 
     def test_contains_operator(self):
-        with self.assertRaises(PySparkValueError) as error:
-            1 in self.column
-        self.check_error(
-            exception=error.exception,
-            errorClass="CANNOT_APPLY_IN_FOR_COLUMN",
-            messageParameters={},
-        )
-        self.assertIsInstance(self.column.contains("a"), Column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(PySparkValueError) as error:
+                    1 in column
+                self.check_error(
+                    exception=error.exception,
+                    errorClass="CANNOT_APPLY_IN_FOR_COLUMN",
+                    messageParameters={},
+                )
+                self.assertIsInstance(column.contains("a"), Column)
 
     def test_bool(self):
-        with self.assertRaises(PySparkValueError) as error:
-            bool(self.column)
-        self.assertEqual(error.exception.getCondition(), "CANNOT_CONVERT_COLUMN_INTO_BOOL")
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(PySparkValueError) as error:
+                    bool(column)
+                self.assertEqual(error.exception.getCondition(), "CANNOT_CONVERT_COLUMN_INTO_BOOL")
 
     def test_int(self):
-        with self.assertRaises(TypeError):
-            int(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    int(column)
 
     def test_float(self):
-        with self.assertRaises(TypeError):
-            float(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    float(column)
 
     def test_complex(self):
-        with self.assertRaises(TypeError):
-            complex(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    complex(column)
 
     def test_abs(self):
-        with self.assertRaises(TypeError):
-            abs(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    abs(column)
 
     def test_round(self):
-        with self.assertRaises(TypeError):
-            round(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    round(column)
 
     def test_pow(self):
-        self.assertIsInstance(pow(self.column, 2), Column)
-        self.assertIsInstance(pow(2, self.column), Column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertIsInstance(pow(column, 2), Column)
+                self.assertIsInstance(pow(2, column), Column)
+                result = self.df.select(pow(column, 2), pow(2, column)).collect()
+                self.assertEqual(
+                    sorted(tuple(row) for row in result), [(0.0, 1.0), (1.0, 2.0), (4.0, 4.0)]
+                )
 
     def test_divmod(self):
-        with self.assertRaises(TypeError):
-            divmod(self.column, 2)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    divmod(column, 2)
 
     def test_bin(self):
-        with self.assertRaises(TypeError):
-            bin(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    bin(column)
 
     def test_oct(self):
-        with self.assertRaises(TypeError):
-            oct(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    oct(column)
 
     def test_hex(self):
-        with self.assertRaises(TypeError):
-            hex(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    hex(column)
 
     def test_range(self):
-        with self.assertRaises(TypeError):
-            range(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    range(column)
 
     def test_str(self):
-        self.assertIn("value", str(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertIn("value", str(column))
 
     def test_repr(self):
-        self.assertIn("value", repr(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertIn("value", repr(column))
 
     def test_print(self):
-        output = StringIO()
-        print(self.column, file=output)
-        self.assertEqual(output.getvalue(), str(self.column) + "\n")
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                output = StringIO()
+                print(column, file=output)
+                self.assertEqual(output.getvalue(), str(column) + "\n")
 
     def test_ascii(self):
-        self.assertIn("value", ascii(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertIn("value", ascii(column))
 
     def test_format(self):
-        self.assertEqual(format(self.column), str(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertEqual(format(column), str(column))
 
     def test_chr(self):
-        with self.assertRaises(TypeError):
-            chr(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    chr(column)
 
     def test_ord(self):
-        with self.assertRaises(TypeError):
-            ord(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    ord(column)
 
     def test_bytes(self):
-        with self.assertRaises(TypeError):
-            bytes(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    bytes(column)
 
     def test_bytearray(self):
-        with self.assertRaises(TypeError):
-            bytearray(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    bytearray(column)
 
     def test_memoryview(self):
-        with self.assertRaises(TypeError):
-            memoryview(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    memoryview(column)
 
     def test_comparison_expression(self):
-        self.assertIsInstance(self.column == 1, Column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertIsInstance(column == 1, Column)
+                result = self.df.select(column == 1).collect()
+                self.assertEqual(sorted(row[0] for row in result), [False, False, True])
 
     def test_callable(self):
-        self.assertFalse(callable(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertFalse(callable(column))
 
     def test_dir(self):
-        self.assertIn("cast", dir(self.column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertIn("cast", dir(column))
 
     def test_getattr(self):
-        self.assertIsInstance(getattr(self.column, "field"), Column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertIsInstance(getattr(column, "field"), Column)
 
     def test_hasattr(self):
-        self.assertTrue(hasattr(self.column, "cast"))
-        self.assertFalse(hasattr(self.column, "__missing_column_attribute__"))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertTrue(hasattr(column, "cast"))
+                self.assertFalse(hasattr(column, "__missing_column_attribute__"))
 
     def test_hash(self):
-        with self.assertRaises(TypeError):
-            hash(self.column)
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                with self.assertRaises(TypeError):
+                    hash(column)
 
     def test_isinstance(self):
-        self.assertTrue(isinstance(self.column, Column))
+        for name, column in self.columns.items():
+            with self.subTest(column=name):
+                self.assertTrue(isinstance(column, Column))
 
 
-class ColumnPyBuiltinFunctionsTests(
-    ColumnPyBuiltinFunctionsTestsMixin, ReusedPySparkTestCase, PySparkErrorTestUtils
-):
+class ColumnPyBuiltinFunctionsTests(ColumnPyBuiltinFunctionsTestsMixin, ReusedSQLTestCase):
     pass
 
 
