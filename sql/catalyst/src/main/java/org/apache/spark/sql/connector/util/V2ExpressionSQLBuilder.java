@@ -46,6 +46,7 @@ import org.apache.spark.sql.connector.expressions.aggregate.GeneralAggregateFunc
 import org.apache.spark.sql.connector.expressions.aggregate.Sum;
 import org.apache.spark.sql.connector.expressions.aggregate.UserDefinedAggregateFunc;
 import org.apache.spark.sql.types.DataType;
+import org.apache.spark.sql.types.StringType;
 
 /**
  * The builder to generate SQL from V2 expressions.
@@ -130,9 +131,21 @@ public class V2ExpressionSQLBuilder {
         }
         case "IS_NULL" -> visitIsNull(visitIsNullOperand(e.children()[0]));
         case "IS_NOT_NULL" -> visitIsNotNull(visitIsNullOperand(e.children()[0]));
-        case "STARTS_WITH" -> visitStartsWith(build(e.children()[0]), build(e.children()[1]));
-        case "ENDS_WITH" -> visitEndsWith(build(e.children()[0]), build(e.children()[1]));
-        case "CONTAINS" -> visitContains(build(e.children()[0]), build(e.children()[1]));
+        case "STARTS_WITH", "ENDS_WITH", "CONTAINS" -> {
+          // The default visit methods build LIKE from the pattern rendered as a string literal,
+          // so a predicate whose pattern isSupportedLikePattern rejects, such as a column, is not
+          // supported.
+          if (!isSupportedLikePattern(name, e.children()[1])) {
+            yield visitUnexpectedExpr(expr);
+          }
+          String l = build(e.children()[0]);
+          String r = build(e.children()[1]);
+          yield switch (name) {
+            case "STARTS_WITH" -> visitStartsWith(l, r);
+            case "ENDS_WITH" -> visitEndsWith(l, r);
+            default -> visitContains(l, r);
+          };
+        }
         case "BOOLEAN_EXPRESSION" ->
           build(expr.children()[0]);
         case "+", "*", "/", "%", "&", "|", "^" ->
@@ -260,6 +273,24 @@ public class V2ExpressionSQLBuilder {
     return v + " IS NOT NULL";
   }
 
+  /**
+   * Whether the predicate {@code name} (STARTS_WITH, ENDS_WITH or CONTAINS) is built with
+   * {@code pattern}, its second argument. {@link #visitStartsWith}, {@link #visitEndsWith} and
+   * {@link #visitContains} build LIKE from the pattern rendered as a string literal, with its
+   * quotes removed, so the default accepts only a non-null string literal. For any other pattern,
+   * such as a column, the predicate goes to {@link #visitUnexpectedExpr}. A subclass that
+   * overrides one of those methods to render the pattern another way, e.g. as an argument of a
+   * native function, can accept more patterns for that predicate here. JDBC dialects do not use
+   * this hook: the JDBC SQL builder renders these predicates itself.
+   */
+  protected boolean isSupportedLikePattern(String name, Expression pattern) {
+    return pattern instanceof Literal<?> literal && literal.value() != null &&
+      literal.dataType() instanceof StringType;
+  }
+
+  /**
+   * Builds STARTS_WITH for a pattern that {@link #isSupportedLikePattern} accepts.
+   */
   protected String visitStartsWith(String l, String r) {
     // Remove quotes at the beginning and end.
     // e.g. converts "'str'" to "str".
@@ -267,6 +298,9 @@ public class V2ExpressionSQLBuilder {
     return likeWithEscape(l, escapeSpecialCharsForLikePattern(value) + "%");
   }
 
+  /**
+   * Builds ENDS_WITH for a pattern that {@link #isSupportedLikePattern} accepts.
+   */
   protected String visitEndsWith(String l, String r) {
     // Remove quotes at the beginning and end.
     // e.g. converts "'str'" to "str".
@@ -274,6 +308,9 @@ public class V2ExpressionSQLBuilder {
     return likeWithEscape(l, "%" + escapeSpecialCharsForLikePattern(value));
   }
 
+  /**
+   * Builds CONTAINS for a pattern that {@link #isSupportedLikePattern} accepts.
+   */
   protected String visitContains(String l, String r) {
     // Remove quotes at the beginning and end.
     // e.g. converts "'str'" to "str".
