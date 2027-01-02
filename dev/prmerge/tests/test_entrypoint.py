@@ -173,3 +173,51 @@ class RunPrmergeTestsTests(unittest.TestCase):
                 self.assertIn("If dev/prmerge/ is behind master", errors)
         self.assertEqual(self._run(passing), (True, ""))
         self.assertEqual(self._run(passing, symlink=True), (True, ""))
+
+
+class ImportGuardTests(unittest.TestCase):
+    def _run_script(self, setup):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        script = tmp / "merge_spark_pr.py"
+        script.write_bytes(Path(merge_spark_pr.__file__).read_bytes())
+        setup(tmp)
+        return subprocess.run(
+            # -E ignores PYTHONPATH so a committer's environment cannot shadow the missing fixture.
+            [sys.executable, "-E", str(script), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_missing_prmerge_or_title_prints_update_hint(self):
+        def empty_pkg(tmp):
+            (tmp / "prmerge").mkdir()
+            (tmp / "prmerge" / "__init__.py").touch()
+
+        def stale_title(tmp):
+            empty_pkg(tmp)
+            (tmp / "prmerge" / "title.py").write_text("# missing exports\n")
+
+        for name, setup in (
+            ("missing package", lambda tmp: None),
+            ("missing title module", empty_pkg),
+            ("missing symbol in title", stale_title),
+        ):
+            with self.subTest(name):
+                res = self._run_script(setup)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("refusing to merge", res.stderr)
+                self.assertIn("dev/prmerge/", res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+
+    def test_unrelated_import_error_keeps_traceback(self):
+        def broken_dep(tmp):
+            (tmp / "prmerge").mkdir()
+            (tmp / "prmerge" / "__init__.py").touch()
+            (tmp / "prmerge" / "title.py").write_text("import _nonexistent_dep_for_test\n")
+
+        res = self._run_script(broken_dep)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Traceback", res.stderr)
+        self.assertIn("_nonexistent_dep_for_test", res.stderr)
+        self.assertNotIn("refusing to merge", res.stderr)

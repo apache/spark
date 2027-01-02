@@ -46,10 +46,37 @@ import subprocess
 import sys
 import time
 import traceback
-from typing import Iterator, List, Optional, Union
+from typing import Optional, Union
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+# Like spark_merge_footer below, importable because this script's directory is on sys.path.
+try:
+    from prmerge.title import (
+        BRACKET_TAG_RE,
+        COMPONENTS,
+        LEADING_TAGS,
+        SPARK_ID_RE,
+        VERSION_TAG_RE,
+        Component,
+        Title,
+        bracketed,
+        is_net_revert,
+        leading_jira_ids,
+        leading_title_tags,
+        unwrap_wrappers,
+    )
+except ImportError as exc:
+    if __name__ != "__main__" or not (
+        exc.name == "prmerge" or (exc.name or "").startswith("prmerge.")
+    ):
+        raise
+    sys.stderr.write(
+        f"Could not import prmerge ({exc}); refusing to merge.\n"
+        "Update dev/merge_spark_pr.py and dev/prmerge/ together from master and retry.\n"
+    )
+    sys.exit(-1)
 
 # Shared with dev/pr_merge_status.py so the two committer tools agree on where a PR landed.
 # Importable because Python puts this script's own directory first on sys.path.
@@ -135,11 +162,13 @@ JIRA_BASE = "https://issues.apache.org/jira/browse"
 JIRA_API_BASE = "https://issues.apache.org/jira"
 # Prefix added to temporary branches
 BRANCH_PREFIX = "PR_TOOL"
-# Set to a truthy value to skip the check that compares this script against apache/spark master.
-# Intended for committers iterating on the merge script itself, where a local diff is expected.
+# Set to a truthy value to skip the check that compares the merge tooling against apache/spark
+# master. Intended for committers iterating on the merge tooling itself, where a local diff is
+# expected.
 SKIP_VERSION_CHECK = os.environ.get("SKIP_VERSION_CHECK", "")
-# Path of this script relative to the repo root, used to fetch the canonical copy from master.
-MERGE_SCRIPT_REPO_PATH = "dev/merge_spark_pr.py"
+# Paths of this script and its prmerge library relative to the repo root. A newer commit to
+# master that touches either one makes a local checkout stale.
+MERGE_TOOL_REPO_PATHS = ("dev/merge_spark_pr.py", "dev/prmerge")
 # Optional pre-push check offered by maybe_compile_check: a clean SBT compile of the main and
 # test sources in the backport's working tree. A smoke test, not CI: only the default modules
 # plus Hive, since the full CI profile list pulls in flaky ones. `clean` deletes every module's
@@ -2250,9 +2279,9 @@ def _backport_pr_title(pick_ref, title):
     except ValueError:
         return title
     version = pick_ref[len("branch-") :].upper()
-    if not _VERSION_TAG_RE.match(version):
+    if not VERSION_TAG_RE.match(version):
         return title
-    others = [c for c in parsed.components if not _VERSION_TAG_RE.match(c)]
+    others = [c for c in parsed.components if not VERSION_TAG_RE.match(c)]
     return str(Title(parsed.leading, [version] + others, parsed.text))
 
 
@@ -3720,7 +3749,7 @@ def check_linked_jira_issues(pr_num, title):
     # not warned about (see format_jira_verification). A follow-up inside the wrappers is
     # still warned about, as a plain follow-up is: its similarity check is skipped, so the
     # status warning is left to prompt a look at the ticket.
-    is_wrapped = bool(_unwrap_wrappers(title)[1]) and not is_followup
+    is_wrapped = bool(unwrap_wrappers(title)[1]) and not is_followup
     for jira_id, issue in linked_issues:
         print()
         print(
@@ -4363,7 +4392,7 @@ def jira_action(title: str) -> tuple[str, list[str]]:
     and [TRIVIAL] next to a leading JIRA id do not count), and
     otherwise ``"revert"`` or ``"resolve"``, with the leading JIRA ids as ``detail``; with
     no id, the committer enters one at the prompt. A title whose ``Revert "..."`` /
-    ``Reapply "..."`` wrappers net to a revert (see :func:`_is_net_revert`) is a revert.
+    ``Reapply "..."`` wrappers net to a revert (see :func:`is_net_revert`) is a revert.
     Whether JIRA is reachable is up to the caller.
 
     >>> jira_action("[SPARK-1234][SPARK-5678][SQL] Fix")
@@ -4390,11 +4419,11 @@ def jira_action(title: str) -> tuple[str, list[str]]:
         # this script, or a current PR title chosen on a backport, which is not parsed (see
         # jira_title_for_backport), has both. Such a title normally names the fix for that id,
         # so the id is updated.
-        tags -= _LEADING_TAGS
+        tags -= LEADING_TAGS
     skipped = [tag for tag in skip_jira_title_tags if tag in tags]
     if skipped:
         return "skip", skipped
-    return ("revert" if _is_net_revert(_unwrap_wrappers(title)[1]) else "resolve"), jira_ids
+    return ("revert" if is_net_revert(unwrap_wrappers(title)[1]) else "resolve"), jira_ids
 
 
 def update_jira_for_pr(pr_num, title, merge_branches, pr_title=None):
@@ -4447,7 +4476,7 @@ def update_jira_for_pr(pr_num, title, merge_branches, pr_title=None):
         elif action == "skip":
             todo = "JIRA would be skipped anyway, as the title %s has %s." % (
                 title.strip(),
-                _bracketed(detail),
+                bracketed(detail),
             )
         else:
             # "The revert" names what "the revert's branches" in describe_jira_action()'s
@@ -4470,7 +4499,7 @@ def update_jira_for_pr(pr_num, title, merge_branches, pr_title=None):
         print()
         print_error(
             "Skipping JIRA operations for PR #%s because title has %s."
-            % (pr_num, _bracketed(detail))
+            % (pr_num, bracketed(detail))
         )
         return
 
@@ -4500,11 +4529,6 @@ def update_jira_for_pr(pr_num, title, merge_branches, pr_title=None):
         jira_comment,
         title_components,
     )
-
-
-def _bracketed(tags):
-    """Format tags as in a title, e.g. ``[MINOR], [FOLLOWUP]``, for messages."""
-    return ", ".join("[%s]" % tag for tag in tags)
 
 
 def _joined(items: list[str]) -> str:
@@ -4565,7 +4589,7 @@ def describe_jira_action(action: str, detail: list[str], disabled: bool = False)
     'skip JIRA ([MINOR])'
     """
     if action == "skip":
-        return "skip JIRA (%s)" % _bracketed(detail)
+        return "skip JIRA (%s)" % bracketed(detail)
     if detail:
         ids = _joined(detail)
     elif not disabled:
@@ -4955,411 +4979,6 @@ def jira_ids_to_verify(title):
     return jira_ids
 
 
-class Component:
-    """A Spark PR-title tag, paired with its canonical JIRA component name.
-
-    ``jira_name`` is the canonical name of the SPARK JIRA component (e.g.
-    "Documentation"); empty for status markers like [MINOR] that are not
-    JIRA components but are still recognized in PR titles.
-
-    ``tag`` is the preferred PR-title abbreviation (uppercase, no brackets,
-    e.g. "DOC"). ``aliases`` lists other accepted spellings that resolve to
-    the same component (e.g. "DOCS", "DOCUMENTATION" -> "DOC").
-
-    ``primary`` marks components whose presence alone satisfies the merge-time
-    requirement. Non-primary JIRA components (e.g. [TEST], [SHUFFLE], [DEPLOY])
-    remain recognized — they normalize and pass through validation — but
-    they must be paired with a primary tag (e.g. [SQL][TEST]). Status
-    markers are never primary. [WIP] is intentionally absent from the
-    registry: a WIP PR should be aborted at the earlier WIP warning, not
-    merged.
-    """
-
-    def __init__(self, tag, aliases=(), primary=False, jira_name=""):
-        self.tag = tag
-        self.aliases = frozenset(aliases)
-        self.primary = primary
-        self.jira_name = jira_name
-
-    def matches(self, token):
-        return token == self.tag or token in self.aliases
-
-    @classmethod
-    def find(cls, token):
-        """Return the Component matching ``token`` (case-insensitive), or None."""
-        if token is None:
-            return None
-        token = token.strip().upper()
-        for c in COMPONENTS:
-            if c.matches(token):
-                return c
-        return None
-
-    @classmethod
-    def normalize(cls, token):
-        """Return the registered tag for ``token``, or the stripped, upper-cased token if none.
-
-        >>> Component.normalize(" follow-up "), Component.normalize(" bogus ")
-        ('FOLLOWUP', 'BOGUS')
-        """
-        c = cls.find(token)
-        return c.tag if c is not None else token.strip().upper()
-
-
-# Full SPARK JIRA component list (sorted alphabetically by tag), followed
-# by status markers. Keep in sync with the components in JIRA — fetch the
-# current list with:
-#   curl -s https://issues.apache.org/jira/rest/api/2/project/SPARK/components
-# A `primary=True` marker indicates the tag alone satisfies the merge-time
-# component requirement; non-primary JIRA components must be paired with a
-# primary one (e.g. [SQL][TEST], [CORE][SHUFFLE]). Status
-# markers leave `jira_name` empty.
-COMPONENTS = (
-    Component("BLOCK_MANAGER", jira_name="Block Manager"),
-    Component("BUILD", primary=True, jira_name="Build"),
-    Component("CONNECT", primary=True, jira_name="Connect"),
-    Component("CORE", ("SPARK_CORE",), primary=True, jira_name="Spark Core"),
-    Component("DEPLOY", jira_name="Deploy"),
-    Component("DOC", ("DOCS", "DOCUMENTATION"), primary=True, jira_name="Documentation"),
-    Component("DOCKER", primary=True, jira_name="Spark Docker"),
-    Component("EC2", jira_name="EC2"),
-    Component("EXAMPLES", ("EXAMPLE",), primary=True, jira_name="Examples"),
-    Component("GRAPH", ("GRAPHFRAME", "GRAPHFRAMES"), primary=True, jira_name="Graph"),
-    Component("GRAPHX", primary=True, jira_name="GraphX"),
-    Component("INFRA", ("PROJECT_INFRA",), primary=True, jira_name="Project Infra"),
-    Component("IO", jira_name="Input/Output"),
-    Component("JAVA", ("JAVA_API", "JAVAAPI"), jira_name="Java API"),
-    Component("K8S", ("KUBERNETES",), primary=True, jira_name="Kubernetes"),
-    Component("MESOS", jira_name="Mesos"),
-    Component("ML", primary=True, jira_name="ML"),
-    Component("MLLIB", primary=True, jira_name="MLlib"),
-    Component("OPTIMIZER", jira_name="Optimizer"),
-    Component("PROTOBUF", jira_name="Protobuf"),
-    Component("PS", primary=True, jira_name="Pandas API on Spark"),
-    Component("PYTHON", ("PYSPARK",), primary=True, jira_name="PySpark"),
-    Component("R", ("SPARKR",), primary=True, jira_name="R"),
-    Component("REPL", ("SHELL", "SPARK_SHELL"), jira_name="Spark Shell"),
-    Component("SCHEDULER", jira_name="Scheduler"),
-    Component("SDP", ("PIPELINES",), primary=True, jira_name="Declarative Pipelines"),
-    Component("SECURITY", primary=True, jira_name="Security"),
-    Component("SHUFFLE", jira_name="Shuffle"),
-    Component("SQL", primary=True, jira_name="SQL"),
-    Component("SS", primary=True, jira_name="Structured Streaming"),
-    Component("STREAMING", ("DSTREAM", "DSTREAMS"), primary=True, jira_name="DStreams"),
-    Component("SUBMIT", jira_name="Spark Submit"),
-    Component("TEST", ("TESTS", "TEST-ONLY", "TESTS-ONLY"), jira_name="Tests"),
-    Component("UDF", primary=True, jira_name="UDF"),
-    Component("UI", ("WEBUI", "WEB_UI"), primary=True, jira_name="Web UI"),
-    Component("WINDOWS", primary=True, jira_name="Windows"),
-    Component("YARN", primary=True, jira_name="YARN"),
-    # Status markers — recognized in PR titles, but not JIRA components.
-    Component("FOLLOWUP", ("FOLLOW-UP",)),
-    Component("MINOR"),
-    Component("TRIVIAL"),
-)
-
-
-_BRACKET_TAG_RE = re.compile(r"\[\s*([A-Za-z0-9._-]+)\s*\]")
-_SPARK_ID_RE = re.compile(r"^SPARK-\d+$", re.IGNORECASE)
-_VERSION_TAG_RE = re.compile(r"^\d+\.(\d+|X)$")
-_LEADING_TAGS = frozenset({"MINOR", "TRIVIAL"})
-# A SPARK id that opens a title without brackets, e.g. the old subject "SPARK-49004".
-_BARE_SPARK_ID_RE = re.compile(r"SPARK-[0-9]+\b", re.IGNORECASE | re.ASCII)
-# A Revert "..." / Reapply "..." wrapper, which prepare_merge_title() keeps in the PR title.
-_WRAPPER_RE = re.compile(r'(Revert|Reapply) "(.*)"', re.DOTALL)
-# Revert or Reapply, or a form of either such as Reverting, Reapplied, or Re-apply, still
-# opening a title after unwrapping, e.g. 'Revert [SPARK-N] ...', which check_wrapped_title()
-# warns about. Case is ignored, as older subjects include 'revert [SPARK-N] ...'.
-_WRAPPER_WORD_RE = re.compile(r"Revert|Re-?appl", re.IGNORECASE)
-# A quote, or one word and a quote with at most one space between, opening a title after
-# unwrapping, e.g. the doubled quote in 'Revert ""[SPARK-N] ...""' or the misspelled wrapper
-# in 'Revert "Reaply "[SPARK-N] ...""', which check_wrapped_title() warns about too.
-_WRAPPER_LIKE_RE = re.compile(r'"|[A-Za-z][A-Za-z-]* ?"')
-
-
-def _iter_bracket_tags(raw: str) -> Iterator[tuple[str, int]]:
-    """Yield ``(TAG, end)`` for each tag in the leading run of bracket tags of ``raw``.
-
-    ``TAG`` is upper-cased, and ``end`` is the position just past the tag and
-    the spaces that follow it.  Scanning stops at the first position where no
-    complete bracket tag starts.
-
-    >>> list(_iter_bracket_tags("[SPARK-1] [sql]Fix [X]"))
-    [('SPARK-1', 10), ('SQL', 15)]
-    """
-    pos = 0
-    while m := _BRACKET_TAG_RE.match(raw, pos):
-        pos = m.end()
-        while pos < len(raw) and raw[pos] == " ":
-            pos += 1
-        yield m.group(1).upper(), pos
-
-
-class Title:
-    """Structured PR title: SPARK refs, component tags, and body.
-
-    ``leading``    — SPARK-NNNNN IDs and [MINOR]/[TRIVIAL] markers, in order.
-    ``components`` — all other bracket tags, in order.
-    ``text``       — body text following the bracket sequence.
-
-    >>> t = Title.parse("[SPARK-1234][SQL] Fix something")
-    >>> t.leading, t.components, t.text
-    (['SPARK-1234'], ['SQL'], 'Fix something')
-    >>> str(t)
-    '[SPARK-1234][SQL] Fix something'
-    >>> t = Title.parse("[SPARK-1234][SQL][FOLLOWUP] Fix something")
-    >>> t.leading, t.components, t.text
-    (['SPARK-1234'], ['SQL', 'FOLLOWUP'], 'Fix something')
-    >>> str(t)
-    '[SPARK-1234][SQL][FOLLOWUP] Fix something'
-    >>> t = Title.parse("[SPARK-1234]")
-    >>> t.leading, t.components, t.text
-    (['SPARK-1234'], [], '')
-    >>> str(t)
-    '[SPARK-1234]'
-    """
-
-    def __init__(
-        self,
-        leading: List[str],
-        components: List[str],
-        text: str,
-    ) -> None:
-        self.leading = leading
-        self.components = components
-        self.text = text
-
-    @classmethod
-    def parse(cls, raw: str) -> "Title":
-        """Parse a PR title string into a :class:`Title`.
-
-        A title must open with a leading tag ([SPARK-NNNNN], [MINOR], or
-        [TRIVIAL]); otherwise :exc:`ValueError` is raised.  Subsequent bracket
-        tokens (spaces trimmed, separated by optional whitespace) go to
-        ``components``.  The remainder is ``text``.
-
-        >>> t = Title.parse("[SPARK-1234][SQL][TESTS] Fix something")
-        >>> t.leading, t.components, t.text
-        (['SPARK-1234'], ['SQL', 'TESTS'], 'Fix something')
-        >>> t = Title.parse("  [ SPARK-1234 ]  [ SQL ] [  TESTS  ]   Fix something")
-        >>> t.leading, t.components, t.text
-        (['SPARK-1234'], ['SQL', 'TESTS'], 'Fix something')
-        >>> t = Title.parse("[SPARK-1234 ][ sql ][ followup ] Fix")
-        >>> t.leading, t.components, t.text
-        (['SPARK-1234'], ['SQL', 'FOLLOWUP'], 'Fix')
-        >>> str(t)
-        '[SPARK-1234][SQL][FOLLOWUP] Fix'
-        >>> Title.parse("[MINOR] Fix typo").leading
-        ['MINOR']
-        >>> t = Title.parse("[spark-1234][sql][followup] Fix")
-        >>> t.leading, t.components
-        (['SPARK-1234'], ['SQL', 'FOLLOWUP'])
-        >>> Title.parse("[SPARK-1234][SPARK-5678][SQL] Fix").leading
-        ['SPARK-1234', 'SPARK-5678']
-        >>> Title.parse("[SPARK-1234][4.X][SQL] Fix").components
-        ['4.X', 'SQL']
-        >>> Title.parse("[SPARK-1234][SQL][4.2] Fix").components
-        ['SQL', '4.2']
-        >>> Title.parse("[SQL] Fix")
-        Traceback (most recent call last):
-            ...
-        ValueError: title must start with [SPARK-NNNNN], [MINOR], or [TRIVIAL]: '[SQL] Fix'
-        >>> Title.parse("No brackets")
-        Traceback (most recent call last):
-            ...
-        ValueError: title must start with [SPARK-NNNNN], [MINOR], or [TRIVIAL]: 'No brackets'
-        >>> Title.parse("[SPARK-1234][SQL][SPARK-123] Fix")
-        Traceback (most recent call last):
-            ...
-        ValueError: [SPARK-NNNNN] tags must all appear before other tags: '[SPARK-1234][SQL][SPARK-123] Fix'
-        >>> Title.parse("[SPARK-1234][MINOR][SQL] Fix")
-        Traceback (most recent call last):
-            ...
-        ValueError: [SPARK-NNNNN], [MINOR], and [TRIVIAL] cannot coexist
-        >>> Title.parse("[MINOR][TRIVIAL][SQL] Fix")
-        Traceback (most recent call last):
-            ...
-        ValueError: [SPARK-NNNNN], [MINOR], and [TRIVIAL] cannot coexist
-        """
-        leading: List[str] = []
-        components: List[str] = []
-
-        raw = raw.strip()
-        m0 = _BRACKET_TAG_RE.match(raw)
-        first = m0.group(1).upper() if m0 else ""
-        if not (_SPARK_ID_RE.match(first) or first in _LEADING_TAGS):
-            raise ValueError("title must start with [SPARK-NNNNN], [MINOR], or [TRIVIAL]: %r" % raw)
-
-        past_leading = False
-        end = 0
-        for tag, end in _iter_bracket_tags(raw):
-            if _SPARK_ID_RE.match(tag):
-                if past_leading:
-                    raise ValueError(
-                        "[SPARK-NNNNN] tags must all appear before other tags: %r" % raw
-                    )
-                leading.append(tag)
-            elif tag in _LEADING_TAGS:
-                leading.append(tag)
-            else:
-                components.append(tag)
-                past_leading = True
-
-        text = raw[end:].lstrip()
-        markers = [t for t in leading if t in _LEADING_TAGS]
-        if len(markers) > 1 or (markers and len(leading) > len(markers)):
-            raise ValueError("[SPARK-NNNNN], [MINOR], and [TRIVIAL] cannot coexist")
-        return cls(leading, components, text)
-
-    def __str__(self) -> str:
-        parts = "".join("[%s]" % t for t in self.leading)
-        parts += "".join("[%s]" % c for c in self.components)
-        if not self.text:
-            return parts
-        return parts + (" " if parts else "") + self.text
-
-
-def _unwrap_wrappers(title: str) -> tuple[str, list[str]]:
-    """Return the innermost title and the wrapper words (``Revert``/``Reapply``), outermost first.
-
-    ``prepare_merge_title()`` keeps Revert and Reapply PR titles as they are, apart
-    from surrounding whitespace, so the JIRA id, leading markers, and components all
-    live inside the quotes.  Unwrapping lets the id-extraction and skip-tag logic see
-    them, and the wrapper words decide the direction (see :func:`_is_net_revert`).
-    Wrappers are stripped repeatedly, so a revert-of-revert (``Revert "Revert "...""``),
-    including mixed ``Revert``/``Reapply`` nesting, is reduced to its innermost title.
-    Surrounding whitespace is stripped from the title and from each unwrapped layer.  A
-    title without such a wrapper is otherwise returned unchanged, with no words.
-
-    >>> _unwrap_wrappers('Revert "[SPARK-1234][SQL] Fix"')
-    ('[SPARK-1234][SQL] Fix', ['Revert'])
-    >>> _unwrap_wrappers('Reapply "[SPARK-1234][SQL] Fix"')
-    ('[SPARK-1234][SQL] Fix', ['Reapply'])
-    >>> _unwrap_wrappers('Revert "Revert "[SPARK-1234][SQL] Fix""')
-    ('[SPARK-1234][SQL] Fix', ['Revert', 'Revert'])
-    >>> _unwrap_wrappers('Revert "Reapply "[SPARK-1234][SQL] Fix""')
-    ('[SPARK-1234][SQL] Fix', ['Revert', 'Reapply'])
-    >>> _unwrap_wrappers(' Revert " Reapply " [SPARK-1234][SQL] Fix"" ')
-    ('[SPARK-1234][SQL] Fix', ['Revert', 'Reapply'])
-    >>> _unwrap_wrappers('[SPARK-1234][SQL] Fix')
-    ('[SPARK-1234][SQL] Fix', [])
-    >>> _unwrap_wrappers('Revert "')
-    ('Revert "', [])
-    """
-    title = title.strip()
-    words = []
-    while m := _WRAPPER_RE.fullmatch(title):
-        words.append(m.group(1))
-        title = m.group(2).strip()
-    return title, words
-
-
-def _is_net_revert(words: list[str]) -> bool:
-    """Whether the wrapper words from :func:`_unwrap_wrappers` net to a revert.
-
-    A net revert takes the revert path of :func:`update_jira_for_pr`, which offers to remove
-    unreleased fix versions instead of resolving. The direction is decided by all the
-    wrappers (see :func:`_unwrap_wrappers`), not only the outermost one: each ``Revert``
-    flips it, while a ``Reapply``, which git uses for a revert of a revert, flips it twice
-    and so leaves it unchanged. So the title is a revert when it has an odd number of
-    ``Revert`` wrappers.
-
-    >>> for t in ('[SPARK-1234][SQL] Fix',
-    ...           'Revert "[SPARK-1234][SQL] Fix"',
-    ...           'Reapply "[SPARK-1234][SQL] Fix"',
-    ...           'Revert "Revert "[SPARK-1234][SQL] Fix""',
-    ...           'Revert "Reapply "[SPARK-1234][SQL] Fix""',
-    ...           'Reapply "Revert "[SPARK-1234][SQL] Fix""',
-    ...           'Reapply "Reapply "[SPARK-1234][SQL] Fix""',
-    ...           'Revert "Revert "Revert "[SPARK-1234][SQL] Fix\"\"\"',
-    ...           'Revert "Reapply "Revert "[SPARK-1234][SQL] Fix\"\"\"',
-    ...           ' Revert "[SPARK-1234][SQL] Fix" ',
-    ...           'Revert "',
-    ...           'Reapply "'):
-    ...     print(_is_net_revert(_unwrap_wrappers(t)[1]), repr(t))
-    False '[SPARK-1234][SQL] Fix'
-    True 'Revert "[SPARK-1234][SQL] Fix"'
-    False 'Reapply "[SPARK-1234][SQL] Fix"'
-    False 'Revert "Revert "[SPARK-1234][SQL] Fix""'
-    True 'Revert "Reapply "[SPARK-1234][SQL] Fix""'
-    True 'Reapply "Revert "[SPARK-1234][SQL] Fix""'
-    False 'Reapply "Reapply "[SPARK-1234][SQL] Fix""'
-    True 'Revert "Revert "Revert "[SPARK-1234][SQL] Fix\"\"\"'
-    False 'Revert "Reapply "Revert "[SPARK-1234][SQL] Fix\"\"\"'
-    True ' Revert "[SPARK-1234][SQL] Fix" '
-    False 'Revert "'
-    False 'Reapply "'
-    """
-    return words.count("Revert") % 2 == 1
-
-
-def leading_jira_ids(title: str) -> list[str]:
-    """Return the JIRA ids that open ``title``, in order, upper-cased, without duplicates.
-
-    ``Revert "..."`` / ``Reapply "..."`` wrappers, including nested ones, are
-    stripped first (see :func:`_unwrap_wrappers`), so those PRs still yield the
-    wrapped id.  The ids are the run of ``[SPARK-N]`` bracket tags at the start
-    of the title.  Scanning stops at the first other tag, so a SPARK id later in
-    the title, such as a reference to a related ticket in the body, is not
-    collected.  The tags after the ids are not validated, so a title that
-    :meth:`Title.parse` rejects, such as ``[SPARK-1234][SQL][MINOR] Fix``, still
-    yields its id.  A title that opens with a bare id instead of a bracket, such
-    as the old subject ``SPARK-49004``, yields only that first id.  Any other
-    title, including one whose id follows another tag, yields an empty list.
-
-    >>> leading_jira_ids("[SPARK-1234][SPARK-5678][SQL] Follow up to SPARK-9999")
-    ['SPARK-1234', 'SPARK-5678']
-    >>> leading_jira_ids('Reapply "[SPARK-1234][SQL] Fix"')
-    ['SPARK-1234']
-    >>> leading_jira_ids('Revert "Revert "[SPARK-1234][SQL] Fix""')
-    ['SPARK-1234']
-    >>> leading_jira_ids("[SPARK-1234][spark-1234] Fix")
-    ['SPARK-1234']
-    >>> leading_jira_ids("[SPARK-123456][SQL] Fix")
-    ['SPARK-123456']
-    >>> leading_jira_ids("[SPARK-1234][SQL][MINOR] Fix")
-    ['SPARK-1234']
-    >>> leading_jira_ids('Revert " [SPARK-1234][SQL][MINOR] Fix"')
-    ['SPARK-1234']
-    >>> leading_jira_ids('Revert "SPARK-49004"')
-    ['SPARK-49004']
-    >>> leading_jira_ids('Revert "SPARK-9545, SPARK-9547: Fix"')
-    ['SPARK-9545']
-    >>> leading_jira_ids("[MINOR][SQL] Fix typo")
-    []
-    >>> leading_jira_ids("[WIP][SPARK-1234] Fix")
-    []
-    >>> leading_jira_ids("No leading tag, mentions SPARK-5678")
-    []
-    """
-    title = _unwrap_wrappers(title)[0]
-    m = _BARE_SPARK_ID_RE.match(title)
-    if m:
-        return [m.group(0).upper()]
-    ids = []
-    for tag, _ in _iter_bracket_tags(title):
-        if not _SPARK_ID_RE.match(tag):
-            break
-        ids.append(tag)
-    return list(dict.fromkeys(ids))
-
-
-def leading_title_tags(title: str) -> set[str]:
-    """Return the tags in the leading run of bracket tags of ``title``, normalized.
-
-    ``Revert "..."`` / ``Reapply "..."`` wrappers are stripped first (see
-    :func:`_unwrap_wrappers`), and aliases are normalized (see
-    :meth:`Component.normalize`).  Like :func:`leading_jira_ids`, the run is not
-    validated, so a title that :meth:`Title.parse` rejects still yields its tags.
-
-    >>> sorted(leading_title_tags('Revert "[SPARK-1234][FOLLOW-UP][SQL][MINOR] Fix [X]"'))
-    ['FOLLOWUP', 'MINOR', 'SPARK-1234', 'SQL']
-    >>> leading_title_tags("SPARK-49004")
-    set()
-    """
-    return {Component.normalize(tag) for tag, _ in _iter_bracket_tags(_unwrap_wrappers(title)[0])}
-
-
 def prompt_for_components():
     """
     Prompt the committer for component(s) when the PR title lacks a primary
@@ -5401,7 +5020,7 @@ def prompt_for_components():
         invalid = [
             t
             for t in components
-            if not _BRACKET_TAG_RE.fullmatch("[%s]" % t) or _SPARK_ID_RE.match(t)
+            if not BRACKET_TAG_RE.fullmatch("[%s]" % t) or SPARK_ID_RE.match(t)
         ]
         if invalid:
             print_error(
@@ -5409,12 +5028,12 @@ def prompt_for_components():
                 % ", ".join(invalid)
             )
             continue
-        markers = [t for t in components if t in _LEADING_TAGS]
+        markers = [t for t in components if t in LEADING_TAGS]
         if markers:
             print_error(
                 "%s cannot be entered here. A PR without a JIRA ticket puts [MINOR] or "
                 "[TRIVIAL] at the start of its title instead; a PR with one cannot be marked so."
-                % _bracketed(markers)
+                % bracketed(markers)
             )
             continue
         if not has_primary:
@@ -5439,7 +5058,7 @@ def prepare_merge_title(raw_title: str) -> str:
     them. A title that changes is printed.
     """
     title = raw_title.strip()
-    if not _unwrap_wrappers(title)[1]:
+    if not unwrap_wrappers(title)[1]:
         # Parse; fail on a malformed title.
         try:
             parsed = Title.parse(title)
@@ -5462,9 +5081,9 @@ def prepare_merge_title(raw_title: str) -> str:
         components = list(dict.fromkeys(components))
 
         # Move version tags (e.g. [4.X], [4.2]) to the head of components.
-        versions = [t for t in components if _VERSION_TAG_RE.match(t)]
+        versions = [t for t in components if VERSION_TAG_RE.match(t)]
         if versions:
-            others = [t for t in components if not _VERSION_TAG_RE.match(t)]
+            others = [t for t in components if not VERSION_TAG_RE.match(t)]
             components = versions + others
 
         # Move FOLLOWUP to the last tag.
@@ -5474,16 +5093,26 @@ def prepare_merge_title(raw_title: str) -> str:
 
         # Warn about tags that are neither known components nor version tags.
         unknown = [
-            t for t in components if Component.find(t) is None and not _VERSION_TAG_RE.match(t)
+            t for t in components if Component.find(t) is None and not VERSION_TAG_RE.match(t)
         ]
         if unknown:
-            print_error("Title has unknown tag(s): %s" % _bracketed(unknown))
+            print_error("Title has unknown tag(s): %s" % bracketed(unknown))
 
         parsed.components = components
         title = str(parsed)
     if title != raw_title:
         print("Normalized title: %s" % title)
     return title
+
+
+# Revert or Reapply, or a form of either such as Reverting, Reapplied, or Re-apply, still
+# opening a title after unwrapping, e.g. 'Revert [SPARK-N] ...', which check_wrapped_title()
+# warns about. Case is ignored, as older subjects include 'revert [SPARK-N] ...'.
+_WRAPPER_WORD_RE = re.compile(r"Revert|Re-?appl", re.IGNORECASE)
+# A quote, or one word and a quote with at most one space between, opening a title after
+# unwrapping, e.g. the doubled quote in 'Revert ""[SPARK-N] ...""' or the misspelled wrapper
+# in 'Revert "Reaply "[SPARK-N] ...""', which check_wrapped_title() warns about too.
+_WRAPPER_LIKE_RE = re.compile(r'"|[A-Za-z][A-Za-z-]* ?"')
 
 
 def check_wrapped_title(title: str) -> None:
@@ -5506,7 +5135,7 @@ def check_wrapped_title(title: str) -> None:
 
     Other titles pass silently.
     """
-    inner, words = _unwrap_wrappers(title)
+    inner, words = unwrap_wrappers(title)
     if not words:
         return
     if not inner.replace('"', "").strip():
@@ -5529,7 +5158,7 @@ def check_wrapped_title(title: str) -> None:
         keep = 'If the subject only quotes something, as in Rename "jobs" to ... or "launch" ...'
     else:
         return
-    direction = "a revert" if _is_net_revert(words) else "a re-land"
+    direction = "a revert" if is_net_revert(words) else "a re-land"
     if jira_disabled:
         update = "JIRA update (disabled for this run): would be %s, which would %s" % (
             direction,
@@ -5693,55 +5322,58 @@ def initialize_jira():
 def check_script_up_to_date():
     # Running a stale merge script can silently reintroduce already-fixed behavior (e.g. skipping
     # JIRA resolution). Rather than download the whole file, ask GitHub only for the latest commit
-    # on master that touched this script (a small response) and fail if that commit is not already
-    # in the local history -- i.e. the committer is missing an upstream update. Being ahead of
-    # master (branched from it) is fine and does not trip the check. Best-effort: if master cannot
-    # be reached we warn and proceed rather than block merges on a transient network/rate error.
+    # on master that touched this script or the prmerge library it imports (a small response per
+    # path) and fail if that commit is not already in the local history -- i.e. the committer is
+    # missing an upstream update. Being ahead of master (branched from it) is fine and does not
+    # trip the check. Best-effort: if master cannot be reached we warn and proceed rather than
+    # block merges on a transient network/rate error.
     if SKIP_VERSION_CHECK:
-        print("SKIP_VERSION_CHECK is set; not verifying this script against master.")
+        print("SKIP_VERSION_CHECK is set; not verifying the merge tooling against master.")
         return
 
-    url = "%s/commits?path=%s&sha=master&per_page=1" % (GITHUB_API_BASE, MERGE_SCRIPT_REPO_PATH)
-    try:
-        request = Request(url)
-        if GITHUB_OAUTH_KEY:
-            request.add_header("Authorization", "token %s" % GITHUB_OAUTH_KEY)
-        commits = json.load(urlopen(request))
-    except Exception as e:
-        print_error(
-            "Could not check %s against master (%s). Proceeding with the local copy."
-            % (MERGE_SCRIPT_REPO_PATH, e)
-        )
-        return
-    if not commits:
-        return
-    latest_sha = commits[0]["sha"]
+    for path in MERGE_TOOL_REPO_PATHS:
+        url = "%s/commits?path=%s&sha=master&per_page=1" % (GITHUB_API_BASE, path)
+        try:
+            request = Request(url)
+            if GITHUB_OAUTH_KEY:
+                request.add_header("Authorization", "token %s" % GITHUB_OAUTH_KEY)
+            commits = json.load(urlopen(request))
+        except Exception as e:
+            print_error(
+                "Could not verify merge tooling against master (failed on %s: %s). "
+                "Proceeding with the local copy." % (path, e)
+            )
+            return
+        if not commits:
+            continue
+        latest_sha = commits[0]["sha"]
 
-    # `git merge-base --is-ancestor` exits 0 when latest_sha is reachable from HEAD (we have it),
-    # nonzero when it is missing (stale) or unknown locally (never fetched).
-    try:
-        subprocess.check_call(
-            ["git", "merge-base", "--is-ancestor", latest_sha, "HEAD"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return
-    except subprocess.CalledProcessError:
-        pass
+        # `git merge-base --is-ancestor` exits 0 when latest_sha is reachable from HEAD (we have
+        # it), nonzero when it is missing (stale) or unknown locally (never fetched).
+        try:
+            subprocess.check_call(
+                ["git", "merge-base", "--is-ancestor", latest_sha, "HEAD"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            continue
+        except subprocess.CalledProcessError:
+            pass
 
-    fail(
-        "Your local %s is out of date: apache/spark master has a newer revision (%s) that is not "
-        "in your local history. Update it before merging, e.g.:\n"
-        "    git fetch %s master && git checkout --no-overlay %s/master -- %s dev/prmerge\n"
-        "then re-run. Set SKIP_VERSION_CHECK=1 to bypass (e.g. when changing this script itself)."
-        % (
-            MERGE_SCRIPT_REPO_PATH,
-            latest_sha[:12],
-            PUSH_REMOTE_NAME,
-            PUSH_REMOTE_NAME,
-            MERGE_SCRIPT_REPO_PATH,
+        fail(
+            "Your local %s is out of date: apache/spark master has a newer revision (%s) that is "
+            "not in your local history. Update it before merging, e.g.:\n"
+            "    git fetch %s master && git checkout --no-overlay %s/master -- %s\n"
+            "then re-run. Set SKIP_VERSION_CHECK=1 to bypass (e.g. when changing the merge "
+            "tooling itself)."
+            % (
+                path,
+                latest_sha[:12],
+                PUSH_REMOTE_NAME,
+                PUSH_REMOTE_NAME,
+                " ".join(MERGE_TOOL_REPO_PATHS),
+            )
         )
-    )
 
 
 def build_arg_parser():
@@ -6035,7 +5667,7 @@ def run_prmerge_tests() -> bool:
         "If dev/prmerge/ is behind master, update it with the script:\n"
         f"    git fetch {PUSH_REMOTE_NAME} master && "
         f"git checkout --no-overlay {PUSH_REMOTE_NAME}/master -- "
-        "dev/merge_spark_pr.py dev/prmerge\n"
+        f"{' '.join(MERGE_TOOL_REPO_PATHS)}\n"
     )
     # discover() raises ImportError when this directory is missing.
     if not os.path.isdir(start_dir):
