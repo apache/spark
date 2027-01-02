@@ -1270,10 +1270,126 @@ class AstBuilder extends DataTypeAstBuilder
   protected def withAssignments(assignCtx: SqlBaseParser.AssignmentListContext): Seq[Assignment] =
     withOrigin(assignCtx) {
       assignCtx.assignment().asScala.map { assign =>
-        Assignment(UnresolvedAttribute(visitMultipartIdentifier(assign.key)),
-          expression(assign.value))
+        Assignment(assignmentTarget(assign.key, isUnsetKeyword(assign.value)),
+          assignmentValue(assign.value))
       }.toSeq
     }
+
+  /**
+   * Creates the target of an assignment. A target that is only a name stays an
+   * [[UnresolvedAttribute]], unless the value is `UNSET`.
+   */
+  private def assignmentTarget(ctx: AssignmentTargetContext, unset: Boolean): Expression = {
+    val nameParts = visitMultipartIdentifier(ctx.name)
+    if (ctx.subscripts.isEmpty && !unset) {
+      UnresolvedAttribute(nameParts)
+    } else {
+      if (!assignmentTargetsEnabled) {
+        throw QueryParsingErrors.assignmentTargetsNotEnabledError(
+          SQLConf.ASSIGNMENT_TARGETS_ENABLED.key, ctx)
+      }
+      withOrigin(ctx) {
+        val steps = ctx.subscripts.asScala.flatMap { step =>
+          val subscript = withOrigin(step.subscript) {
+            AssignmentSubscriptStep(expression(step.subscript), getOriginalText(step.subscript))
+          }
+          val names = step.fields.asScala.map { field =>
+            withOrigin(field) { AssignmentNameStep(getIdentifierText(field)) }
+          }
+          subscript +: names
+        }
+        UnresolvedAssignmentTarget(nameParts, steps.toSeq)
+      }
+    }
+  }
+
+  private def assignmentTargetsEnabled: Boolean =
+    conf.getConf(SQLConf.ASSIGNMENT_TARGETS_ENABLED)
+
+  /** Creates the value of an assignment, which can be the keyword `UNSET`. */
+  private def assignmentValue(ctx: ExpressionContext): Expression = {
+    if (isUnsetKeyword(ctx)) {
+      withOrigin(ctx) { UnsetAssignmentValue() }
+    } else {
+      checkNoUnsetKeyword(ctx)
+      expression(ctx)
+    }
+  }
+
+  /**
+   * Whether an expression is only the keyword `UNSET`. Unlike `DEFAULT`, the keyword wins over a
+   * column or variable of that name, which can be written as `` `unset` ``. It is a keyword only
+   * if assignment targets are enabled.
+   */
+  private def isUnsetKeyword(ctx: ParserRuleContext): Boolean =
+    (ctx.getStart eq ctx.getStop) && ctx.getStart.getType == SqlBaseParser.UNSET &&
+      assignmentTargetsEnabled
+
+  /** Fails if `UNSET` is used as a value anywhere in the expression, except in a subquery. */
+  private def checkNoUnsetKeyword(ctx: ParserRuleContext): Unit = {
+    val pending = mutable.Stack.empty[ParseTree]
+    if (assignmentTargetsEnabled) {
+      pending.push(ctx)
+    }
+    while (pending.nonEmpty) {
+      pending.pop() match {
+        case _: QueryContext =>
+        case lambda: LambdaContext
+            if lambda.identifier.asScala.exists(getIdentifierText(_).equalsIgnoreCase("unset")) =>
+          // In the lambda function, `unset` is its parameter.
+        case column: ColumnReferenceContext =>
+          // `unset.a` is a field or column of something that is named `unset`.
+          val isQualifier = column.getParent.isInstanceOf[DereferenceContext]
+          if (!isQualifier && isUnsetKeyword(column)) {
+            throw QueryParsingErrors.unsetPlacementInvalidError(column)
+          }
+        case node =>
+          (0 until node.getChildCount).foreach(i => pending.push(node.getChild(i)))
+      }
+    }
+  }
+
+  /**
+   * Fails if `UNSET` is used as a value in a select list or a `VALUES` clause that produces the
+   * rows of the query.
+   */
+  private def checkNoUnsetKeywordInSelectList(ctx: ParserRuleContext): Unit = {
+    val pending = mutable.Stack[ParserRuleContext](ctx)
+    while (pending.nonEmpty) {
+      pending.pop() match {
+        case query: QueryContext => pending.push(query.queryTerm)
+        case setOperation: SetOperationContext =>
+          pending.push(setOperation.left, setOperation.right)
+        case pipe: OperatorPipeStatementContext =>
+          val right = pipe.operatorPipeRightSide
+          // The expressions of SELECT, of EXTEND and AGGREGATE, and of SET and EVAL.
+          val computed = Seq(
+            Option(right.selectClause).map(_.namedExpressionSeq),
+            Option(right.namedExpressionSeq),
+            Option(right.operatorPipeSetAssignmentSeq)).flatten
+          computed.foreach(checkNoUnsetKeyword)
+          // Operators that can remove or replace columns only read their input, which can have a
+          // column that is named `unset`. EXTEND and the remaining operators keep all columns.
+          val keepsInput = right.EXTEND != null || (computed.isEmpty && right.AGGREGATE == null &&
+            right.DROP == null && right.pivotClause == null && right.unpivotClause == null)
+          if (keepsInput) {
+            pending.push(pipe.left)
+            Option(right.right).foreach(pending.push(_))
+          }
+        case term: QueryTermDefaultContext => pending.push(term.queryPrimary)
+        case subquery: SubqueryContext => pending.push(subquery.query)
+        case primary: QueryPrimaryDefaultContext => pending.push(primary.querySpecification)
+        case select: RegularQuerySpecificationContext =>
+          checkNoUnsetKeyword(select.selectClause.namedExpressionSeq)
+        case from: FromStmtContext =>
+          from.fromStatement.fromStatementBody.asScala.flatMap(body => Option(body.selectClause))
+            .foreach(select => checkNoUnsetKeyword(select.namedExpressionSeq))
+        case values: InlineTableDefault1Context =>
+          values.inlineTable.expression.asScala.foreach(checkNoUnsetKeyword)
+        case _ =>
+      }
+    }
+  }
 
   override def visitMergeIntoTable(ctx: MergeIntoTableContext): LogicalPlan = withOrigin(ctx) {
     val withSchemaEvolution = ctx.EVOLUTION() != null
@@ -8617,25 +8733,26 @@ class AstBuilder extends DataTypeAstBuilder
 
   private def visitSetVariableImpl(
       query: QueryContext,
-      multipartIdentifierList: MultipartIdentifierListContext,
+      targetList: AssignmentTargetListContext,
       assignmentList: AssignmentListContext): LogicalPlan = {
     if (query != null) {
       // The SET variable source is a query
-      val variables = multipartIdentifierList.multipartIdentifier.asScala.map { variableIdent =>
-        val varName = visitMultipartIdentifier(variableIdent)
-        withOrigin(variableIdent) { UnresolvedAttribute(varName) }
+      checkNoUnsetKeywordInSelectList(query)
+      val variables = targetList.assignmentTarget.asScala.map { target =>
+        withOrigin(target) { assignmentTarget(target, unset = false) }
       }.toSeq
       SetVariable(variables, visitQuery(query))
     } else {
       // The SET variable source is list of expressions.
       val (variables, values) = assignmentList.assignment().asScala.map { assign =>
-        val varIdent = visitMultipartIdentifier(assign.key)
-        val varExpr = expression(assign.value)
-        val varNamedExpr = varExpr match {
-          case n: NamedExpression => n
-          case e => Alias(e, varIdent.last)()
+        val target = withOrigin(assign.key) {
+          assignmentTarget(assign.key, isUnsetKeyword(assign.value))
         }
-        (withOrigin(assign.key) { UnresolvedAttribute(varIdent) }, varNamedExpr)
+        val varNamedExpr = assignmentValue(assign.value) match {
+          case n: NamedExpression => n
+          case e => Alias(e, visitMultipartIdentifier(assign.key.name).last)()
+        }
+        (target, varNamedExpr)
       }.toSeq.unzip
       SetVariable(variables, Project(values, OneRowRelation()))
     }
@@ -8648,16 +8765,17 @@ class AstBuilder extends DataTypeAstBuilder
    * {{{
    *   SET VARIABLE var1 = v1, var2 = v2, ...
    *   SET VARIABLE (var1, var2, ...) = (SELECT ...)
+   *   SET VARIABLE var1.field = v1, var2[0] = v2, var3['key'] = UNSET, ...
    * }}}
    */
   override def visitSetVariable(ctx: SetVariableContext): LogicalPlan = withOrigin(ctx) {
-    visitSetVariableImpl(ctx.query(), ctx.multipartIdentifierList(), ctx.assignmentList())
+    visitSetVariableImpl(ctx.query(), ctx.assignmentTargetList(), ctx.assignmentList())
   }
 
   override def visitSetVariableInsideSqlScript(
       ctx: SetVariableInsideSqlScriptContext): LogicalPlan =
     withOrigin(ctx) {
-      visitSetVariableImpl(ctx.query(), ctx.multipartIdentifierList(), ctx.assignmentList())
+      visitSetVariableImpl(ctx.query(), ctx.assignmentTargetList(), ctx.assignmentList())
     }
 
   override def visitOperatorPipeStatement(ctx: OperatorPipeStatementContext): LogicalPlan = {

@@ -704,6 +704,9 @@ trait CheckAnalysis extends LookupCatalog with QueryErrorsBase with PlanToString
               throw QueryCompilationErrors.invalidStarUsageError(operator.nodeName, Seq(s))
             }
 
+          case target: UnresolvedAssignmentTarget =>
+            throw QueryCompilationErrors.unsupportedAssignmentTargetError(target)
+
           // Should be before `e.checkInputDataTypes()` to produce the correct error for unknown
           // window expressions nested inside other expressions
           case UnresolvedWindowExpression(_, WindowSpecReference(windowName)) =>

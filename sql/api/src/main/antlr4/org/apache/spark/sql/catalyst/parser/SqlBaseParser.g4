@@ -366,7 +366,7 @@ compoundStatement
 
 setStatementInsideSqlScript
     : SET assignmentList                              #setVariableInsideSqlScript
-    | SET LEFT_PAREN multipartIdentifierList RIGHT_PAREN EQ
+    | SET LEFT_PAREN assignmentTargetList RIGHT_PAREN EQ
         LEFT_PAREN query RIGHT_PAREN                  #setVariableInsideSqlScript
     ;
 
@@ -704,7 +704,7 @@ setResetStatement
     | SET TIME ZONE .*?                                                #setTimeZone
     | SET PATH EQ pathElement (COMMA pathElement)*                     #setPath
     | SET variable assignmentList                                      #setVariable
-    | SET variable LEFT_PAREN multipartIdentifierList RIGHT_PAREN EQ
+    | SET variable LEFT_PAREN assignmentTargetList RIGHT_PAREN EQ
         LEFT_PAREN query RIGHT_PAREN                                   #setVariable
     | SET configKey EQ configValue                                     #setQuotedConfiguration
     | SET configKey (EQ .*?)?                                          #setConfiguration
@@ -1195,7 +1195,22 @@ assignmentList
     ;
 
 assignment
-    : key=multipartIdentifier EQ value=expression
+    : key=assignmentTarget EQ value=expression
+    ;
+
+assignmentTargetList
+    : assignmentTarget (COMMA assignmentTarget)*
+    ;
+
+// A column or variable, or a part of one, such as `t.s.arr[0].f`. The names before the first
+// subscript are one `multipartIdentifier`, and the names after a subscript belong to that
+// subscript, so every target has exactly one parse.
+assignmentTarget
+    : name=multipartIdentifier subscripts+=assignmentTargetSubscript*
+    ;
+
+assignmentTargetSubscript
+    : LEFT_BRACKET subscript=valueExpression RIGHT_BRACKET (DOT fields+=errorCapturingIdentifier)*
     ;
 
 whereClause

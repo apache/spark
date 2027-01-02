@@ -20,6 +20,7 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{
   TableOutputResolver,
+  UnresolvedAssignmentTarget,
   UnresolvedAttribute,
   VariableAssignmentUtils,
   VariableResolution
@@ -33,7 +34,10 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{Limit, LogicalPlan, Project, SetVariable}
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
+import org.apache.spark.sql.errors.QueryCompilationErrors.{
+  unresolvedVariableError,
+  unsupportedAssignmentTargetError
+}
 import org.apache.spark.sql.types.IntegerType
 
 /**
@@ -179,6 +183,8 @@ class SetVariableResolver(
         }
       case variableReference: VariableReference =>
         variableReference
+      case assignmentTarget: UnresolvedAssignmentTarget =>
+        throw unsupportedAssignmentTargetError(assignmentTarget)
       case other =>
         throw SparkException.internalError(
           "Unexpected target variable expression in SetVariable: " + other)

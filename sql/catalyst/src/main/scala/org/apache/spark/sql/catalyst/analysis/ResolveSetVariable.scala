@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Limit, LogicalPlan, SetVaria
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.COMMAND
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
+import org.apache.spark.sql.errors.QueryCompilationErrors.{unresolvedVariableError, unsupportedAssignmentTargetError}
 import org.apache.spark.sql.types.IntegerType
 
 /**
@@ -51,6 +51,9 @@ class ResolveSetVariable(val catalogManager: CatalogManager) extends Rule[Logica
                 variableResolution.searchPathEntriesForError,
                 u.origin)
           }
+
+        case target: UnresolvedAssignmentTarget =>
+          throw unsupportedAssignmentTargetError(target)
 
         case other => throw SparkException.internalError(
           "Unexpected target variable expression in SetVariable: " + other)
