@@ -90,6 +90,9 @@ class SetVariableResolver(
     val resolvedTargets = resolveTargets(
       targetVariables = unresolvedSetVariable.targetVariables,
       searchPathEntriesForError = variableResolution.searchPathEntriesForError)
+    // The source is not resolved yet, so a variable named `default` is taken for the keyword here.
+    // The fixed-point analyzer resolves such a name first. This only changes which error is raised,
+    // because the check applies to statements with `UNSET`, and these always fail.
     AssignmentTargetResolution.checkAssignedKeywords(
       targets = resolvedTargets,
       source = unresolvedSetVariable.sourceQuery)

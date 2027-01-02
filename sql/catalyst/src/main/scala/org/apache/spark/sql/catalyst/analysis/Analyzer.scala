@@ -2296,7 +2296,8 @@ class Analyzer(
             assignment, mergeInto.withSchemaEvolution) {
             resolveMergeExpr(_, Project(Nil, mergeInto.targetTable), throws)
           }
-          if (throws) {
+          // Schema evolution adds a column only if a column of the source is assigned to it.
+          if (throws || assignment.value.isInstanceOf[UnsetAssignmentValue]) {
             AssignmentTargetResolution.checkColumnFound(withKey.key, mergeInto.targetTable.output)
           }
           withKey

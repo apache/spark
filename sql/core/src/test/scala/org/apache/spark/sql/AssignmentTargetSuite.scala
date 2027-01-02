@@ -603,7 +603,11 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
       checkUnsupported("t.arr[0] = u.v", "`t`.`arr`[0]")
       checkUnsupported("t.s['a'] = u.v", "`t`.`s`['a']")
       checkUnsupported("t.m.a = u.v", "`t`.`m`.`a`")
-      checkUnsupported("t.n = UNSET", "`t`.`n`")
+      checkUnsupported("t.m.a = UNSET", "`t`.`m`.`a`")
+      checkInvalidUnset(withEvolution(merge("t.n = UNSET")), "`t`.`n`")
+      checkInvalidUnset(withEvolution(merge("s.a = UNSET, s.b = DEFAULT")), "`s`.`a`")
+      checkInvalidDefault(withEvolution(merge("s.a = DEFAULT, n = UNSET")), "`s`.`a`")
+      checkCondition(withEvolution(merge("nosuch = UNSET")), "UNRESOLVED_COLUMN.WITH_SUGGESTION")
       checkDuplicate(withEvolution(merge("t.s.a = 1, s.a = 2")), "`t`.`s`.`a`, `s`.`a`")
       checkCondition(
         withEvolution(merge("t.s.a = nosuch, s.a = 2")), "UNRESOLVED_COLUMN.WITH_SUGGESTION")

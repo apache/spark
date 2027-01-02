@@ -42,9 +42,9 @@ import org.apache.spark.util.ArrayImplicits._
  * then two targets of which one is, or contains, the other. Within each step, the first target in
  * written order is reported.
  *
- * A name in a value that cannot be resolved is reported before the last step, except in a lambda
- * function, in a subquery or in `identifier()`. Its order relative to the other steps is not
- * defined.
+ * A name in a value that cannot be resolved is reported before the last step. In `UPDATE` and
+ * `MERGE`, this does not apply to a name in a lambda function, in a subquery or in `identifier()`.
+ * The order of such an error relative to the other steps is not defined.
  */
 object AssignmentTargetResolution extends SQLConfHelper {
 
@@ -94,9 +94,11 @@ object AssignmentTargetResolution extends SQLConfHelper {
       withSchemaEvolution: Boolean = false)(
       resolveName: Expression => Expression): Assignment = {
     val key = assignment.key
-    if (withSchemaEvolution && key.isInstanceOf[UnresolvedAssignmentTarget]) {
-      throw QueryCompilationErrors.unsupportedAssignmentTargetError(
-        key.sql, key.origin, withSchemaEvolution)
+    key match {
+      case target: UnresolvedAssignmentTarget if withSchemaEvolution && target.steps.nonEmpty =>
+        throw QueryCompilationErrors.unsupportedAssignmentTargetError(
+          key.sql, key.origin, withSchemaEvolution)
+      case _ =>
     }
 
     def withKey(newKey: Expression): Assignment = {
@@ -260,17 +262,13 @@ object AssignmentTargetResolution extends SQLConfHelper {
         case (target, u: UnresolvedAttribute) if isPart(target) && isExplicitDefaultColumn(u) =>
           throw QueryCompilationErrors.invalidDefaultAssignmentTargetError(
             writtenVariable(target), u.origin)
-        case (_, value) if containsExplicitDefaultColumn(value) && !isExplicitDefault(value) =>
+        case (_, _: UnresolvedAttribute) =>
+        case (_, value) if containsExplicitDefaultColumn(value) =>
           throw QueryCompilationErrors
             .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()
         case _ =>
       }
     case _ =>
-  }
-
-  private def isExplicitDefault(value: Expression): Boolean = value match {
-    case u: UnresolvedAttribute => isExplicitDefaultColumn(u)
-    case _ => false
   }
 
   private def isUnset(value: Expression): Boolean = value match {
