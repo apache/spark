@@ -659,7 +659,7 @@ class FileTypeArrowTypeTests(PySparkErrorTestUtils, unittest.TestCase):
     def test_cached_input_converters_keyed_on_struct_type(self):
         import pyarrow as pa
 
-        from pyspark.sql.conversion import RowFileRefConversion
+        from pyspark.sql.conversion import StatefulRowArrowConversion
         from pyspark.sql.pandas.types import to_arrow_type
 
         file_type = to_arrow_type(FileType())
@@ -674,20 +674,22 @@ class FileTypeArrowTypeTests(PySparkErrorTestUtils, unittest.TestCase):
                 writer.write_batch(pa.record_batch([column], schema=schema))
         batches = list(pa.ipc.open_stream(sink.getvalue()))
 
-        converters_for = RowFileRefConversion.cached_input_converters()
+        converters_for = StatefulRowArrowConversion.cached_input_converters()
         first = converters_for(batches[0].column(0).type)
         self.assertIsNotNone(first)
         for batch in batches[1:]:
             self.assertIs(converters_for(batch.column(0).type), first)
         # Keyed on a struct type, they convert as the converters built from the column types.
-        by_schema = RowFileRefConversion.input_converters(pa.schema(list(data_type)).types)
+        by_schema = StatefulRowArrowConversion.input_converters(pa.schema(list(data_type)).types)
         for value in column.to_pylist():
             values = [value["id"], value["f"]]
             self.assertEqual(
-                RowFileRefConversion.convert_row(first, values),
-                RowFileRefConversion.convert_row(by_schema, values),
+                StatefulRowArrowConversion.convert_row(first, values),
+                StatefulRowArrowConversion.convert_row(by_schema, values),
             )
-        self.assertEqual(RowFileRefConversion.convert_row(first, [1, ref])[1], FileRef("s3://b/a"))
+        self.assertEqual(
+            StatefulRowArrowConversion.convert_row(first, [1, ref])[1], FileRef("s3://b/a")
+        )
         # A different struct type builds new converters.
         other = converters_for(pa.struct([("id", pa.int64())]))
         self.assertIsNone(other)

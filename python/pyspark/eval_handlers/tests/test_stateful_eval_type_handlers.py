@@ -25,14 +25,27 @@ plain conf dicts).
 
 import json
 import os
+import time
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueError
 from pyspark.eval_handlers._base import get_eval_type_handler
 from pyspark.eval_handlers._typing import UDF
 from pyspark.serializers import CPickleSerializer
-from pyspark.sql.types import LongType, Row, StructField, StructType
+from pyspark.sql.types import (
+    ArrayType,
+    LongType,
+    MapType,
+    Row,
+    StructField,
+    StructType,
+    TimestampLTZNanosType,
+    TimestampNTZType,
+    TimestampType,
+)
 from pyspark.testing.utils import (
     PySparkBaseTestCase,
     have_pandas,
@@ -115,14 +128,14 @@ class TransformWithStateHandlerTestCase(PySparkBaseTestCase):
         )
 
     @classmethod
-    def _handler(cls, handler_cls, udf, arg_offsets, runner_conf=None):
+    def _handler(cls, handler_cls, udf, arg_offsets, runner_conf=None, return_type=None):
         return handler_cls(
             udf_descs=[
                 UDF(
                     funcs=[udf],
                     args_offsets=arg_offsets,
                     kwargs_offsets={},
-                    return_type=cls._RETURN_TYPE,
+                    return_type=return_type or cls._RETURN_TYPE,
                     result_id=0,
                 )
             ],
@@ -597,6 +610,87 @@ class RowTransformWithStateInitStateUDFHandlerTests(TransformWithStateHandlerTes
 
         # Unlike the pandas variant, each bounded chunk of a key is its own UDF call.
         self.assertEqual(chunks, [([1], [100]), ([2], [])])
+
+
+@unittest.skipIf(not (have_pandas and have_pyarrow), _missing_message)
+class RowTransformWithStateTimestampTests(TransformWithStateHandlerTestCase):
+    @unittest.skipUnless(hasattr(time, "tzset"), "Requires setting the local time zone")
+    def test_naive_timestamp_outputs_use_local_time(self):
+        # SPARK-63448: a TIMESTAMP naive datetime follows Python's local time.
+        zone = ZoneInfo("America/New_York")
+        local = datetime(2024, 6, 15, 12, 0, 0, 123456)
+        utc = datetime(2024, 6, 15, 16, 0, 0, 123456, tzinfo=timezone.utc)
+        local_nanos = pd.Timestamp("2024-06-15 12:00:00.123456789")
+        utc_nanos = pd.Timestamp("2024-06-15 16:00:00.123456789", tz="UTC")
+        gap_nanos = pd.Timestamp("2024-03-10 02:30:00.123456789")
+        schema = StructType(
+            [
+                StructField("naive", TimestampType()),
+                StructField("aware", TimestampType()),
+                StructField("ntz", TimestampNTZType()),
+                StructField("pandas_us", TimestampType()),
+                StructField("pandas_ns", TimestampLTZNanosType()),
+                StructField("gap_ns", TimestampLTZNanosType()),
+                StructField("nested", ArrayType(TimestampType())),
+                StructField("keyed", MapType(TimestampType(), LongType())),
+                StructField("null_ts", TimestampType()),
+            ]
+        )
+
+        def udf(client, mode, key, rows, *init_rows):
+            if mode == _PROCESS_DATA:
+                yield Row(
+                    naive=local,
+                    aware=local.replace(hour=9, tzinfo=ZoneInfo("America/Los_Angeles")),
+                    ntz=local,
+                    pandas_us=local_nanos,
+                    pandas_ns=local_nanos,
+                    gap_ns=gap_nanos,
+                    nested=[local, None],
+                    keyed={local: 1, utc: 2},
+                    null_ts=None,
+                )
+
+        try:
+            with patch.dict(os.environ, {"TZ": zone.key}):
+                time.tzset()
+                gap = gap_nanos.to_pydatetime(warn=False).astimezone(timezone.utc)
+                gap_utc = pd.Timestamp(gap).as_unit("ns").replace(
+                    nanosecond=gap_nanos.nanosecond
+                )
+                for handler_type, offsets, batch in [
+                    (
+                        RowTransformWithStateUDFHandler,
+                        self._ARG_OFFSETS,
+                        self._batch(k=[1], v=[1]),
+                    ),
+                    (
+                        RowTransformWithStateInitStateUDFHandler,
+                        self._INIT_STATE_ARG_OFFSETS,
+                        self._init_state_batch(input_rows=[{"k": 1, "v": 1}]),
+                    ),
+                ]:
+                    with self.subTest(handler=handler_type.__name__):
+                        handler = self._handler(handler_type, udf, offsets, return_type=schema)
+                        out = list(handler.run(0, iter([batch])))
+                        self.assertEqual(
+                            self._output_rows(out),
+                            [
+                                dict(
+                                    naive=utc,
+                                    aware=utc,
+                                    ntz=local,
+                                    pandas_us=utc,
+                                    pandas_ns=utc_nanos,
+                                    gap_ns=gap_utc,
+                                    nested=[utc, None],
+                                    keyed=[(utc, 1), (utc, 2)],
+                                    null_ts=None,
+                                )
+                            ],
+                        )
+        finally:
+            time.tzset()
 
 
 if __name__ == "__main__":
