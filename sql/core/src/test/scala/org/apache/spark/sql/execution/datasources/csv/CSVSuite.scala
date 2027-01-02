@@ -2433,6 +2433,93 @@ abstract class CSVSuite
     checkAnswer(spark.read.schema(schema).option("delimiter", delimiter).csv(input), Row("abc", 1))
   }
 
+  test("CSV read and write reject an empty delimiter") {
+    Seq("sep", "delimiter").foreach { option =>
+      withTempDir { dir =>
+        val file = new File(dir, "data.csv")
+        Files.write(file.toPath, "1,2".getBytes(StandardCharsets.UTF_8))
+        def reader: DataFrameReader = spark.read.option(option, "")
+        Seq(
+          "file read with inference" -> (() => reader.csv(file.getCanonicalPath).collect()),
+          "Dataset read" -> (() => reader.csv(Seq("1,2").toDS()).collect())
+        ).foreach { case (read, run) =>
+          withClue(s"$read with $option: ") {
+            checkError(
+              exception = intercept[SparkIllegalArgumentException](run()),
+              condition = "INVALID_DELIMITER_VALUE.EMPTY_STRING",
+              sqlState = "42602",
+              parameters = Map.empty[String, String])
+          }
+        }
+        // A file scan wraps the empty-delimiter error in FAILED_READ_FILE.
+        val e = intercept[SparkException] {
+          reader.schema("a INT, b INT").csv(file.getCanonicalPath).collect()
+        }
+        checkError(
+          exception = e,
+          condition = "FAILED_READ_FILE.NO_HINT",
+          sqlState = "KD001",
+          parameters = Map("path" -> s"file://${file.getCanonicalPath}"))
+        checkError(
+          exception = e.getCause.asInstanceOf[SparkIllegalArgumentException],
+          condition = "INVALID_DELIMITER_VALUE.EMPTY_STRING",
+          sqlState = "42602",
+          parameters = Map.empty[String, String])
+      }
+      withTempPath { path =>
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            Seq((1, 2)).toDF().write.option(option, "").csv(path.getCanonicalPath)
+          },
+          condition = "INVALID_DELIMITER_VALUE.EMPTY_STRING",
+          sqlState = "42602",
+          parameters = Map.empty[String, String])
+      }
+    }
+  }
+
+  test("CSV multiLine schema inference wraps the empty delimiter error in FAILED_READ_FILE") {
+    withTempDir { dir =>
+      val file = new File(dir, "data.csv")
+      Files.write(file.toPath, "1,2".getBytes(StandardCharsets.UTF_8))
+      val e = intercept[SparkException] {
+        spark.read.option("multiLine", "true").option("sep", "").csv(file.getCanonicalPath)
+      }
+      checkError(
+        exception = e,
+        condition = "FAILED_READ_FILE.NO_HINT",
+        sqlState = "KD001",
+        parameters = Map("path" -> s"file:${file.getCanonicalPath}"))
+      checkError(
+        exception = e.getCause.asInstanceOf[SparkIllegalArgumentException],
+        condition = "INVALID_DELIMITER_VALUE.EMPTY_STRING",
+        sqlState = "42602",
+        parameters = Map.empty[String, String])
+    }
+  }
+
+  test("CSV read with an empty delimiter succeeds when it parses no file") {
+    withTempDir { dir =>
+      checkAnswer(spark.read.option("sep", "").schema("a INT").csv(dir.getCanonicalPath), Nil)
+    }
+  }
+
+  test("CSV table with an empty delimiter reads no file and rejects an insert") {
+    withTempDir { dir =>
+      withTable("t") {
+        sql(s"CREATE TABLE t (a INT, b INT) USING csv OPTIONS (path '${dir.toURI}', sep '')")
+        checkAnswer(spark.table("t"), Nil)
+        checkError(
+          exception = intercept[SparkIllegalArgumentException] {
+            sql("INSERT INTO t VALUES (1, 2)")
+          },
+          condition = "INVALID_DELIMITER_VALUE.EMPTY_STRING",
+          sqlState = "42602",
+          parameters = Map.empty[String, String])
+      }
+    }
+  }
+
   test("using spark.sql.columnNameOfCorruptRecord") {
     withSQLConf(SQLConf.COLUMN_NAME_OF_CORRUPT_RECORD.key -> "_unparsed") {
       val csv = "\""

@@ -363,10 +363,18 @@ class CSVOptions(
   def needHeaderForSingleVariantColumn: Boolean =
     singleVariantColumn.isDefined && headerFlag
 
+  /** The delimiter for a parser or writer. It is never empty. */
+  private def nonEmptyDelimiter: String = {
+    if (delimiter.isEmpty) {
+      throw QueryExecutionErrors.emptyDelimiterError()
+    }
+    delimiter
+  }
+
   def asWriterSettings: CsvWriterSettings = {
     val writerSettings = new CsvWriterSettings()
     val format = writerSettings.getFormat
-    format.setDelimiter(delimiter)
+    format.setDelimiter(nonEmptyDelimiter)
     format.setQuote(quote)
     format.setQuoteEscape(escape)
     charToEscapeQuoteEscaping.foreach(format.setCharToEscapeQuoteEscaping)
@@ -389,7 +397,7 @@ class CSVOptions(
   def asParserSettings: CsvParserSettings = {
     val settings = new CsvParserSettings()
     val format = settings.getFormat
-    format.setDelimiter(delimiter)
+    format.setDelimiter(nonEmptyDelimiter)
     format.setQuote(quote)
     format.setQuoteEscape(escape)
     lineSeparator.foreach(format.setLineSeparator)
