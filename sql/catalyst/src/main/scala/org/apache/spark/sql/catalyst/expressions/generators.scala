@@ -424,7 +424,15 @@ case class GapFillRows(
   // The analyzer makes this generator with the origin of the GAP FILL clause.
   override def initQueryContext(): Option[QueryContext] = Some(origin.context)
 
-  /** Returns a new iterator, which makes the rows of every input row of one task. */
+  // `eval` keeps the rows of the last input row in one iterator. A task can compute a partition
+  // more than once, for example for a cartesian product or a zip of an RDD with itself, so each
+  // computation needs its own copy of this generator.
+  override def stateful: Boolean = true
+
+  /**
+   * Returns a new iterator, which makes the rows of every input row of one computation of a
+   * partition.
+   */
   def newIterator(): GapFillRowsIterator = new GapFillRowsIterator(this)
 
   @transient private lazy val rows = newIterator()
@@ -564,10 +572,11 @@ object GapFillRows {
 }
 
 /**
- * The rows that [[GapFillRows]] makes from one input row at a time. `start` reads the input
- * row. The input row is always [[row]], and every added row is one other row object, so a row
- * must be used before the next. The generated code of [[GapFillRows]] puts the values of the
- * input row in [[row]] itself and then calls `start` with the time and `neighbors`.
+ * The rows that [[GapFillRows]] makes from one input row at a time, for one computation of a
+ * partition. `start` reads the input row. The input row is always [[row]], and every added row is
+ * one other row object, so a row must be used before the next. The generated code of
+ * [[GapFillRows]] puts the values of the input row in [[row]] itself and then calls `start` with
+ * the time and `neighbors`.
  */
 class GapFillRowsIterator(generator: GapFillRows) extends Iterator[InternalRow] {
   private val bins = GapFillBins(generator.timeColumn.dataType, generator.binWidth,

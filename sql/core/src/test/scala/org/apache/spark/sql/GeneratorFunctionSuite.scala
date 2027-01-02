@@ -637,6 +637,19 @@ class GeneratorFunctionSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-63532: a generator with a stateful child has its own state in each computation") {
+    withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "false") {
+      // A zip of an RDD with itself computes its partition twice in one task and reads the two in
+      // turn, so each computation needs its own copy of `rand`.
+      val df = spark.range(0, 4, 1, 1).select(explode(array(rand(0))))
+      val rows = df.rdd
+      val pairs = rows.zip(rows).collect()
+      assert(pairs.length == 4)
+      pairs.foreach { case (left, right) => assert(left == right) }
+      assert(pairs.map(_._1).toSeq == df.collect().toSeq)
+    }
+  }
+
   test("SPARK-47241: two generator functions in SELECT") {
     def testTwoGenerators(needImplicitCast: Boolean): Unit = {
       val df = sql(
