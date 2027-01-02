@@ -1842,6 +1842,8 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
   @transient private lazy val numOutputRowsTerm = new ThreadLocal[String]
   @transient private lazy val currentEmittingChild: ThreadLocal[Int] =
     ThreadLocal.withInitial(() => -1)
+  // The partition index as the operators above this union have to see it. See `doConsume`.
+  @transient private lazy val parentPartitionIndexVar = new ThreadLocal[String]
 
   override protected def doProduce(ctx: CodegenContext): String = {
     numOutputRowsTerm.set(metricTerm(ctx, "numOutputRows"))
@@ -1877,6 +1879,7 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
     // against `partitionIndex` (the helper parameter inside the helper,
     // and the `BufferedRowIterator` field elsewhere) in every context.
     val savedPartIdxVar = ctx.currentPartitionIndexVar
+    parentPartitionIndexVar.set(savedPartIdxVar)
     ctx.currentPartitionIndexVar = s"((int[]) $p2lRef)[partitionIndex]"
     val cases = children.zipWithIndex.map { case (c, i) =>
       currentEmittingChild.set(i)
@@ -1923,9 +1926,17 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
       BoundReference(pos, attr.dataType, attr.nullable).genCode(ctx)
     }
 
+    // The child-local index is only for the operators below this union. An operator above it, e.g.
+    // `SampleExec`, has to see the index in the unioned RDD, as it does without fusion. Otherwise
+    // partitions of different children would get the same seed.
+    val childPartIdxVar = ctx.currentPartitionIndexVar
+    ctx.currentPartitionIndexVar = parentPartitionIndexVar.get
+    val consumed = consume(ctx, projectedExprCodes)
+    ctx.currentPartitionIndexVar = childPartIdxVar
+
     s"""
        |${numOutputRowsTerm.get}.add(1L);
-       |${consume(ctx, projectedExprCodes)}
+       |$consumed
      """.stripMargin
   }
 
