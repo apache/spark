@@ -365,6 +365,31 @@ class SparkConnectClientTestCase(unittest.TestCase):
         client = SparkConnectClient("sc://foo/", use_reattachable_execute=False)
         self.assertIsNone(client.token)
 
+    def test_proto_to_string_redacts_sensitive_options(self):
+        # SPARK-62424: plans written to the debug log must not show secrets.
+        client = SparkConnectClient("sc://foo/", use_reattachable_execute=False)
+        plan = proto.Plan()
+        options = plan.root.read.data_source.options
+        options["password"] = 'hunter"2'
+        options["url"] = "jdbc:postgresql://db/x?password=urlpw"
+        options["Secret"] = "mixedcase"
+        options["spark.hadoop.fs.s3a.access.key"] = "accesskeyvalue"
+        options["user"] = "alice"
+        req = proto.ExecutePlanRequest()
+        req.plan.CopyFrom(plan)
+
+        for text in [client._proto_to_string(plan, False), client._proto_to_string(req)]:
+            self.assertNotIn("hunter", text)
+            self.assertNotIn("urlpw", text)
+            self.assertNotIn("mixedcase", text)
+            self.assertNotIn("accesskeyvalue", text)
+            self.assertIn('key: "password" value: "*********(redacted)"', text)
+            self.assertIn('value: "alice"', text)
+        truncated = client._proto_to_string(plan, True)
+        self.assertNotIn("hunter", truncated)
+        self.assertNotIn("urlpw", truncated)
+        self.assertEqual(plan.root.read.data_source.options["password"], 'hunter"2')
+
     def test_channel_builder(self):
         class CustomChannelBuilder(DefaultChannelBuilder):
             @property
