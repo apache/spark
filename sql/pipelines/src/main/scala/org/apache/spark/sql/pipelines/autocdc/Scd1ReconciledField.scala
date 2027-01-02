@@ -20,14 +20,16 @@ package org.apache.spark.sql.pipelines.autocdc
 import org.apache.spark.sql.Column
 
 /**
- * The reconciled value and sequencing clock of one [[Scd1FieldToReconcile]].
+ * The reconciled value and sequencing clock of one [[Scd1FieldToReconcile]]. This is the final
+ * state of the field lifecycle described in [[Scd1LeafLevelReconciliation]].
  *
  * Callers decide which authorship wins, and how the version map records it.
  *
- * Deletes and upserts can both author null, so a null value may be authored. An unauthored field,
- * whose sequence is null, must have a null value. Initializers are expected to respect this
- * relationship by construction to avoid the readers/dataclass paying a runtime cost to assert this
- * consistency, which can otherwise be expensive across all fields in all rows being reconciled.
+ * Deletes, tombstones, and upserts can all author null, so a null value may be authored. An
+ * unauthored field, whose sequence is null, must have a null value. Initializers are expected to
+ * respect this relationship by construction to avoid the readers/dataclass paying a runtime cost
+ * to assert this consistency, which can otherwise be expensive across all fields in all rows
+ * being reconciled.
  *
  * @param fieldToReconcile The field this reconciles.
  * @param reconciledValue The value selected for the field.
