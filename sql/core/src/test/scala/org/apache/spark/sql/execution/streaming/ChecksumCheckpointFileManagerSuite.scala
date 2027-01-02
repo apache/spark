@@ -291,6 +291,79 @@ abstract class ChecksumCheckpointFileManagerSuite extends CheckpointFileManagerT
     }
   }
 
+  private def withTrackedCreates(numThreads: Int, expectedCreates: Int)(
+      beforeCreate: Path => Unit)(
+      run: (ChecksumCheckpointFileManager, Path) => Unit): Unit = {
+    withTempHadoopPath { basePath =>
+      val created = new CountDownLatch(expectedCreates)
+      val tracking = new OpenTrackingCheckpointFileManager(createNoChecksumManager(basePath)) {
+        override def createAtomic(
+            path: Path,
+            overwriteIfPossible: Boolean): CancellableFSDataOutputStream = {
+          beforeCreate(path)
+          val stream = super.createAtomic(path, overwriteIfPossible)
+          created.countDown()
+          stream
+        }
+      }
+      val fm = new ChecksumCheckpointFileManager(
+        tracking, numThreads = numThreads, skipCreationIfFileMissingChecksum = false)
+      try {
+        run(fm, new Path(basePath, "checkpoint"))
+        // An empty directory is meaningful only after all successful creates have returned.
+        assert(created.await(10, TimeUnit.SECONDS))
+        eventually(timeout(10.seconds)) {
+          assert(new File(basePath.toString).listFiles().isEmpty)
+        }
+      } finally {
+        fm.close()
+      }
+    }
+  }
+
+  for (numThreads <- Seq(0, 2); failChecksum <- Seq(false, true)) {
+    val failedFile = if (failChecksum) "checksum" else "main"
+    test(s"SPARK-62369: cancel the other stream when $failedFile file creation fails " +
+        s"(numThreads = $numThreads)") {
+      val failure = new IOException("create failed")
+      withTrackedCreates(numThreads, expectedCreates = 1) { path =>
+        if (isChecksumFile(path) == failChecksum) throw failure
+      } { (fm, path) =>
+        assert(intercept[IOException] {
+          fm.createAtomic(path, overwriteIfPossible = false)
+        } eq failure)
+      }
+    }
+  }
+
+  test("SPARK-62369: cancel pending streams when the caller is interrupted") {
+    val started = new CountDownLatch(2)
+    val allowCreation = new CountDownLatch(1)
+    withTrackedCreates(numThreads = 2, expectedCreates = 2) { _ =>
+      started.countDown()
+      assert(allowCreation.await(10, TimeUnit.SECONDS))
+    } { (fm, path) =>
+      val interruption = new AtomicReference[InterruptedException]()
+      val caller = new Thread(() => {
+        try {
+          fm.createAtomic(path, overwriteIfPossible = false).cancel()
+        } catch {
+          case e: InterruptedException => interruption.set(e)
+        }
+      })
+      try {
+        caller.start()
+        assert(started.await(10, TimeUnit.SECONDS))
+        caller.interrupt()
+        caller.join(10000)
+        assert(interruption.get() != null)
+      } finally {
+        allowCreation.countDown()
+        caller.join(10000)
+      }
+    }
+  }
+
   // Writes a file through a manager over a tracking manager, and runs `f` with the tracking
   // manager and the checksum manager.
   private def withTrackedFile(numThreads: Int)(
@@ -416,81 +489,6 @@ class FileContextChecksumCheckpointFileManagerSuite extends ChecksumCheckpointFi
 class FileSystemChecksumCheckpointFileManagerSuite extends ChecksumCheckpointFileManagerSuite {
   protected def createNoChecksumManager(path: Path): CheckpointFileManager = {
     new FileSystemBasedCheckpointFileManager(path, new Configuration())
-  }
-
-  for (numThreads <- Seq(0, 2); failChecksum <- Seq(false, true)) {
-    test(s"SPARK-62369: cancel partial creation with $numThreads threads, crc=$failChecksum") {
-      withTempHadoopPath { basePath =>
-        val path = new Path(basePath, "checkpoint")
-        val failedPath = if (failChecksum) {
-          ChecksumCheckpointFileManager.getChecksumPath(path)
-        } else {
-          path
-        }
-        val conf = new Configuration()
-        val failure = new IOException("create failed")
-        val underlying = new FileSystemBasedCheckpointFileManager(basePath, conf) {
-          override def createAtomic(
-              path: Path,
-              overwriteIfPossible: Boolean): CancellableFSDataOutputStream = {
-            if (path == failedPath) {
-              throw failure
-            }
-            super.createAtomic(path, overwriteIfPossible)
-          }
-        }
-        val fm = new ChecksumCheckpointFileManager(
-          underlying, numThreads = numThreads, skipCreationIfFileMissingChecksum = false)
-        try {
-          assert(intercept[IOException] {
-            fm.createAtomic(path, overwriteIfPossible = false)
-          } eq failure)
-        } finally {
-          fm.close()
-        }
-        assert(path.getFileSystem(conf).listStatus(basePath).isEmpty)
-      }
-    }
-  }
-
-  test("SPARK-62369: cancel pending streams when the caller is interrupted") {
-    withTempHadoopPath { basePath =>
-      val started = new CountDownLatch(2)
-      val allowCreation = new CountDownLatch(1)
-      val conf = new Configuration()
-      val underlying = new FileSystemBasedCheckpointFileManager(basePath, conf) {
-        override def createAtomic(
-            path: Path,
-            overwriteIfPossible: Boolean): CancellableFSDataOutputStream = {
-          started.countDown()
-          assert(allowCreation.await(10, TimeUnit.SECONDS))
-          super.createAtomic(path, overwriteIfPossible)
-        }
-      }
-      val fm = new ChecksumCheckpointFileManager(
-        underlying, numThreads = 2, skipCreationIfFileMissingChecksum = false)
-      val interruption = new AtomicReference[InterruptedException]()
-      val path = new Path(basePath, "checkpoint")
-      val caller = new Thread(() => {
-        try {
-          fm.createAtomic(path, overwriteIfPossible = false).cancel()
-        } catch {
-          case e: InterruptedException => interruption.set(e)
-        }
-      })
-      try {
-        caller.start()
-        assert(started.await(10, TimeUnit.SECONDS))
-        caller.interrupt()
-        caller.join(10000)
-        assert(interruption.get() != null)
-      } finally {
-        allowCreation.countDown()
-        fm.close()
-        caller.join(10000)
-      }
-      assert(path.getFileSystem(conf).listStatus(basePath).isEmpty)
-    }
   }
 }
 
