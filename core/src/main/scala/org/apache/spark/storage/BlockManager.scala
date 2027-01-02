@@ -225,6 +225,8 @@ private[spark] class BlockManager(
   private[spark] lazy val memoryManager =
     Option(_memoryManager).getOrElse(SparkEnv.get.memoryManager)
 
+  private[storage] val useNodeNameForShuffle = conf.get(config.KUBERNETES_SHUFFLE_USE_NODE_NAME)
+
   // same as `conf.get(config.SHUFFLE_SERVICE_ENABLED)`
   private[spark] val externalShuffleServiceEnabled: Boolean = externalBlockStoreClient.isDefined
   private val isDriver = SparkContext.isDriver(executorId)
@@ -725,8 +727,9 @@ private[spark] class BlockManager(
       }
     }
 
-    val id =
-      BlockManagerId(executorId, blockTransferService.hostName, blockTransferService.port, None)
+    val hostNode = Option(conf.getenv(BlockManagerId.ENV_EXECUTOR_NODE_NAME)).filter(_.nonEmpty)
+    val id = BlockManagerId(executorId, blockTransferService.hostName,
+      blockTransferService.port, None, hostNode)
 
     // The idFromMaster has just additional topology information. Otherwise, it has the same
     // executor id/host/port of idWithoutTopologyInfo which is not expected to be changed.

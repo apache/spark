@@ -1384,6 +1384,19 @@ See the [configuration page](configuration.html) for information on Spark config
   <td>2.3.0</td>
 </tr>
 <tr>
+  <td><code>spark.kubernetes.shuffle.useNodeName</code></td>
+  <td>false</td>
+  <td>
+    Use the Kubernetes node name to select host-local shuffle reads across executor pod IPs.
+    Enable only if executor pods on each node can read each other's shuffle directories at
+    identical paths on a shared node-local volume. Separate per-pod emptyDir volumes do not
+    meet this requirement. Pod networking and sidecars such as Istio can remain enabled.
+    Requires host-local shuffle reads and the current shuffle fetch protocol. Applies to
+    executor-served shuffle blocks. If either executor lacks a node name, Spark compares hosts.
+  </td>
+  <td>5.0.0</td>
+</tr>
+<tr>
   <td><code>spark.kubernetes.executor.podNamePrefix</code></td>
   <td>(none)</td>
   <td>

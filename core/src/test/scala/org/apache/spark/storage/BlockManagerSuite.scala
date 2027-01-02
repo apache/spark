@@ -466,6 +466,21 @@ class BlockManagerSuite extends SparkFunSuite with Matchers with PrivateMethodTe
     assert(level2_.eq(level1), "Deserialized level2 not the same object as original level1")
   }
 
+  test("shuffle locality uses node names when both executors advertise them") {
+    val reader = BlockManagerId("1", "10.0.0.1", 9000, Some("/rack"), Some("node-a"))
+    val peer = BlockManagerId("2", "10.0.0.2", 9000, None, Some("node-a"))
+    val otherNode = BlockManagerId("1", reader.host, reader.port, Some("/rack"), Some("node-b"))
+    assert(reader.isOnSameShuffleNode(peer, useNodeName = true))
+    assert(!reader.isOnSameShuffleNode(otherNode, useNodeName = true))
+    assert(!reader.isOnSameShuffleNode(peer, useNodeName = false))
+    assert(reader.isOnSameShuffleNode(otherNode, useNodeName = false))
+    assert(reader != otherNode)
+    assert(reader.isOnSameShuffleNode(BlockManagerId("3", reader.host, 9001), useNodeName = true))
+    assert(!reader.isOnSameShuffleNode(BlockManagerId("3", peer.host, 9001), useNodeName = true))
+    assert(Utils.deserialize[BlockManagerId](Utils.serialize(reader)) == reader)
+    assert(Utils.deserialize[BlockManagerId](Utils.serialize(peer)) == peer)
+  }
+
   test("BlockManagerId object caching") {
     val id1 = BlockManagerId("e1", "XXX", 1)
     val id2 = BlockManagerId("e1", "XXX", 1) // this should return the same object as id1

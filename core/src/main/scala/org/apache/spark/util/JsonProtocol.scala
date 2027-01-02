@@ -737,6 +737,7 @@ private[spark] object JsonProtocol extends JsonUtils {
     g.writeStringField("Executor ID", blockManagerId.executorId)
     g.writeStringField("Host", blockManagerId.host)
     g.writeNumberField("Port", blockManagerId.port)
+    blockManagerId.hostNode.foreach(g.writeStringField("Host Node", _))
     g.writeEndObject()
   }
 
@@ -1502,7 +1503,8 @@ private[spark] object JsonProtocol extends JsonUtils {
     val executorId = weakIntern(json.get("Executor ID").extractString)
     val host = weakIntern(json.get("Host").extractString)
     val port = json.get("Port").extractInt
-    BlockManagerId(executorId, host, port)
+    val hostNode = jsonOption(json.get("Host Node")).map(n => weakIntern(n.extractString))
+    BlockManagerId(executorId, host, port, None, hostNode)
   }
 
   private object JOB_RESULT_FORMATTED_CLASS_NAMES {

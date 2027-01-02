@@ -2070,6 +2070,15 @@ package object config {
       .booleanConf
       .createWithDefault(false)
 
+  private[spark] val KUBERNETES_SHUFFLE_USE_NODE_NAME =
+    ConfigBuilder("spark.kubernetes.shuffle.useNodeName")
+      .doc("Use Kubernetes node names for host-local shuffle reads. Requires executors on a " +
+        "node to share readable local shuffle directories mounted at identical paths.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   private[spark] val SHUFFLE_HOST_LOCAL_DISK_READING_ENABLED =
     ConfigBuilder("spark.shuffle.readHostLocalDisk")
       .doc(s"If enabled (and `${SHUFFLE_USE_OLD_FETCH_PROTOCOL.key}` is disabled, shuffle " +

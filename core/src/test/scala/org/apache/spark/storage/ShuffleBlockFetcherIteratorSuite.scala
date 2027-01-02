@@ -302,8 +302,35 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
   }
 
   test("successful 3 local + 4 host local + 2 remote reads") {
+    checkMixedShuffleReads(
+      BlockManagerId("test-client", "test-local-host", 1),
+      BlockManagerId("test-host-local-client-1", "test-local-host", 3),
+      BlockManagerId("test-remote-client-1", "test-remote-host", 2))
+  }
+
+  test("shuffle fetches use node locality across distinct pod addresses") {
+    checkMixedShuffleReads(
+      BlockManagerId("test-client", "10.0.0.1", 1, None, Some("node-a")),
+      BlockManagerId("test-host-local-client-1", "10.0.0.2", 3, None, Some("node-a")),
+      BlockManagerId("test-remote-client-1", "10.0.0.3", 2, None, Some("node-b")),
+      useNodeName = true)
+  }
+
+  test("shuffle fetches use host equality when node names are present but disabled") {
+    checkMixedShuffleReads(
+      BlockManagerId("test-client", "10.0.0.1", 1, None, Some("node-a")),
+      BlockManagerId("test-host-local-client-1", "10.0.0.1", 3, None, Some("node-a")),
+      BlockManagerId("test-remote-client-1", "10.0.0.2", 2, None, Some("node-a")))
+  }
+
+  private def checkMixedShuffleReads(
+      localBmId: BlockManagerId,
+      hostLocalBmId: BlockManagerId,
+      remoteBmId: BlockManagerId,
+      useNodeName: Boolean = false): Unit = {
     val blockManager = createMockBlockManager()
-    val localBmId = blockManager.blockManagerId
+    when(blockManager.useNodeNameForShuffle).thenReturn(useNodeName)
+    doReturn(localBmId).when(blockManager).blockManagerId
 
     // Make sure blockManager.getBlockData would return the blocks
     val localBlocks = Map[BlockId, ManagedBuffer](
@@ -315,15 +342,12 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
     }
 
     // Make sure remote blocks would return
-    val remoteBmId = BlockManagerId("test-remote-client-1", "test-remote-host", 2)
     val remoteBlocks = Map[BlockId, ManagedBuffer](
       ShuffleBlockId(0, 3, 0) -> createMockManagedBuffer(),
       ShuffleBlockId(0, 4, 0) -> createMockManagedBuffer())
 
     configureMockTransfer(remoteBlocks)
 
-    // Create a block manager running on the same host (host-local)
-    val hostLocalBmId = BlockManagerId("test-host-local-client-1", "test-local-host", 3)
     val hostLocalBlocks = 5.to(8).map(ShuffleBlockId(0, _, 0) -> createMockManagedBuffer()).toMap
 
     hostLocalBlocks.foreach { case (blockId, buf) =>
@@ -331,7 +355,7 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
         .when(blockManager)
         .getHostLocalShuffleData(meq(blockId), any())
     }
-    val hostLocalDirs = Map("test-host-local-client-1" -> Array("local-dir"))
+    val hostLocalDirs = Map(hostLocalBmId.executorId -> Array("local-dir"))
     // returning local dir for hostLocalBmId
     initHostLocalDirManager(blockManager, hostLocalDirs)
 
@@ -358,7 +382,7 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       verifyBufferRelease(mockBuf, inputStream)
     }
 
-    // 4 host-local locks fetched
+    // 4 host-local blocks fetched
     verify(blockManager, times(4))
       .getHostLocalShuffleData(any(), meq(Array("local-dir")))
 

@@ -101,6 +101,15 @@ class BasicExecutorFeatureStepSuite extends SparkFunSuite with BeforeAndAfter {
     defaultProfile = ResourceProfile.getOrCreateDefaultProfile(baseConf)
   }
 
+  test("executor node name always comes from the Downward API") {
+    initDefaultProfile(baseConf)
+    val step = new BasicExecutorFeatureStep(newExecutorConf(), defaultProfile)
+    val pod = step.configurePod(SparkPod.initialPod())
+    val env = pod.container.getEnv.asScala.map(e => e.getName -> e).toMap
+    assert(env(ENV_EXECUTOR_NODE_NAME).getValueFrom.getFieldRef.getFieldPath == "spec.nodeName")
+    assert(env(ENV_EXECUTOR_POD_IP).getValueFrom.getFieldRef.getFieldPath == "status.podIP")
+  }
+
   test("test spark resource missing vendor") {
     baseConf.set(EXECUTOR_GPU_ID.amountConf, "2")
     val error = intercept[SparkException] {
@@ -972,7 +981,8 @@ class BasicExecutorFeatureStepSuite extends SparkFunSuite with BeforeAndAfter {
       ENV_RESOURCE_PROFILE_ID -> "0",
       // These are populated by K8s on scheduling
       ENV_EXECUTOR_POD_IP -> null,
-      ENV_EXECUTOR_POD_NAME -> null)
+      ENV_EXECUTOR_POD_NAME -> null,
+      ENV_EXECUTOR_NODE_NAME -> null)
 
     val extraJavaOptsStart = additionalEnvVars.keys.count(_.startsWith(ENV_JAVA_OPT_PREFIX))
     val extraJavaOpts = Utils.sparkJavaOpts(conf, SparkConf.isExecutorStartupConf)

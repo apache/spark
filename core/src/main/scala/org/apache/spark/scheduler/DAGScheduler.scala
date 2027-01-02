@@ -282,7 +282,8 @@ private[spark] class DAGScheduler(
       BlockManagerId.INVALID_EXECUTOR_ID,
       currentLocation.host,
       currentLocation.port,
-      currentLocation.topologyInfo)
+      currentLocation.topologyInfo,
+      currentLocation.hostNode)
   }
 
   // Job groups that are cancelled with `cancelFutureJobs` as true, with at most

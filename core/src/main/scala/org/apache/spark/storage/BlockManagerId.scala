@@ -39,10 +39,11 @@ class BlockManagerId private (
     private var executorId_ : String,
     private var host_ : String,
     private var port_ : Int,
-    private var topologyInfo_ : Option[String])
+    private var topologyInfo_ : Option[String],
+    private var hostNode_ : Option[String])
   extends Externalizable {
 
-  private def this() = this(null, null, 0, None)  // For deserialization only
+  private def this() = this(null, null, 0, None, None)  // For deserialization only
 
   def executorId: String = executorId_
 
@@ -64,6 +65,16 @@ class BlockManagerId private (
 
   def topologyInfo: Option[String] = topologyInfo_
 
+  private[spark] def hostNode: Option[String] = hostNode_
+
+  private[storage] def isOnSameShuffleNode(other: BlockManagerId, useNodeName: Boolean): Boolean = {
+    if (useNodeName && hostNode.isDefined && other.hostNode.isDefined) {
+      hostNode == other.hostNode
+    } else {
+      host == other.host
+    }
+  }
+
   def isDriver: Boolean = {
     SparkContext.isDriver(executorId)
   }
@@ -72,17 +83,20 @@ class BlockManagerId private (
     out.writeUTF(executorId_)
     out.writeUTF(host_)
     out.writeInt(port_)
-    out.writeBoolean(topologyInfo_.isDefined)
-    // we only write topologyInfo if we have it
+    // Bit zero preserves the original topology-present boolean when no node is advertised.
+    val flags = (if (topologyInfo.isDefined) 1 else 0) | (if (hostNode.isDefined) 2 else 0)
+    out.writeByte(flags)
     topologyInfo.foreach(out.writeUTF)
+    hostNode.foreach(out.writeUTF)
   }
 
   override def readExternal(in: ObjectInput): Unit = Utils.tryOrIOException {
     executorId_ = in.readUTF()
     host_ = in.readUTF()
     port_ = in.readInt()
-    val isTopologyInfoAvailable = in.readBoolean()
-    topologyInfo_ = if (isTopologyInfoAvailable) Option(in.readUTF()) else None
+    val flags = in.readUnsignedByte()
+    topologyInfo_ = if ((flags & 1) != 0) Some(in.readUTF()) else None
+    hostNode_ = if ((flags & 2) != 0) Some(in.readUTF()) else None
   }
 
   @throws(classOf[IOException])
@@ -90,15 +104,17 @@ class BlockManagerId private (
 
   override def toString: String = s"BlockManagerId($executorId, $host, $port, $topologyInfo)"
 
-  override def hashCode: Int =
-    ((executorId.hashCode * 41 + host.hashCode) * 41 + port) * 41 + topologyInfo.hashCode
+  override def hashCode: Int = {
+    val base = ((executorId.hashCode * 41 + host.hashCode) * 41 + port) * 41 + topologyInfo.hashCode
+    hostNode.fold(base)(node => base * 41 + node.hashCode)
+  }
 
   override def equals(that: Any): Boolean = that match {
     case id: BlockManagerId =>
       executorId == id.executorId &&
         port == id.port &&
         host == id.host &&
-        topologyInfo == id.topologyInfo
+        topologyInfo == id.topologyInfo && hostNode == id.hostNode
     case _ =>
       false
   }
@@ -124,7 +140,15 @@ private[spark] object BlockManagerId {
       host: String,
       port: Int,
       topologyInfo: Option[String] = None): BlockManagerId =
-    getCachedBlockManagerId(new BlockManagerId(execId, host, port, topologyInfo))
+    apply(execId, host, port, topologyInfo, None)
+
+  def apply(
+      execId: String,
+      host: String,
+      port: Int,
+      topologyInfo: Option[String],
+      hostNode: Option[String]): BlockManagerId =
+    getCachedBlockManagerId(new BlockManagerId(execId, host, port, topologyInfo, hostNode))
 
   def apply(in: ObjectInput): BlockManagerId = {
     val obj = new BlockManagerId()
@@ -145,6 +169,8 @@ private[spark] object BlockManagerId {
   def getCachedBlockManagerId(id: BlockManagerId): BlockManagerId = {
     blockManagerIdCache.get(id)
   }
+
+  private[spark] final val ENV_EXECUTOR_NODE_NAME = "SPARK_EXECUTOR_NODE_NAME"
 
   private[spark] val SHUFFLE_MERGER_IDENTIFIER = "shuffle-push-merger"
 

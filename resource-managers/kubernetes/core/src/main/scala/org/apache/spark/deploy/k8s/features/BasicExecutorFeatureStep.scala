@@ -223,7 +223,8 @@ private[spark] class BasicExecutorFeatureStep(
       KubernetesUtils.buildEnvVarsWithFieldRef(
         Seq(
           (ENV_EXECUTOR_POD_IP, "v1", "status.podIP"),
-          (ENV_EXECUTOR_POD_NAME, "v1", "metadata.name")
+          (ENV_EXECUTOR_POD_NAME, "v1", "metadata.name"),
+          (ENV_EXECUTOR_NODE_NAME, "v1", "spec.nodeName")
         ))
     }
     executorEnv.find(_.getName == ENV_EXECUTOR_DIRS).foreach { e =>

@@ -729,7 +729,8 @@ class BlockManagerMasterEndpoint(
       idWithoutTopologyInfo.executorId,
       idWithoutTopologyInfo.host,
       idWithoutTopologyInfo.port,
-      topologyMapper.getTopologyForHost(idWithoutTopologyInfo.host))
+      topologyMapper.getTopologyForHost(idWithoutTopologyInfo.host),
+      idWithoutTopologyInfo.hostNode)
 
     val time = System.currentTimeMillis()
     executorIdToLocalDirs.put(id.executorId, localDirs)
