@@ -61,8 +61,11 @@ trait ColumnUpdateTableSharedTests extends UpdateTableSuiteBase {
   }
 
   // t(pk, id, dep, salary, bonus, extra) with CHECK (extra > 0), partitioned by dep
-  protected def createAndInitTableWithProps(props: java.util.Map[String, String]): Unit = {
-    createAndInitTable("pk INT NOT NULL, id INT, dep STRING, salary INT, bonus INT, extra INT",
+  protected def createAndInitTableWithProps(
+      props: java.util.Map[String, String],
+      depType: String = "STRING"): Unit = {
+    createAndInitTable(
+      s"pk INT NOT NULL, id INT, dep $depType, salary INT, bonus INT, extra INT",
       """{ "pk": 1, "id": 1, "dep": "hr", "salary": 100, "bonus": 10, "extra": 1 }
         |{ "pk": 2, "id": 2, "dep": "hr", "salary": 200, "bonus": 20, "extra": 1 }
         |{ "pk": 3, "id": 3, "dep": "software", "salary": 300, "bonus": 30, "extra": 1 }
