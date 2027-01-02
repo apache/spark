@@ -36,7 +36,10 @@ import org.apache.spark.util.ArrayImplicits._
  *
  * @param changeArgs The CDC flow configuration.
  * @param resolvedSequencingType The post-analysis [[DataType]] of the sequencing column, derived
- *                               from the flow's resolved DataFrame at flow setup time.
+ *                               from the flow's resolved DataFrame at flow setup time. Its nested
+ *                               fields must be nullable: the aggregates and the target table that
+ *                               sequences are read from don't keep NOT NULL, and a cast can't
+ *                               add it back.
  */
 case class Scd2BatchProcessor(
     changeArgs: ChangeArgs,

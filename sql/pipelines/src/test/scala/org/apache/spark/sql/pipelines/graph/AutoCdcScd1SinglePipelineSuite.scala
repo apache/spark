@@ -203,4 +203,44 @@ class AutoCdcScd1SinglePipelineSuite
       )
     )
   }
+
+  for {
+    (name, sequencing) <- Seq(
+      "a struct column" -> functions.col("s"),
+      "a struct of columns" -> functions.struct("ts", "idx"))
+    declaredTarget <- Seq(false, true)
+  } test(s"SPARK-63128: sequencing by $name with NOT NULL fields, " +
+      s"declaredTarget = $declaredTarget") {
+    val sequencingType = "STRUCT<ts: BIGINT NOT NULL, idx: INT NOT NULL>"
+    if (declaredTarget) {
+      spark.sql(
+        s"CREATE TABLE $catalog.$namespace.target (id INT NOT NULL, ts BIGINT NOT NULL, " +
+        s"idx INT NOT NULL, deleted BOOLEAN NOT NULL, s $sequencingType NOT NULL, " +
+        s"${scd1MetadataDdl.replace("BIGINT", sequencingType)})")
+    }
+    val stream = MemoryStream[(Int, Long, Int, Boolean)]
+    val source = stream.toDF().toDF("id", "ts", "idx", "deleted")
+      .withColumn("s", functions.struct("ts", "idx"))
+    def run(events: (Int, Long, Int, Boolean)*): Unit = {
+      stream.addData(events)
+      runPipeline(singleAutoCdcFlowPipeline(
+        flowName = "flow",
+        target = "target",
+        sourceDf = source,
+        keys = Seq("id"),
+        sequencing = sequencing,
+        deleteCondition = Some(functions.col("deleted"))))
+    }
+
+    // The second event of key 1 is older than the first.
+    run((1, 1L, 2, false), (1, 1L, 1, false), (2, 1L, 1, false))
+    checkAnswer(
+      spark.sql(s"SELECT id, s FROM $catalog.$namespace.target"),
+      Seq(Row(1, Row(1L, 2)), Row(2, Row(1L, 1))))
+    // The next run reads the recorded sequences from the tables.
+    run((1, 2L, 1, false), (2, 2L, 1, true))
+    checkAnswer(
+      spark.sql(s"SELECT id, s FROM $catalog.$namespace.target"),
+      Row(1, Row(2L, 1)))
+  }
 }

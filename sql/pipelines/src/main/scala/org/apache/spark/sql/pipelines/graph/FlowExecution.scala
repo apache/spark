@@ -342,7 +342,7 @@ class Scd1MergeStreamingWrite(
     val foreachBatchHandler = Scd1ForeachBatchHandler(
       batchProcessor = Scd1BatchProcessor(
         changeArgs = flow.changeArgs,
-        resolvedSequencingType = flow.sequencingType
+        resolvedSequencingType = flow.sequencingType.asNullable
       ),
       auxiliaryTableIdentifier = auxiliaryTableIdentifier,
       targetTableIdentifier = destination.identifier
@@ -387,7 +387,7 @@ class Scd2MergeStreamingWrite(
     val foreachBatchHandler = Scd2ForeachBatchHandler(
       batchProcessor = Scd2BatchProcessor(
         changeArgs = flow.changeArgs,
-        resolvedSequencingType = flow.sequencingType
+        resolvedSequencingType = flow.sequencingType.asNullable
       ),
       auxiliaryTableIdentifier = auxiliaryTableIdentifier,
       targetTableIdentifier = destination.identifier
