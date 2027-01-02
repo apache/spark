@@ -1844,6 +1844,24 @@ class ClientE2ETestSuite
     checkAnswer(df, Row(LocalTime.of(12, 13, 14)))
   }
 
+  test("SPARK-63408: typedLit preserves null and optional TIME values over Connect") {
+    withSQLConf("spark.sql.timeType.enabled" -> "true") {
+      val time = LocalTime.of(12, 30, 45, 123456000)
+      val df = spark
+        .range(1)
+        .select(
+          typedLit[Option[LocalTime]](Some(time)).as("present"),
+          typedLit[Option[LocalTime]](None).as("absent"),
+          typedLit[LocalTime](null).as("missing"),
+          typedLit(Seq(Some(time), None)).as("times"))
+
+      assert(
+        df.schema.map(_.dataType) ===
+          Seq(TimeType(), TimeType(), TimeType(), ArrayType(TimeType())))
+      checkAnswer(df, Row(time, null, null, Seq(time, null)))
+    }
+  }
+
   test("SPARK-57566: make_time builtin returns a TIME value over Connect") {
     val df = spark.range(1).select(make_time(lit(12), lit(13), lit(14)).as("t"))
     assert(df.schema.fields.head.dataType.isInstanceOf[TimeType])
@@ -1962,6 +1980,20 @@ class ClientE2ETestSuite
 
     val nullRows = nullResult.filter(_.getAs[Long]("id") >= 5)
     assert(nullRows.forall(_.getAs[Int]("actual_p_id") == 0))
+  }
+
+  test("SPARK-63408: observe preserves the type of a null TIME aggregate over Connect") {
+    withSQLConf("spark.sql.timeType.enabled" -> "true") {
+      val observation = Observation("hours")
+      spark
+        .sql("SELECT CAST(NULL AS TIME(3)) AS t")
+        .observe(observation, max("t").as("latest"))
+        .collect()
+
+      val metrics = observation.getRow
+      assert(metrics.schema("latest").dataType === TimeType(3))
+      assert(metrics.isNullAt(0))
+    }
   }
 
   test("SPARK-53490: struct type in observed metrics") {

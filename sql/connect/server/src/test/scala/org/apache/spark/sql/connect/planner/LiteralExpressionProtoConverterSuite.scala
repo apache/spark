@@ -163,6 +163,23 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
     assertResult(LocalTime.of(1, 2, 3))(LiteralValueProtoConverter.toScalaValue(literalProto))
   }
 
+  test("SPARK-63408: TIME literals preserve nulls and optional values in both proto formats") {
+    val dt = TimeType(3)
+    val time = LocalTime.of(1, 2, 3, 456000000)
+    val cases = Seq((null, null), (None, null), (Some(null), null), (Some(time), time))
+    for {
+      deprecated <- Seq(true, false)
+      (input, expected) <- cases
+    } {
+      val literal = LiteralValueProtoConverter.toLiteralProtoWithOptions(
+        input,
+        Some(dt),
+        ToLiteralProtoOptions(useDeprecatedDataTypeFields = deprecated))
+      assertResult(dt)(LiteralValueProtoConverter.getDataType(literal))
+      assertResult(expected)(LiteralValueProtoConverter.toScalaValue(literal))
+    }
+  }
+
   test("SPARK-57161: nanosecond timestamp DataType proto round-trip across precisions") {
     for (precision <-
         TimestampNTZNanosType.MIN_PRECISION to TimestampNTZNanosType.MAX_PRECISION) {
@@ -460,6 +477,7 @@ class LiteralExpressionProtoConverterSuite extends AnyFunSuite { // scalastyle:i
     (Array(1L, 2L, 3L), ArrayType(LongType)),
     (Array(1.1d, 2.1d, 3.1d), ArrayType(DoubleType)),
     (Array(1.1f, 2.1f, 3.1f), ArrayType(FloatType)),
+    (Array(Some(LocalTime.of(1, 2, 3)), None), ArrayType(TimeType(3))),
     (Array(Array[Int](), Array(1, 2, 3), Array(4, 5, 6)), ArrayType(ArrayType(IntegerType))),
     (Array(Array(1, 2, 3), Array(4, 5, 6), Array[Int]()), ArrayType(ArrayType(IntegerType))),
     (
