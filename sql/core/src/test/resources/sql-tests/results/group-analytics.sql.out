@@ -2033,7 +2033,7 @@ struct<col1:int,s:bigint,in_result:boolean>
 -- !query output
 1	30	true
 2	30	false
-NULL	60	false
+NULL	60	NULL
 
 
 -- !query
@@ -2047,7 +2047,7 @@ struct<gkey:int,s:bigint,in_result:boolean>
 -- !query output
 11	300	true
 32	300	true
-NULL	600	false
+NULL	600	NULL
 
 
 -- !query
@@ -2443,7 +2443,7 @@ struct<col1:int,s:bigint,is_max_a:boolean>
 -- !query output
 1	30	false
 2	30	true
-NULL	60	false
+NULL	60	NULL
 
 
 -- !query

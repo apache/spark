@@ -448,10 +448,10 @@ ORDER BY t1.t1c
 -- !query schema
 struct<t1c:int,v1:bigint,v2:bigint,v3:boolean,ct:bigint,count(t1d):bigint>
 -- !query output
-NULL	-40	-20	false	0	4
+NULL	-40	-20	NULL	0	4
 8	-20	-20	true	2	2
-12	20	-20	false	2	2
-16	40	-40	false	4	4
+12	20	-20	NULL	2	2
+16	40	-40	NULL	4	4
 
 
 -- !query
