@@ -28,7 +28,8 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide, JoinSelectionHelper}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical.{BroadcastDistribution, Distribution, Partitioning, PartitioningCollection, UnspecifiedDistribution}
-import org.apache.spark.sql.execution.{CodegenSupport, SparkPlan}
+import org.apache.spark.sql.execution.{CodegenSupport, EmptyRDDWithPartitions, SparkPlan}
+import org.apache.spark.sql.execution.exchange.DistributedPipelinedShuffle
 import org.apache.spark.sql.execution.metric.SQLMetrics
 
 /**
@@ -163,6 +164,13 @@ case class BroadcastHashJoinExec private(
           }
         }
       }
+    } else if (joinType == Inner &&
+        containsTag(DistributedPipelinedShuffle.pipelinedProbe) &&
+        broadcastRelation.value == EmptyHashedRelation) {
+      // The interpreted inner join skips its probe on an empty build. Cut the dependency
+      // before submitting tasks so no writer waits for a reader, and no streamed expression
+      // runs just to drain the channel. Preserve the partition count for downstream operators.
+      new EmptyRDDWithPartitions(sparkContext, streamedPlan.outputPartitioning.numPartitions)
     } else {
       streamedPlan.execute().mapPartitions { streamedIter =>
         val hashed = BroadcastHashJoinExec.buildReadOnlyRelation(broadcastRelation)
