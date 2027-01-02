@@ -327,6 +327,28 @@ def _is_value_type_compatible(value: Any, spark_type: DataType) -> bool:
     return True
 
 
+def _isin(scol: Column, field: InternalField, values: Sequence[Any]) -> Column:
+    if isinstance(field.dtype, CategoricalDtype):
+        # Keep ndarray dtypes: tolist() turns nanosecond timestamps and timedeltas into integers.
+        labels = (
+            values
+            if isinstance(values, np.ndarray)
+            else pd.Index(values, dtype=object, tupleize_cols=False)
+        )
+        # Unknown labels and missing values both map to -1. Only the latter match missing rows.
+        codes = field.dtype.categories.get_indexer_for(labels)
+        codes = codes[(codes >= 0) | pd.isna(labels)]
+        return F.coalesce(scol, F.lit(-1)).isin(codes.tolist()) if len(codes) else F.lit(False)
+
+    if isinstance(values, np.ndarray):
+        values = cast(np.ndarray, values).tolist()
+    spark_type = field.spark_type
+    compatible = [
+        F.lit(v).cast(spark_type) for v in values if _is_value_type_compatible(v, spark_type)
+    ]
+    return F.coalesce(scol.isin(compatible), F.lit(False)) if compatible else F.lit(False)
+
+
 class IndexOpsMixin(object, metaclass=ABCMeta):
     """common ops mixin to support a unified interface / docs for Series / Index
 
@@ -974,19 +996,9 @@ class IndexOpsMixin(object, metaclass=ABCMeta):
                 " to isin(), you passed a [{values_type}]".format(values_type=type(values).__name__)
             )
 
-        values = (
-            cast(np.ndarray, values).tolist() if isinstance(values, np.ndarray) else list(values)
-        )
-
-        spark_type = self._internal.data_fields[0].spark_type
-        compatible = [
-            F.lit(v).cast(spark_type) for v in values if _is_value_type_compatible(v, spark_type)
-        ]
-        scol = (
-            F.coalesce(self.spark.column.isin(compatible), F.lit(False))
-            if compatible
-            else F.lit(False)
-        )
+        if not isinstance(values, np.ndarray):
+            values = list(values)
+        scol = _isin(self.spark.column, self._internal.data_fields[0], values)
         field = self._internal.data_fields[0].copy(
             dtype=np.dtype("bool"), spark_type=BooleanType(), nullable=False
         )
