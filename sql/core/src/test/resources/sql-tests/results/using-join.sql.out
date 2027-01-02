@@ -555,3 +555,60 @@ one	1	one	1	5
 one	5	one	1	1
 one	5	one	1	5
 two	22	two	2	22
+
+
+-- !query
+SELECT DISTINCT length(k) AS len FROM nt1 JOIN nt2 USING (k) ORDER BY nt2.k
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`nt2`.`k`",
+    "proposal" : "`len`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 71,
+    "stopIndex" : 75,
+    "fragment" : "nt2.k"
+  } ]
+}
+
+
+-- !query
+FROM nt1 JOIN nt2 USING (k)
+|> SELECT DISTINCT length(k) AS len
+|> WHERE nt2.k > ''
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.sql.catalyst.ExtendedAnalysisException
+{
+  "errorClass" : "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+  "sqlState" : "42703",
+  "messageParameters" : {
+    "objectName" : "`nt2`.`k`",
+    "proposal" : "`len`"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 74,
+    "stopIndex" : 78,
+    "fragment" : "nt2.k"
+  } ]
+}
+
+
+-- !query
+SELECT DISTINCT k, nt2.k FROM nt1 JOIN nt2 USING (k) ORDER BY nt2.k
+-- !query schema
+struct<k:string,k:string>
+-- !query output
+one	one
+two	two
