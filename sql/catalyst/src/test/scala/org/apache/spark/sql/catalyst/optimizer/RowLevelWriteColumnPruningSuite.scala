@@ -21,19 +21,19 @@ import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.ProjectingInternalRow
 import org.apache.spark.sql.catalyst.analysis.TestRelation
 import org.apache.spark.sql.catalyst.dsl.expressions._
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, EqualNullSafe, Expression, If, Literal, MetadataAttribute, Not}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, AttributeSet, EqualNullSafe, Expression, If, Literal, Not}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.{ReplaceDataProjections, WriteDeltaProjections}
 import org.apache.spark.sql.catalyst.util.RowDeltaUtils._
-import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{IntegerType, StructField, StructType}
 
 /**
- * Tests the [[ColumnPruning]] case that, for a [[RowLevelWrite]] whose write relation's data
- * column names differ from the table's, prunes the query columns its projections don't read and
- * moves the projections to the ordinals of the pruned query.
+ * Tests the [[ColumnPruning]] case that, for a [[RowLevelWrite]] with a column update projection,
+ * prunes the query columns its projections don't read and moves the projections to the ordinals of
+ * the pruned query.
  */
 class RowLevelWriteColumnPruningSuite extends PlanTest {
 
@@ -49,12 +49,12 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
 
   private val dataColumns = Seq("pk", "id", "dep", "salary", "bonus", "extra")
 
-  // the data columns of a write that receives pk and salary
+  // the declared columns of the column update
   private val writeColumns = Seq("pk", "salary")
 
-  // the original table, and the write relation that the rewrite narrows to `writeColumns`
-  private val tableRelation = TestRelation(relationColumns(dataColumns))
-  private val narrowRelation = TestRelation(relationColumns(writeColumns))
+  // the original table, which is also the write relation
+  private val tableRelation =
+    TestRelation(dataColumns.map(column(read, _).asInstanceOf[AttributeReference]))
   private val queryColumns = dataColumns :+ "_partition"
 
   // the columns of `read` that `SET salary = salary + bonus WHERE dep = 'hr'` needs
@@ -63,9 +63,6 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
   private def column(plan: LogicalPlan, name: String): Attribute = {
     plan.output.find(_.name == name).getOrElse(fail(s"no column $name in ${plan.output}"))
   }
-
-  private def relationColumns(names: Seq[String]): Seq[AttributeReference] =
-    names.map(column(read, _).asInstanceOf[AttributeReference])
 
   private def cond(plan: LogicalPlan): Expression = column(plan, "dep") === "hr"
 
@@ -101,22 +98,29 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
     },
     matched)
 
-  private def replaceData(query: LogicalPlan, rowNames: Seq[String]): ReplaceData = {
-    val projections = ReplaceDataProjections(
-      projection(query, rowNames: _*),
-      Some(projection(query, "_partition")))
+  // a column update of `writeColumns` with the metadata column `_partition`
+  private def columnUpdateReplaceData(query: LogicalPlan): ReplaceData = {
+    replaceData(query, ReplaceDataProjections(
+      rowProjection = None,
+      columnUpdateProjection = Some(projection(query, writeColumns: _*)),
+      metadataProjection = Some(projection(query, "_partition"))))
+  }
+
+  private def replaceData(query: LogicalPlan, projections: ReplaceDataProjections): ReplaceData = {
     ReplaceData(
-      narrowRelation, cond(read), query, tableRelation, projections,
+      tableRelation, cond(read), query, tableRelation, projections,
       V2CommandOutputs.updateOutput)
   }
 
-  private def writeDelta(query: LogicalPlan): WriteDelta = {
+  // a column update of `writeColumns` with the row ID `pk` and the metadata column `_partition`
+  private def columnUpdateWriteDelta(query: LogicalPlan): WriteDelta = {
     val projections = WriteDeltaProjections(
-      Some(projection(query, writeColumns: _*)),
-      projection(query, "pk"),
-      Some(projection(query, "_partition")))
+      rowProjection = None,
+      columnUpdateProjection = Some(projection(query, writeColumns: _*)),
+      rowIdProjection = projection(query, "pk"),
+      metadataProjection = Some(projection(query, "_partition")))
     WriteDelta(
-      narrowRelation, cond(read), query, tableRelation, projections,
+      tableRelation, cond(read), query, tableRelation, projections,
       V2CommandOutputs.updateOutput)
   }
 
@@ -138,7 +142,7 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
   }
 
   test("ReplaceData: prune the columns the write does not read") {
-    val write = replaceData(updateQuery(read), writeColumns)
+    val write = columnUpdateReplaceData(updateQuery(read))
     val optimized = Optimize.execute(write).asInstanceOf[ReplaceData]
 
     checkPruned(optimized, write)
@@ -146,20 +150,21 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
   }
 
   test("ReplaceData: move the projections to the ordinals of the pruned query") {
-    val write = replaceData(updateQuery(read), writeColumns)
-    assert(write.projections.rowProjection.colOrdinals == Seq(1, 4))
+    val write = columnUpdateReplaceData(updateQuery(read))
+    assert(write.projections.columnUpdateProjection.map(_.colOrdinals) == Some(Seq(1, 4)))
     assert(write.projections.metadataProjection.get.colOrdinals == Seq(7))
 
     val optimized = Optimize.execute(write).asInstanceOf[ReplaceData]
 
-    assert(optimized.projections.rowProjection.colOrdinals == Seq(1, 2))
+    assert(optimized.projections.columnUpdateProjection.map(_.colOrdinals) == Some(Seq(1, 2)))
     assert(optimized.projections.metadataProjection.get.colOrdinals == Seq(3))
-    assert(optimized.projections.rowProjection.schema == write.projections.rowProjection.schema)
+    assert(optimized.projections.columnUpdateProjection.map(_.schema) ==
+      write.projections.columnUpdateProjection.map(_.schema))
   }
 
   test("ReplaceData: a CHECK filter on the query keeps its columns") {
     val updated = updateQuery(read)
-    val write = replaceData(Filter(column(updated, "extra") > 0, updated), writeColumns)
+    val write = columnUpdateReplaceData(Filter(column(updated, "extra") > 0, updated))
     val optimized = Optimize.execute(write).asInstanceOf[ReplaceData]
 
     checkPruned(optimized, write)
@@ -175,7 +180,7 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
     val copied = Project(
       Alias(Literal(COPY_OPERATION), OPERATION_COLUMN)() +: queryColumns.map(column(remaining, _)),
       remaining)
-    val write = replaceData(Union(updated, copied), writeColumns)
+    val write = columnUpdateReplaceData(Union(updated, copied))
     val optimized = Optimize.execute(write).asInstanceOf[ReplaceData]
 
     checkPruned(optimized, write)
@@ -189,7 +194,7 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
   }
 
   test("WriteDelta: prune the columns the write does not read") {
-    val write = writeDelta(updatedRows(Filter(cond(read), read)))
+    val write = columnUpdateWriteDelta(updatedRows(Filter(cond(read), read)))
     val optimized = Optimize.execute(write).asInstanceOf[WriteDelta]
 
     checkPruned(optimized, write)
@@ -206,7 +211,7 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
     val expandOutput = AttributeReference(OPERATION_COLUMN, IntegerType, nullable = false)() +:
       queryColumns.map(column(matched, _).newInstance())
     val query = Expand(Seq(deleteOutput, reinsertOutput), expandOutput, matched)
-    val write = writeDelta(query)
+    val write = columnUpdateWriteDelta(query)
     val optimized = Optimize.execute(write).asInstanceOf[WriteDelta]
 
     checkPruned(optimized, write)
@@ -222,10 +227,10 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
     val field = StructField("x", IntegerType)
     Seq(query.output.length, -1).foreach { ordinal =>
       val projections = ReplaceDataProjections(
-        ProjectingInternalRow(StructType(Seq(field)), IndexedSeq(ordinal)), None)
-      val write = ReplaceData(
-        tableRelation, cond(read), query, tableRelation, projections,
-        V2CommandOutputs.updateOutput)
+        rowProjection = Some(ProjectingInternalRow(StructType(Seq(field)), IndexedSeq(ordinal))),
+        columnUpdateProjection = None,
+        metadataProjection = None)
+      val write = replaceData(query, projections)
       val message = s"A projection of ReplaceData reads ordinal $ordinal of a query with " +
         s"${query.output.length} columns."
 
@@ -245,21 +250,18 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
 
   test("withPrunedQuery finds each read column by exprId, in any column order") {
     val query = updateQuery(read)
-    val write = replaceData(query, writeColumns)
+    val write = columnUpdateReplaceData(query)
     val operation = query.output.head
     val kept = write.references.toSeq.filterNot(_ == operation).sortBy(_.name).reverse
 
     val pruned = write.withPrunedQuery(Project(operation +: kept, query)).asInstanceOf[ReplaceData]
 
-    val output = pruned.query.output
-    assert(pruned.projections.rowProjection.colOrdinals.map(output(_).name) == writeColumns)
-    assert(pruned.projections.metadataProjection.get.colOrdinals.map(output(_).name) ==
-      Seq("_partition"))
+    assert(projectedColumns(pruned).map(_.map(_.name)) == Seq(writeColumns, Seq("_partition")))
   }
 
   test("withPrunedQuery rejects a query that drops a read column or moves the operation column") {
     val query = updateQuery(read)
-    val write = replaceData(query, writeColumns)
+    val write = columnUpdateReplaceData(query)
     val operation = query.output.head
     val salary = column(query, "salary")
     Seq(
@@ -275,31 +277,27 @@ class RowLevelWriteColumnPruningSuite extends PlanTest {
     }
   }
 
-  test("no change when the write relation is not narrowed") {
+  test("no change without a column update projection") {
     // a full-width write without a metadata projection keeps `_partition`, which only the
     // condition reads and its distribution can use
     val query = updateQuery(read)
-    val projections = ReplaceDataProjections(projection(query, dataColumns: _*), None)
-    // a rule may rebuild the write relation with the same names and new exprIds
-    val rebuiltRelation = TestRelation(tableRelation.output.map(_.newInstance()))
-    Seq(tableRelation, rebuiltRelation).foreach { writeRelation =>
-      val write = ReplaceData(
-        writeRelation, cond(read), query, tableRelation, projections,
-        V2CommandOutputs.updateOutput)
-      comparePlans(Optimize.execute(write), write, checkAnalysis = false)
-    }
+    val write = replaceData(query, ReplaceDataProjections(
+      rowProjection = Some(projection(query, dataColumns: _*)),
+      columnUpdateProjection = None,
+      metadataProjection = None))
+    comparePlans(Optimize.execute(write), write, checkAnalysis = false)
   }
 
-  test("no change when the write declares every data column of a table with metadata columns") {
-    // the output of a table that accepts any schema may include its metadata columns
-    val tableWithMetadata = TestRelation(
-      tableRelation.output :+ MetadataAttribute("_partition", StringType, nullable = false))
+  test("SPARK-63100: ReplaceData: prune a column update that declares every data column in " +
+    "table order") {
     val query = updateQuery(read)
-    val projections = ReplaceDataProjections(projection(query, dataColumns: _*), None)
-    val writeRelation = TestRelation(tableRelation.output.map(_.newInstance()))
-    val write = ReplaceData(
-      writeRelation, cond(read), query, tableWithMetadata, projections,
-      V2CommandOutputs.updateOutput)
-    comparePlans(Optimize.execute(write), write, checkAnalysis = false)
+    val write = replaceData(query, ReplaceDataProjections(
+      rowProjection = None,
+      columnUpdateProjection = Some(projection(query, dataColumns: _*)),
+      metadataProjection = None))
+    val optimized = Optimize.execute(write).asInstanceOf[ReplaceData]
+
+    assert(optimized.query.output.map(_.name) == OPERATION_COLUMN +: dataColumns)
+    assert(projectedColumns(optimized) == projectedColumns(write))
   }
 }

@@ -40,8 +40,9 @@ import org.apache.spark.util.ArrayImplicits._
 
 trait RewriteRowLevelCommand extends Rule[LogicalPlan] {
 
-  private final val OPERATIONS_WITH_ROW =
-    Set(UPDATE_OPERATION, REINSERT_OPERATION, INSERT_OPERATION, COPY_OPERATION)
+  private final val OPERATIONS_WITH_COLUMN_UPDATE =
+    Set(UPDATE_OPERATION, REINSERT_OPERATION, COPY_OPERATION)
+  private final val OPERATIONS_WITH_ROW = OPERATIONS_WITH_COLUMN_UPDATE + INSERT_OPERATION
   private final val OPERATIONS_WITH_METADATA =
     Set(DELETE_OPERATION, UPDATE_OPERATION, REINSERT_OPERATION, COPY_OPERATION)
   private final val OPERATIONS_WITH_ROW_ID =
@@ -109,7 +110,7 @@ trait RewriteRowLevelCommand extends Rule[LogicalPlan] {
   }
 
   // the output of the target table may include metadata columns (see removeMetadataAssignments)
-  protected def dataAttrs(relation: DataSourceV2Relation): Seq[AttributeReference] = {
+  protected def findDataAttrs(relation: DataSourceV2Relation): Seq[AttributeReference] = {
     relation.output.filterNot(attr => MetadataAttribute.isValid(attr.metadata))
   }
 
@@ -267,12 +268,13 @@ trait RewriteRowLevelCommand extends Rule[LogicalPlan] {
   protected def buildReplaceDataProjections(
       plan: LogicalPlan,
       rowAttrs: Seq[Attribute],
-      metadataAttrs: Seq[Attribute]): ReplaceDataProjections = {
+      metadataAttrs: Seq[Attribute],
+      columnUpdateAttrs: Option[Seq[Attribute]]): ReplaceDataProjections = {
     val outputs = extractOutputs(plan)
     val findColOrdinal = colOrdinalFinder(plan)
 
-    val outputsWithRow = filterOutputs(outputs, OPERATIONS_WITH_ROW)
-    val rowProjection = newLazyProjection(findColOrdinal, outputsWithRow, rowAttrs)
+    val (rowProjection, columnUpdateProjection) =
+      newDataProjections(findColOrdinal, outputs, Some(rowAttrs), columnUpdateAttrs)
 
     val metadataProjection = if (metadataAttrs.nonEmpty) {
       val outputsWithMetadata = filterOutputs(outputs, OPERATIONS_WITH_METADATA)
@@ -281,23 +283,22 @@ trait RewriteRowLevelCommand extends Rule[LogicalPlan] {
       None
     }
 
-    ReplaceDataProjections(rowProjection, metadataProjection)
+    ReplaceDataProjections(rowProjection, columnUpdateProjection, metadataProjection)
   }
 
+  // `rowAttrs` is None only for a write without data rows (a DELETE), and Some, even if empty,
+  // otherwise
   protected def buildWriteDeltaProjections(
       plan: LogicalPlan,
-      rowAttrs: Seq[Attribute],
+      rowAttrs: Option[Seq[Attribute]],
       rowIdAttrs: Seq[Attribute],
-      metadataAttrs: Seq[Attribute]): WriteDeltaProjections = {
+      metadataAttrs: Seq[Attribute],
+      columnUpdateAttrs: Option[Seq[Attribute]]): WriteDeltaProjections = {
     val outputs = extractOutputs(plan)
     val findColOrdinal = colOrdinalFinder(plan)
 
-    val rowProjection = if (rowAttrs.nonEmpty) {
-      val outputsWithRow = filterOutputs(outputs, OPERATIONS_WITH_ROW)
-      Some(newLazyProjection(findColOrdinal, outputsWithRow, rowAttrs))
-    } else {
-      None
-    }
+    val (rowProjection, columnUpdateProjection) =
+      newDataProjections(findColOrdinal, outputs, rowAttrs, columnUpdateAttrs)
 
     val outputsWithRowId = filterOutputs(outputs, OPERATIONS_WITH_ROW_ID)
     val rowIdProjection = newLazyRowIdProjection(findColOrdinal, outputsWithRowId, rowIdAttrs)
@@ -309,7 +310,37 @@ trait RewriteRowLevelCommand extends Rule[LogicalPlan] {
       None
     }
 
-    WriteDeltaProjections(rowProjection, rowIdProjection, metadataProjection)
+    WriteDeltaProjections(
+      rowProjection, columnUpdateProjection, rowIdProjection, metadataProjection)
+  }
+
+  // With column update attrs, updated, copied, and reinserted rows are projected to them and
+  // inserted rows to the row attrs. The row projection is then built only if the plan inserts
+  // rows, so that `LogicalWriteInfo.schema()` is empty when the command inserts none. Without
+  // column update attrs, every row with data is projected to the row attrs, if the write has
+  // them (only a delta DELETE does not).
+  private def newDataProjections(
+      findColOrdinal: String => Int,
+      outputs: Seq[Seq[Expression]],
+      rowAttrs: Option[Seq[Attribute]],
+      columnUpdateAttrs: Option[Seq[Attribute]])
+      : (Option[ProjectingInternalRow], Option[ProjectingInternalRow]) = {
+    def projection(operations: Set[Int], attrs: Seq[Attribute]): ProjectingInternalRow = {
+      newLazyProjection(findColOrdinal, filterOutputs(outputs, operations), attrs)
+    }
+
+    columnUpdateAttrs match {
+      case Some(attrs) =>
+        val insertOutputs = filterOutputs(outputs, Set(INSERT_OPERATION))
+        val rowProjection = if (insertOutputs.nonEmpty) {
+          rowAttrs.map(newLazyProjection(findColOrdinal, insertOutputs, _))
+        } else {
+          None
+        }
+        (rowProjection, Some(projection(OPERATIONS_WITH_COLUMN_UPDATE, attrs)))
+      case None =>
+        (rowAttrs.map(projection(OPERATIONS_WITH_ROW, _)), None)
+    }
   }
 
   private def extractOutputs(plan: LogicalPlan): Seq[Seq[Expression]] = {
@@ -411,6 +442,22 @@ trait RewriteRowLevelCommand extends Rule[LogicalPlan] {
 }
 
 object RewriteRowLevelCommand {
+
+  /**
+   * Returns the columns of updated, copied, and reinserted rows in a column update by the given
+   * operation: its resolved `requiredDataAttributes()` if it is an UPDATE that mixes in
+   * `SupportsColumnUpdates` and declares at least one column, and None otherwise, in which case
+   * every row carries every data column.
+   */
+  private[sql] def resolveColumnUpdateAttrs(
+      relation: LogicalPlan,
+      operation: RowLevelOperation): Option[Seq[AttributeReference]] = operation match {
+    case op: SupportsColumnUpdates if op.command == Command.UPDATE =>
+      val attrs = resolveRequiredDataAttrs(relation, op)
+      Option.when(attrs.nonEmpty)(attrs)
+    case _ =>
+      None
+  }
 
   /**
    * Resolves the connector-declared required data attributes for column-update writes against

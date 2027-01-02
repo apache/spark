@@ -25,6 +25,7 @@ import org.scalatest.BeforeAndAfter
 
 import org.apache.spark.sql.{DataFrame, Encoders, Row}
 import org.apache.spark.sql.QueryTest.{sameRows, withQueryExecutionsCaptured}
+import org.apache.spark.sql.catalyst.ProjectingInternalRow
 import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, Expression, GenericRowWithSchema}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, ReplaceData, RowLevelWrite, WriteDelta}
@@ -34,7 +35,7 @@ import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Delete, Identifier, InMemoryRowLevelOperationTable, InMemoryRowLevelOperationTableCatalog, Insert, MetadataColumn, Operation, Reinsert, RowLevelOperationWithOptions, Table, TableInfo, Txn, TxnTable, Update, Write, WriteColumnUpdate}
 import org.apache.spark.sql.connector.expressions.LogicalExpressions.{identity, reference}
 import org.apache.spark.sql.connector.expressions.Transform
-import org.apache.spark.sql.connector.write.RowLevelOperationTable
+import org.apache.spark.sql.connector.write.{LogicalWriteInfo, RowLevelOperationTable}
 import org.apache.spark.sql.execution.{InSubqueryExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2Relation, DataSourceV2ScanRelation}
@@ -257,15 +258,31 @@ abstract class RowLevelOperationSuiteBase
     }
   }
 
-  // checks that a column-update write narrows only the write relation to the declared columns
+  // checks that a column-update write keeps a full-width write relation and records the declared
+  // columns in its column update projection
   protected def checkColumnUpdateWrite(write: RowLevelWrite, declaredNames: String*): Unit = {
-    assert(write.table.output.map(_.name) == declaredNames,
-      s"write relation must have the declared columns: ${write.table.output}")
+    checkColumnUpdateProjection(write, declaredNames: _*)
+    assert(write.projections.rowProjection.isEmpty,
+      s"an UPDATE inserts no rows, so it needs no row projection: ${write.projections}")
+    assert(write.table.output == write.originalTable.output,
+      s"write relation must have every column: ${write.table.output}")
     assert(write.originalTable.output.map(_.name) == table.schema.fieldNames.toSeq,
       s"original table must have every column: ${write.originalTable.output}")
     assert(table.lastWriteInfo.schema.isEmpty,
       s"row schema must be empty: ${table.lastWriteInfo.schema}")
     checkLastColumnUpdateSchema(declaredNames: _*)
+  }
+
+  /** Returns the column update projection of the write, which must have one. */
+  protected def columnUpdateProjection(write: RowLevelWrite): ProjectingInternalRow = {
+    write.projections.columnUpdateProjection
+      .getOrElse(fail(s"the write has no column update projection: ${write.projections}"))
+  }
+
+  /** Asserts that the write has a column update projection with the given names. */
+  protected def checkColumnUpdateProjection(write: RowLevelWrite, expectedNames: String*): Unit = {
+    val schema = columnUpdateProjection(write).schema
+    checkColumnNames("column update projection", schema, expectedNames)
   }
 
   // Asserts the given SQL options reached every V2 layer that should carry them: the target
@@ -441,18 +458,26 @@ abstract class RowLevelOperationSuiteBase
         s"but got ${actual.mkString("[", ", ", "]")}")
   }
 
-  /** Asserts that the last write is narrow and its column update schema has the given names. */
+  /** Asserts that the last write has a column update schema with the given names. */
   protected def checkLastColumnUpdateSchema(expectedNames: String*): Unit = {
-    val actual = lastColumnUpdateSchema.fieldNames.toSeq
-    assert(actual == expectedNames,
-      s"column update schema mismatch: expected ${expectedNames.mkString("[", ", ", "]")} " +
+    checkColumnUpdateSchema(table.lastWriteInfo, expectedNames: _*)
+  }
+
+  /** Asserts that the write info has a column update schema with the given names. */
+  protected def checkColumnUpdateSchema(info: LogicalWriteInfo, expectedNames: String*): Unit = {
+    checkColumnNames("column update schema", columnUpdateSchema(info), expectedNames)
+  }
+
+  private def checkColumnNames(what: String, schema: StructType, expected: Seq[String]): Unit = {
+    val actual = schema.fieldNames.toSeq
+    assert(actual == expected,
+      s"$what mismatch: expected ${expected.mkString("[", ", ", "]")} " +
         s"but got ${actual.mkString("[", ", ", "]")}")
   }
 
-  private def lastColumnUpdateSchema: StructType = {
-    val info = table.lastWriteInfo
+  private def columnUpdateSchema(info: LogicalWriteInfo): StructType = {
     assert(info.columnUpdateSchema.isPresent,
-      s"the last write has no column update schema, its row schema is ${info.schema.toDDL}")
+      s"the write has no column update schema, its row schema is ${info.schema.toDDL}")
     info.columnUpdateSchema.get
   }
 
@@ -473,7 +498,7 @@ abstract class RowLevelOperationSuiteBase
 
   /** Checks the last write log, reading row data in the layout of `columnUpdateSchema()`. */
   protected def checkLastColumnUpdateWriteLog(expectedEntries: WriteLogEntry*): Unit = {
-    checkWriteLog(lastColumnUpdateSchema, expectedEntries)
+    checkWriteLog(columnUpdateSchema(table.lastWriteInfo), expectedEntries)
   }
 
   private def checkWriteLog(dataSchema: StructType, expectedEntries: Seq[WriteLogEntry]): Unit = {

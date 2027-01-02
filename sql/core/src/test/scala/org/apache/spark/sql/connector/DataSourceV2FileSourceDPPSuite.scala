@@ -962,11 +962,13 @@ abstract class DataSourceV2FileSourceDPPSuiteBase extends QueryTest
             val write = operation match {
               case _: SupportsDelta =>
                 WriteDelta(rowLevelRead.relation, cond, query, read.relation,
-                  WriteDeltaProjections(None, projection, None), V2CommandOutputs.deleteOutput,
+                  WriteDeltaProjections(None, None, projection, None),
+                  V2CommandOutputs.deleteOutput,
                   groupFilterCondition = Some(cond))
               case _ =>
                 ReplaceData(rowLevelRead.relation, cond, query, read.relation,
-                  ReplaceDataProjections(projection, None), V2CommandOutputs.deleteOutput,
+                  ReplaceDataProjections(Some(projection), None, None),
+                  V2CommandOutputs.deleteOutput,
                   groupFilterCondition = Some(cond))
             }
             // The rule's patterns match this plan, so only the guard for a built-in file scan

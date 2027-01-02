@@ -178,7 +178,8 @@ class GroupBasedColumnUpdateTableSuite extends UpdateTableSuiteBase
         "class" -> "org.apache.spark.sql.connector.catalog.BufferWriter"))
   }
 
-  test("column-update ReplaceData: the subquery plan narrows the write relation and the scan") {
+  test("column-update ReplaceData: the subquery plan writes the declared columns and narrows " +
+    "the scan") {
     withTempView("deps") {
       createAndInitTableWithProps(reqAttrsTableProps("pk,salary"))
       import testImplicits._
@@ -208,8 +209,8 @@ class GroupBasedColumnUpdateTableSuite extends UpdateTableSuiteBase
       import testImplicits._
       Seq(1, 100).toDF().createOrReplaceTempView("matched_ids")
 
-      // `id` is neither declared nor in the write relation; the group filter must still map it
-      // onto the second read of the table that the subquery rewrite adds
+      // `id` is neither declared nor written; the group filter must still map it onto the second
+      // read of the table that the subquery rewrite adds
       executeAndCheckScans(
         s"UPDATE $tableNameAsString SET salary = salary + bonus " +
           s"WHERE id IN (SELECT * FROM matched_ids)",
