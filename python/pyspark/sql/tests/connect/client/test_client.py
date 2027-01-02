@@ -146,16 +146,18 @@ if should_test_connect:
 
         def ExecutePlan(self, *args, **kwargs):
             self.execute_calls += 1
-            self.execute_metadata.append(kwargs.get("metadata"))
+            # gRPC consumes the metadata iterable once per call; materialize it the
+            # same way so one-shot iterables are exhausted after the first RPC.
+            self.execute_metadata.append(list(kwargs.get("metadata") or []))
             return self._execute_ops
 
         def ReattachExecute(self, *args, **kwargs):
             self.attach_calls += 1
-            self.attach_metadata.append(kwargs.get("metadata"))
+            self.attach_metadata.append(list(kwargs.get("metadata") or []))
             return self._attach_ops
 
         def ReleaseExecute(self, req: proto.ReleaseExecuteRequest, *args, **kwargs):
-            self.release_metadata.append(kwargs.get("metadata"))
+            self.release_metadata.append(list(kwargs.get("metadata") or []))
             if req.HasField("release_all"):
                 self.release_calls += 1
             elif req.HasField("release_until"):
@@ -1614,6 +1616,25 @@ class SparkConnectClientReattachTestCase(unittest.TestCase):
             self.assertEqual(stub.attach_metadata, [metadata])
             self.assertTrue(stub.release_metadata)
             self.assertTrue(all(value == metadata for value in stub.release_metadata))
+
+        eventually(timeout=1, catch_assertions=True)(check_all)()
+
+    def test_one_shot_metadata_iterable_is_sent_on_all_rpcs(self):
+        # A generator is consumed by the first RPC; every later RPC on the same
+        # iterator must still see the full metadata.
+        metadata = iter([("spark-connect-operation-id", "operation-id")])
+        stub = self._stub_with([self.response], [self.finished])
+        ite = ExecutePlanResponseReattachableIterator(self.request, stub, self.retrying, metadata)
+        for _ in ite:
+            pass
+
+        expected = [("spark-connect-operation-id", "operation-id")]
+
+        def check_all():
+            self.assertEqual(stub.execute_metadata, [expected])
+            self.assertEqual(stub.attach_metadata, [expected])
+            self.assertTrue(stub.release_metadata)
+            self.assertTrue(all(value == expected for value in stub.release_metadata))
 
         eventually(timeout=1, catch_assertions=True)(check_all)()
 
