@@ -25,6 +25,7 @@ import org.apache.parquet.column.ParquetProperties._
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.ParquetOutputFormat
 import org.apache.parquet.hadoop.ParquetWriter.DEFAULT_BLOCK_SIZE
+import org.apache.parquet.hadoop.metadata.{BlockMetaData, ParquetMetadata}
 import org.apache.parquet.hadoop.util.HadoopInputFile
 
 import org.apache.spark.SparkException
@@ -35,7 +36,7 @@ import org.apache.spark.sql.execution.datasources.v2.parquet.ParquetDataSourceV2
 import org.apache.spark.sql.functions.{col, max, min}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{LongType, StringType}
+import org.apache.spark.sql.types.{IntegerType, LongType, StringType}
 import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.util.ArrayImplicits._
 
@@ -188,6 +189,11 @@ class ParquetRowIndexSuite extends SharedSparkSession {
           } else {
             ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME
           }
+          val rowGroupIndexColName = if (rowIndexMetadataColumnSupported) {
+            s"${FileFormat.METADATA_NAME}.${ParquetFileFormat.ROW_GROUP_INDEX}"
+          } else {
+            ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME
+          }
           val numRecordsPerFile = conf.numRows / conf.numFiles
           val (skipCentileFirst, skipCentileMidLeft, skipCentileMidRight, skipCentileLast) =
             (0.2, 0.4, 0.6, 0.8)
@@ -201,6 +207,7 @@ class ParquetRowIndexSuite extends SharedSparkSession {
             df.schema
           } else {
             df.schema.add(rowIndexColName, LongType, nullable = true)
+              .add(rowGroupIndexColName, IntegerType, nullable = true)
           }
 
           df.write
@@ -259,6 +266,24 @@ class ParquetRowIndexSuite extends SharedSparkSession {
           // Assert that every rowIdx value matches the value in `expectedRowIdx`.
           assert(dfToAssert.filter(s"$rowIndexColName != $expectedRowIdxCol")
             .count() == 0)
+
+          // Assert that every row group index is the index, in the footer of its file, of the
+          // row group that holds the row. Splits and row group skipping must not change it.
+          assert(conf.numFiles == 1)
+          val rowGroupStarts = readRowGroupRowCounts(path).head.scanLeft(0L)(_ + _).init
+          val rowAndRowGroupIndexes = dfToAssert
+            .select(col(rowIndexColName), col(rowGroupIndexColName))
+            .collect()
+            .map(r => (r.getLong(0), r.getInt(1)))
+          assert(rowAndRowGroupIndexes.nonEmpty)
+          rowAndRowGroupIndexes.foreach { case (rowIdx, rowGroupIdx) =>
+            assert(rowGroupIdx == rowGroupStarts.lastIndexWhere(_ <= rowIdx),
+              s"row $rowIdx has row group index $rowGroupIdx")
+          }
+          if (conf.useSmallRowGroups) {
+            // Otherwise a reader that counted its own row groups would pass too.
+            assert(rowAndRowGroupIndexes.map(_._2).max > 0)
+          }
 
           if (conf.useFilter) {
             if (conf.useSmallRowGroups) {
@@ -327,5 +352,84 @@ class ParquetRowIndexSuite extends SharedSparkSession {
         }
       }
     }
+  }
+
+  for (useDataSourceV2 <- Seq(true, false)) {
+    val conf = RowIndexTestConf(useDataSourceV2 = useDataSourceV2)
+
+    test(s"invalid row group index column type - ${conf.desc}") {
+      withSQLConf(conf.sqlConfs: _*) {
+        withTempPath { path =>
+          val df = spark.range(0, 10, 1, 1).toDF("id")
+          val schemaWithRowGroupIdx = df.schema
+            .add(ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME, LongType)
+
+          df.write
+            .format(conf.writeFormat)
+            .save(path.getAbsolutePath)
+
+          val dfRead = spark.read
+            .format(conf.readFormat)
+            .schema(schemaWithRowGroupIdx)
+            .load(path.getAbsolutePath)
+
+          val exception = intercept[SparkException](dfRead.collect())
+          assert(exception.getCondition.startsWith("FAILED_READ_FILE"))
+          assert(exception.getCause.getMessage.contains(
+            ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME))
+        }
+      }
+    }
+  }
+
+  for (useVectorizedReader <- Seq(true, false))
+  for (useDataSourceV2 <- Seq(true, false)) {
+    val conf = RowIndexTestConf(
+      useVectorizedReader = useVectorizedReader, useDataSourceV2 = useDataSourceV2)
+
+    test(s"row group index with empty row groups - ${conf.desc}") {
+      withSQLConf(conf.sqlConfs: _*) {
+        // Four row groups with 1, 0, 0 and 4 rows, from parquet-java.
+        val file = testFile("test-data/test-empty-row-group_3.parquet")
+        assert(readRowGroupRowCounts(file) == Seq(1L, 0L, 0L, 4L))
+        val schema = spark.read.parquet(file).schema
+          .add(ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME, LongType)
+          .add(ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME, IntegerType)
+        val rows = spark.read
+          .format(conf.readFormat)
+          .schema(schema)
+          .load(file)
+          .select(
+            ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME,
+            ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME)
+          .collect()
+          .map(r => (r.getLong(0), r.getInt(1)))
+          .sorted
+        // The empty row groups keep their indexes, so the last row group has index 3.
+        assert(rows.toSeq == Seq((0L, 0), (1L, 3), (2L, 3), (3L, 3), (4L, 3)))
+      }
+    }
+  }
+
+  test("ParquetRowGroupIndexes") {
+    def footer(rowCounts: Long*): ParquetMetadata = {
+      val blocks = rowCounts.map { rowCount =>
+        val block = new BlockMetaData()
+        block.setRowCount(rowCount)
+        block
+      }
+      new ParquetMetadata(null, blocks.asJava)
+    }
+
+    val indexes = ParquetRowGroupIndexes.fromFullFooter(footer(0, 3, 0, 0, 2, 1))
+    assert(indexes.rowGroupStartingAt(0) == 1)
+    assert(indexes.rowGroupStartingAt(3) == 4)
+    assert(indexes.rowGroupStartingAt(5) == 5)
+    assert((0L until 6L).map(indexes.rowGroupContaining) == Seq(1, 1, 1, 4, 4, 5))
+    intercept[java.io.IOException](indexes.rowGroupStartingAt(1))
+    intercept[java.io.IOException](indexes.rowGroupContaining(-1))
+
+    val noRows = ParquetRowGroupIndexes.fromFullFooter(footer(0, 0))
+    intercept[java.io.IOException](noRows.rowGroupContaining(0))
   }
 }

@@ -33,6 +33,7 @@ import org.apache.hadoop.mapreduce.TaskAttemptContext;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.page.PageReadStore;
 import org.apache.parquet.filter2.columnindex.RowRanges;
+import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.apache.parquet.io.SeekableInputStream;
@@ -147,6 +148,17 @@ public class VectorizedParquetRecordReader extends SpecificParquetRecordReaderBa
    * Populates the row index column if needed.
    */
   private ParquetRowIndexUtil.RowIndexGenerator rowIndexGenerator = null;
+
+  /**
+   * Populates the row group index column if needed.
+   */
+  private ParquetRowIndexUtil.RowGroupIndexGenerator rowGroupIndexGenerator = null;
+
+  /**
+   * The row group indexes of the file, set by the caller that already has them, see
+   * {@link #setRowGroupIndexes}.
+   */
+  private ParquetRowGroupIndexes rowGroupIndexes = null;
 
   /**
    * The memory mode of the columnarBatch
@@ -318,6 +330,15 @@ public class VectorizedParquetRecordReader extends SpecificParquetRecordReaderBa
     }
 
     rowIndexGenerator = ParquetRowIndexUtil.createGeneratorIfNeeded(sparkSchema);
+    rowGroupIndexGenerator = ParquetRowIndexUtil.createRowGroupIndexGeneratorIfNeeded(sparkSchema);
+  }
+
+  /**
+   * Sets the row group indexes of the file, so that reading the row group index column does not
+   * read the footer again. Call it before {@code initBatch}.
+   */
+  public void setRowGroupIndexes(ParquetRowGroupIndexes rowGroupIndexes) {
+    this.rowGroupIndexes = rowGroupIndexes;
   }
 
   private void initBatch() {
@@ -428,6 +449,10 @@ public class VectorizedParquetRecordReader extends SpecificParquetRecordReaderBa
     if (rowIndexGenerator != null) {
       rowIndexGenerator.populateRowIndex(columnVectors, num);
     }
+    // A batch never spans two row groups, so one row group index holds for all its rows.
+    if (rowGroupIndexGenerator != null) {
+      rowGroupIndexGenerator.populateRowGroupIndex(columnVectors, num);
+    }
 
     rowsReturned += num;
     columnarBatch.setNumRows(num);
@@ -515,6 +540,14 @@ public class VectorizedParquetRecordReader extends SpecificParquetRecordReaderBa
     if (rowIndexGenerator != null) {
       rowIndexGenerator.initFromPageReadStore(pages);
     }
+    if (rowGroupIndexGenerator != null) {
+      if (rowGroupIndexes == null) {
+        // The caller did not pass them, so read the footer again, this time with every row group.
+        rowGroupIndexes = ParquetRowGroupIndexes.fromFullFooter(ParquetFooterReader.readFooter(
+          HadoopInputFile.fromPath(file, configuration), ParquetMetadataConverter.NO_FILTER));
+      }
+      rowGroupIndexGenerator.initFromPageReadStore(pages, rowGroupIndexes);
+    }
     for (int i = 0; i < columnVectors.length; i++) {
       if (suppliesOwnVector(i)) {
         // Cleared, or a previous row group's reader would be driven over these pages.
@@ -539,6 +572,9 @@ public class VectorizedParquetRecordReader extends SpecificParquetRecordReaderBa
     }
     if (rowIndexGenerator != null) {
       rowIndexGenerator.release();
+    }
+    if (rowGroupIndexGenerator != null) {
+      rowGroupIndexGenerator.release();
     }
   }
 

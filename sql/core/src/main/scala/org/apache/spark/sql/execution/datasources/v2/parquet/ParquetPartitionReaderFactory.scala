@@ -19,6 +19,8 @@ package org.apache.spark.sql.execution.datasources.v2.parquet
 import java.time.ZoneId
 import java.util.Optional
 
+import scala.jdk.OptionConverters._
+
 import org.apache.hadoop.mapred.FileSplit
 import org.apache.hadoop.mapreduce._
 import org.apache.hadoop.mapreduce.task.TaskAttemptContextImpl
@@ -102,7 +104,8 @@ case class ParquetPartitionReaderFactory(
       // 1. opening the file twice by transfering the SeekableInputStream
       // 2. reading the footer twice by reading all row groups in advance and filter row groups
       //    according to filters that require push down
-      ParquetFooterReader.openFileAndReadFooter(hadoopConf, file, enableVectorizedReader)
+      ParquetFooterReader.openFileAndReadFooter(hadoopConf, file, enableVectorizedReader,
+        ParquetRowIndexUtil.needsRowGroupIndexes(readDataSchema))
     }
   }
 
@@ -218,7 +221,8 @@ case class ParquetPartitionReaderFactory(
         InternalRow,
           Option[FilterPredicate], Option[ZoneId],
           RebaseSpec,
-          RebaseSpec) => RecordReader[Void, T]): RecordReader[Void, T] = {
+          RebaseSpec,
+          Option[ParquetRowGroupIndexes]) => RecordReader[Void, T]): RecordReader[Void, T] = {
     val conf = broadcastedConf.value.value
 
     val split = new FileSplit(file.toPath, file.start, file.length, Array.empty[String])
@@ -290,7 +294,8 @@ case class ParquetPartitionReaderFactory(
             pushed,
             convertTz,
             datetimeRebaseSpec,
-            int96RebaseSpec)
+            int96RebaseSpec,
+            openedFooter.rowGroupIndexesOpt.toScala)
         ) { reader =>
           reader match {
             case vectorizedReader: VectorizedParquetRecordReader =>
@@ -322,7 +327,8 @@ case class ParquetPartitionReaderFactory(
       pushed: Option[FilterPredicate],
       convertTz: Option[ZoneId],
       datetimeRebaseSpec: RebaseSpec,
-      int96RebaseSpec: RebaseSpec): RecordReader[Void, InternalRow] = {
+      int96RebaseSpec: RebaseSpec,
+      rowGroupIndexes: Option[ParquetRowGroupIndexes]): RecordReader[Void, InternalRow] = {
     logDebug(s"Falling back to parquet-mr")
     val taskContext = Option(TaskContext.get())
     // ParquetRecordReader returns InternalRow
@@ -338,7 +344,7 @@ case class ParquetPartitionReaderFactory(
       new ParquetRecordReader[InternalRow](readSupport)
     }
     val readerWithRowIndexes = ParquetRowIndexUtil.addRowIndexToRecordReaderIfNeeded(
-      reader, readDataSchema)
+      reader, readDataSchema, rowGroupIndexes)
     val iter = new RecordReaderIterator(readerWithRowIndexes)
     // SPARK-23457 Register a task completion listener before `initialization`.
     parquetReaderCallback.advanceFile(iter)
@@ -358,7 +364,8 @@ case class ParquetPartitionReaderFactory(
       pushed: Option[FilterPredicate],
       convertTz: Option[ZoneId],
       datetimeRebaseSpec: RebaseSpec,
-      int96RebaseSpec: RebaseSpec): VectorizedParquetRecordReader = {
+      int96RebaseSpec: RebaseSpec,
+      rowGroupIndexes: Option[ParquetRowGroupIndexes]): VectorizedParquetRecordReader = {
     val taskContext = Option(TaskContext.get())
     val vectorizedReader = new VectorizedParquetRecordReader(
       convertTz.orNull,
@@ -368,6 +375,7 @@ case class ParquetPartitionReaderFactory(
       int96RebaseSpec.timeZone,
       enableOffHeapColumnVector && taskContext.isDefined,
       capacity)
+    rowGroupIndexes.foreach(vectorizedReader.setRowGroupIndexes)
     val iter = new RecordReaderIterator(vectorizedReader)
     // SPARK-23457 Register a task completion listener before `initialization`.
     parquetReaderCallback.advanceFile(iter)

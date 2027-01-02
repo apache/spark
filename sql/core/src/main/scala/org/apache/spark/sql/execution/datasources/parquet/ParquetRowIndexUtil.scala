@@ -26,7 +26,7 @@ import org.apache.parquet.hadoop.ParquetRecordReader
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector
-import org.apache.spark.sql.types.{LongType, StructField, StructType}
+import org.apache.spark.sql.types.{DataType, IntegerType, LongType, StructField, StructType}
 
 
 object ParquetRowIndexUtil {
@@ -77,12 +77,51 @@ object ParquetRowIndexUtil {
   }
 
   /**
+   * Generates the index, within the file, of the row group each row is in, for vectorized readers.
+   * A batch holds rows of a single row group, so the whole batch gets the same value.
+   */
+  class RowGroupIndexGenerator(rowGroupIndexColumnIdx: Int) {
+    private var rowGroupIndex: Int = -1
+
+    /**
+     * Looks up the row group of `pages` in `rowGroupIndexes` by the file-level index of its first
+     * row, which parquet-java knows even when the reader sees only some of the row groups.
+     */
+    def initFromPageReadStore(
+        pages: PageReadStore,
+        rowGroupIndexes: ParquetRowGroupIndexes): Unit = {
+      if (!pages.getRowIndexOffset.isPresent) {
+        throw new IOException("PageReadStore returned no row index offset.")
+      }
+      rowGroupIndex = rowGroupIndexes.rowGroupStartingAt(pages.getRowIndexOffset.get())
+    }
+
+    def release(): Unit = {
+      rowGroupIndex = -1
+    }
+
+    def populateRowGroupIndex(columnVectors: Array[ParquetColumnVector], numRows: Int): Unit = {
+      if (numRows > 0) {
+        columnVectors(rowGroupIndexColumnIdx).getValueVector.putInts(0, numRows, rowGroupIndex)
+      }
+    }
+  }
+
+  def createRowGroupIndexGeneratorIfNeeded(sparkSchema: StructType): RowGroupIndexGenerator = {
+    val columnIdx = findRowGroupIndexColumnIndexInSchema(sparkSchema)
+    if (columnIdx >= 0) new RowGroupIndexGenerator(columnIdx)
+    else null
+  }
+
+  /**
    * A wrapper for `ParquetRecordReader` that sets row index column to the correct value in
    * the returned InternalRow. Used in combination with non-vectorized (parquet-mr) Parquet reader.
    */
   private class RecordReaderWithRowIndexes(
       parent: ParquetRecordReader[InternalRow],
-      rowIndexColumnIdx: Int)
+      rowIndexColumnIdx: Int,
+      rowGroupIndexColumnIdx: Int,
+      rowGroupIndexes: Option[ParquetRowGroupIndexes])
     extends RecordReader[Void, InternalRow] {
 
     override def initialize(
@@ -97,7 +136,14 @@ object ParquetRowIndexUtil {
 
     override def getCurrentValue: InternalRow = {
       val row = parent.getCurrentValue
-      row.setLong(rowIndexColumnIdx, parent.getCurrentRowIndex)
+      if (rowIndexColumnIdx >= 0) {
+        row.setLong(rowIndexColumnIdx, parent.getCurrentRowIndex)
+      }
+      if (rowGroupIndexColumnIdx >= 0) {
+        // The row index is file-level, so its row group is found among all of the file's.
+        row.setInt(rowGroupIndexColumnIdx,
+          rowGroupIndexes.get.rowGroupContaining(parent.getCurrentRowIndex))
+      }
       row
     }
 
@@ -106,25 +152,47 @@ object ParquetRowIndexUtil {
     override def close(): Unit = parent.close()
   }
 
+  /**
+   * Wraps `reader` to fill the row index and row group index columns of `sparkSchema`, if it has
+   * them. The row group index column needs `rowGroupIndexes`, the row groups of the whole file.
+   */
   def addRowIndexToRecordReaderIfNeeded(
       reader: ParquetRecordReader[InternalRow],
-      sparkSchema: StructType): RecordReader[Void, InternalRow] = {
+      sparkSchema: StructType,
+      rowGroupIndexes: Option[ParquetRowGroupIndexes] = None): RecordReader[Void, InternalRow] = {
     val rowIndexColumnIdx = findRowIndexColumnIndexInSchema(sparkSchema)
-    if (rowIndexColumnIdx >= 0) {
-      new RecordReaderWithRowIndexes(reader, rowIndexColumnIdx)
+    val rowGroupIndexColumnIdx = findRowGroupIndexColumnIndexInSchema(sparkSchema)
+    if (rowGroupIndexColumnIdx >= 0 && rowGroupIndexes.isEmpty) {
+      throw new IllegalArgumentException(
+        s"Reading ${ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME} needs the row " +
+          "group indexes of the file")
+    }
+    if (rowIndexColumnIdx >= 0 || rowGroupIndexColumnIdx >= 0) {
+      new RecordReaderWithRowIndexes(
+        reader, rowIndexColumnIdx, rowGroupIndexColumnIdx, rowGroupIndexes)
     } else {
       reader
     }
   }
 
-  def findRowIndexColumnIndexInSchema(sparkSchema: StructType): Int = {
+  def findRowIndexColumnIndexInSchema(sparkSchema: StructType): Int =
+    findColumnIndexInSchema(
+      sparkSchema, ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME, LongType)
+
+  def findRowGroupIndexColumnIndexInSchema(sparkSchema: StructType): Int =
+    findColumnIndexInSchema(
+      sparkSchema, ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME, IntegerType)
+
+  private def findColumnIndexInSchema(
+      sparkSchema: StructType,
+      name: String,
+      dataType: DataType): Int = {
     sparkSchema.fields.zipWithIndex.find { case (field: StructField, _: Int) =>
-      field.name == ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME
+      field.name == name
     } match {
       case Some((field: StructField, idx: Int)) =>
-        if (field.dataType != LongType) {
-          throw new RuntimeException(s"${ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME} " +
-            "must be of LongType")
+        if (field.dataType != dataType) {
+          throw new RuntimeException(s"$name must be of ${dataType.getClass.getSimpleName}")
         }
         idx
       case _ => -1
@@ -134,4 +202,13 @@ object ParquetRowIndexUtil {
   def isRowIndexColumn(column: ParquetColumn): Boolean = {
     column.path.length == 1 && column.path.last == ParquetFileFormat.ROW_INDEX_TEMPORARY_COLUMN_NAME
   }
+
+  def isRowGroupIndexColumn(column: ParquetColumn): Boolean = {
+    column.path.length == 1 &&
+      column.path.last == ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME
+  }
+
+  /** Whether `sparkSchema` has the row group index column, which needs the full footer. */
+  def needsRowGroupIndexes(sparkSchema: StructType): Boolean =
+    sparkSchema.fieldNames.contains(ParquetFileFormat.ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME)
 }

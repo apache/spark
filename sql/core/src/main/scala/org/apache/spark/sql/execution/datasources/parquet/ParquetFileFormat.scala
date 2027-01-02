@@ -22,6 +22,7 @@ import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable
+import scala.jdk.OptionConverters._
 import scala.util.{Failure, Try}
 
 import org.apache.commons.lang3.exception.ExceptionUtils
@@ -317,6 +318,9 @@ class ParquetFileFormat
       assert(supportBatch(sparkSession, resultSchema))
     }
 
+    // Only then does the footer get parsed a second time, with every row group of the file.
+    val needsRowGroupIndexes = ParquetRowIndexUtil.needsRowGroupIndexes(requiredSchema)
+
     val readSingleFile: PartitionedFile => Iterator[InternalRow] = (file: PartitionedFile) => {
       assert(file.partitionValues.numFields == partitionSchema.size)
 
@@ -327,8 +331,8 @@ class ParquetFileFormat
       // 1. opening the file twice by transfering the SeekableInputStream
       // 2. reading the footer twice by reading all row groups in advance and filter row groups
       //    according to filters that require push down
-      val openedFooter =
-        ParquetFooterReader.openFileAndReadFooter(sharedConf, file, enableVectorizedReader)
+      val openedFooter = ParquetFooterReader.openFileAndReadFooter(
+        sharedConf, file, enableVectorizedReader, needsRowGroupIndexes)
       assert(openedFooter.inputStreamOpt.isPresent == enableVectorizedReader)
 
       // Before transferring the ownership of inputStream to the vectorizedReader,
@@ -400,7 +404,8 @@ class ParquetFileFormat
           logDebug(s"Falling back to parquet-mr")
           buildRowBasedIterator(
             hadoopAttemptContext, split, file.partitionValues, partitionSchema, convertTz,
-            datetimeRebaseSpec, int96RebaseSpec, requiredSchema, pushed, enableRecordFilter)
+            datetimeRebaseSpec, int96RebaseSpec, requiredSchema, pushed, enableRecordFilter,
+            openedFooter.rowGroupIndexesOpt.toScala)
         }
       } finally {
         if (shouldCloseInputStream.get) {
@@ -476,6 +481,7 @@ class ParquetFileFormat
       vectorizedReader.initialize(
         split, hadoopAttemptContext, Some(openedFooter.inputFile),
         Some(openedFooter.inputStream), Some(openedFooter.footer))
+      openedFooter.rowGroupIndexesOpt.ifPresent(vectorizedReader.setRowGroupIndexes(_))
       // The caller don't need to take care of the close of inputStream after calling
       // `initialize` because the ownership of inputStream has been transferred to the
       // vectorizedReader
@@ -497,6 +503,7 @@ class ParquetFileFormat
     }
   }
 
+  // scalastyle:off argcount
   private def buildRowBasedIterator(
       hadoopAttemptContext: TaskAttemptContextImpl,
       split: FileSplit,
@@ -507,7 +514,9 @@ class ParquetFileFormat
       int96RebaseSpec: RebaseDateTime.RebaseSpec,
       requiredSchema: StructType,
       pushed: Option[FilterPredicate],
-      enableRecordFilter: Boolean): Iterator[InternalRow] with Closeable = {
+      enableRecordFilter: Boolean,
+      rowGroupIndexes: Option[ParquetRowGroupIndexes]): Iterator[InternalRow] with Closeable = {
+    // scalastyle:on argcount
     // ParquetRecordReader returns InternalRow
     val readSupport = new ParquetReadSupport(
       convertTz,
@@ -521,7 +530,7 @@ class ParquetFileFormat
       new ParquetRecordReader[InternalRow](readSupport)
     }
     val readerWithRowIndexes = ParquetRowIndexUtil.addRowIndexToRecordReaderIfNeeded(reader,
-      requiredSchema)
+      requiredSchema, rowGroupIndexes)
     val iter = new RecordReaderIterator[InternalRow](readerWithRowIndexes)
     try {
       readerWithRowIndexes.initialize(split, hadoopAttemptContext)
@@ -570,7 +579,8 @@ class ParquetFileFormat
   }
 
   override def metadataSchemaFields: Seq[StructField] = {
-    super.metadataSchemaFields :+ ParquetFileFormat.ROW_INDEX_FIELD
+    super.metadataSchemaFields :+ ParquetFileFormat.ROW_INDEX_FIELD :+
+      ParquetFileFormat.ROW_GROUP_INDEX_FIELD
   }
 }
 
@@ -584,6 +594,16 @@ object ParquetFileFormat extends Logging {
   // The field readers can use to access the generated row index column.
   val ROW_INDEX_FIELD = FileSourceGeneratedMetadataStructField(
     ROW_INDEX, ROW_INDEX_TEMPORARY_COLUMN_NAME, LongType, nullable = false)
+
+  val ROW_GROUP_INDEX = "row_group_index"
+
+  // A name for a temporary column that holds the index, within the file, of the row group of each
+  // row until it can be placed in the _metadata struct.
+  val ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME = s"_tmp_metadata_$ROW_GROUP_INDEX"
+
+  // The field readers can use to access the generated row group index column.
+  val ROW_GROUP_INDEX_FIELD = FileSourceGeneratedMetadataStructField(
+    ROW_GROUP_INDEX, ROW_GROUP_INDEX_TEMPORARY_COLUMN_NAME, IntegerType, nullable = false)
 
   private[datasources] case class UuidInferenceSettings(
       uuidTypeEnabled: Boolean,
