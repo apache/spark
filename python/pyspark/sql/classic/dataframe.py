@@ -26,10 +26,12 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Concatenate,
     Dict,
     Iterator,
     List,
     Optional,
+    Self,
     Sequence,
     Tuple,
     Type,
@@ -52,6 +54,12 @@ from pyspark.serializers import BatchedSerializer, CPickleSerializer, UTF8Deseri
 from pyspark.sql.classic.column import _to_java_column, _to_java_column_opt, _to_list, _to_seq
 from pyspark.sql.column import Column
 from pyspark.sql.dataframe import (
+    _P,
+    _validate_approx_quantile_probabilities,
+    _validate_approx_quantile_relative_error,
+    _validate_random_split_weights,
+)
+from pyspark.sql.dataframe import (
     DataFrame as ParentDataFrame,
 )
 from pyspark.sql.dataframe import (
@@ -59,11 +67,6 @@ from pyspark.sql.dataframe import (
 )
 from pyspark.sql.dataframe import (
     DataFrameStatFunctions as ParentDataFrameStatFunctions,
-)
-from pyspark.sql.dataframe import (
-    _validate_approx_quantile_probabilities,
-    _validate_approx_quantile_relative_error,
-    _validate_random_split_weights,
 )
 from pyspark.sql.functions import builtin as F
 from pyspark.sql.merge import MergeIntoWriter
@@ -89,7 +92,6 @@ from pyspark.util import (
 if TYPE_CHECKING:
     import pyarrow as pa
     from py4j.java_gateway import JavaObject
-
     from pyspark._typing import PrimitiveType
     from pyspark.core.context import SparkContext
     from pyspark.core.rdd import RDD
@@ -1967,7 +1969,10 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
         return DataFrame(jdf, self.sparkSession)
 
     def transform(
-        self, func: Callable[..., ParentDataFrame], *args: Any, **kwargs: Any
+        self,
+        func: Callable[Concatenate[Self, _P], ParentDataFrame],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
     ) -> ParentDataFrame:
         result = func(self, *args, **kwargs)
         assert isinstance(result, DataFrame), (
@@ -2209,7 +2214,6 @@ def _test() -> None:
         del pyspark.sql.dataframe.DataFrame.mapInArrow.__doc__
     else:
         import pyarrow as pa
-
         from pyspark.loose_version import LooseVersion
 
         if LooseVersion(pa.__version__) < LooseVersion("21.0.0"):
