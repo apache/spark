@@ -4087,6 +4087,168 @@ abstract class JsonSuite
     }
   }
 
+  // A multiLine file holds one JSON document, so each record goes to its own file.
+  private def writeJsonRecords(dir: File, records: Seq[String], multiLine: Boolean): String = {
+    val files = if (multiLine) records.map(Seq(_)) else Seq(records)
+    files.zipWithIndex.foreach { case (lines, i) =>
+      Files.write(
+        new File(dir, s"part-$i.json").toPath,
+        lines.mkString("\n").getBytes(StandardCharsets.UTF_8))
+    }
+    dir.getCanonicalPath
+  }
+
+  // Each filter must return the same rows, or fail in both cases, with and without filter
+  // pushdown, because the pushed filters must not change the result of the query.
+  private def checkFilterPushdownMatchesFullRead(
+      records: Seq[String],
+      schema: String,
+      filters: Seq[String],
+      modes: Seq[String] = Seq("PERMISSIVE", "DROPMALFORMED", "FAILFAST")): Unit = {
+    Seq(false, true).foreach { multiLine =>
+      withTempDir { dir =>
+        val path = writeJsonRecords(dir, records, multiLine)
+        for (mode <- modes; filter <- filters) {
+          def read(pushdown: Boolean): Either[String, Seq[Row]] = {
+            withSQLConf(SQLConf.JSON_FILTER_PUSHDOWN_ENABLED.key -> pushdown.toString) {
+              val df = spark.read
+                .option("multiLine", multiLine)
+                .option("mode", mode)
+                .schema(schema)
+                .json(path)
+                .where(filter)
+              try {
+                Right(df.collect().toSeq.sortBy(_.toString))
+              } catch {
+                case e: SparkException => Left(e.getCondition)
+              }
+            }
+          }
+          assert(read(pushdown = true) === read(pushdown = false),
+            s"multiLine = $multiLine, mode = $mode, filter = $filter")
+        }
+      }
+    }
+  }
+
+  test("SPARK-63431: filter pushdown reads a record to its end before dropping it") {
+    val records = Seq(
+      """{"order_id":2,"status":"SHIPPED","status":"RETURNED"}""",
+      """{"order_id":3,"status":"NEW"""")
+    Seq(false, true).foreach { multiLine =>
+      withTempDir { dir =>
+        val path = writeJsonRecords(dir, records, multiLine)
+        withSQLConf(SQLConf.JSON_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+          def read(schema: String, mode: String = "PERMISSIVE"): DataFrame = {
+            spark.read.option("multiLine", multiLine).option("mode", mode).schema(schema).json(path)
+          }
+          val df = read("order_id INT, status STRING")
+          checkAnswer(df, Seq(Row(2, "RETURNED"), Row(null, null)))
+          // The later duplicate key makes the record match the filter.
+          checkAnswer(df.where($"status" === "RETURNED").select($"order_id"), Row(2))
+          // The truncated record is malformed, so it has no values.
+          assert(df.where($"order_id".isNull).count() === 1)
+          checkAnswer(
+            read("order_id INT, status STRING, _corrupt_record STRING")
+              .where($"order_id".isNull)
+              .select($"_corrupt_record"),
+            Row(records(1)))
+          val e = intercept[SparkException] {
+            read("order_id INT, status STRING", mode = "FAILFAST")
+              .where($"status" === "RETURNED")
+              .collect()
+          }
+          assert(e.getCondition.startsWith("FAILED_READ_FILE"))
+        }
+      }
+    }
+  }
+
+  test("SPARK-63431: filter pushdown with duplicate keys and malformed records") {
+    val records = Seq(
+      """{"id":1,"s":"NEW","a":10}""",
+      """{"id":2,"s":"SHIPPED","s":"RETURNED","a":20}""",
+      """{"id":3,"s":"NEW","a":30""",
+      """{"id":4,"s":"KEEP","s":"KEEP","a":40}""",
+      """{"id":5,"s":"NO","a":50,"s":"KEEP"}""",
+      """{"id":6,"id":6,"s":"OR"}""",
+      """{"id":7,"s":"PAID","a":"bad"}""",
+      """{"id":8,"s":"\q}""")
+    val filters = Seq(
+      "s = 'RETURNED'",
+      "s IS NULL",
+      "s = 'KEEP'",
+      "id IS NULL",
+      "id = 6 OR s = 'OR'",
+      "a = 50 OR s = 'NEW'")
+    checkFilterPushdownMatchesFullRead(records, "id INT, s STRING, a INT", filters)
+    checkFilterPushdownMatchesFullRead(
+      records,
+      "id INT, s STRING, a INT, _corrupt_record STRING",
+      filters ++ Seq("_corrupt_record IS NOT NULL", "s = 'PAID' AND _corrupt_record IS NOT NULL"),
+      modes = Seq("PERMISSIVE"))
+  }
+
+  test("SPARK-63431: filter pushdown with keys that differ only in case") {
+    val records = Seq(
+      """{"id":1,"s":"NO","S":"YES"}""",
+      """{"id":2,"S":"NO","s":"YES"}""")
+    Seq("true", "false").foreach { caseSensitive =>
+      withSQLConf(SQLConf.CASE_SENSITIVE.key -> caseSensitive) {
+        checkFilterPushdownMatchesFullRead(
+          records, "id INT, s STRING", Seq("s = 'YES'", "s = 'NO'", "s IS NULL"))
+      }
+    }
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      checkFilterPushdownMatchesFullRead(
+        records,
+        "id INT, s STRING, S STRING",
+        Seq("s = 'YES'", "S = 'YES'", "s = 'NO' OR S = 'NO'"))
+    }
+  }
+
+  test("SPARK-63431: filter pushdown with binary values that fail to decode") {
+    // A one-character Base64 value fails to decode in the middle of its token.
+    val records = Seq(
+      """{"id":1,"payload":"A"}""",
+      """{"id":2,"payload":"QQ==","s":"B"}""",
+      """{"id":3,"arr":["A"],"s":"C"}""",
+      """{"id":4,"st":{"b":"A"},"s":"D"}""")
+    val filters = Seq("id IS NULL", "id = 2", "s = 'C' OR id IS NULL", "payload IS NOT NULL")
+    val schema = "id INT, payload BINARY, arr ARRAY<BINARY>, st STRUCT<b: BINARY>, s STRING"
+    checkFilterPushdownMatchesFullRead(records, schema, filters)
+    checkFilterPushdownMatchesFullRead(
+      records,
+      s"$schema, _corrupt_record STRING",
+      filters :+ "_corrupt_record IS NOT NULL",
+      modes = Seq("PERMISSIVE"))
+  }
+
+  test("SPARK-63431: filter pushdown with values that fail to convert") {
+    val records = Seq(
+      """{"id":1,"s":"A","t":"2020-01-01T00:00:00","d":"2020-01-01","st":{"x":1}}""",
+      """{"id":2,"s":"B","t":"not a timestamp","d":"2020-01-02","st":{"x":2}}""",
+      """{"id":3,"s":"C","t":"2020-01-03T00:00:00","d":"not a date","st":{"x":3}}""",
+      """{"id":4,"s":"D","t":"2020-01-04T00:00:00","d":"2020-01-04","st":{"x":"bad"}}""",
+      """{"id":5,"s":"E","t":"not a timestamp","s":"B"}""",
+      """{"id":6,"s":"F","st":{"x":"bad"},"s":"A"}""",
+      """{"id":7,"t":"2020-01-07T00:00:00","s":"A","d":"not a date"}""")
+    val filters = Seq(
+      "s = 'A'",
+      "s = 'B'",
+      "t IS NULL",
+      "d IS NULL",
+      "st IS NULL",
+      "id IS NULL",
+      "s = 'C' OR t IS NULL")
+    Seq("true", "false").foreach { partialResults =>
+      withSQLConf(SQLConf.JSON_ENABLE_PARTIAL_RESULTS.key -> partialResults) {
+        checkFilterPushdownMatchesFullRead(
+          records, "id INT, s STRING, t TIMESTAMP, d DATE, st STRUCT<x: INT>", filters)
+      }
+    }
+  }
+
   test("SPARK-32810: JSON data source should be able to read files with " +
     "escaped glob metacharacter in the paths") {
     withTempDir { dir =>

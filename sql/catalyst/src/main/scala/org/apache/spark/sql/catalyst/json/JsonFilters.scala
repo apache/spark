@@ -36,22 +36,23 @@ import org.apache.spark.util.ArrayImplicits._
  *    an `InternalRow` in which some of fields can be already set, and the position of the JSON
  *    field according to the schema.
  *    3.1 `skipRow` finds a group of predicates that refers to this JSON field.
- *    3.2 Per each predicate from the group, `skipRow` decrements its reference counter.
+ *    3.2 If the field is set for the first time in the row, `skipRow` decrements the reference
+ *        counter of every predicate from the group.
  *    3.2.1 If predicate reference counter becomes 0, it means that all predicate attributes have
- *          been already set in the internal row, and the predicate can be applied to it. `skipRow`
- *          invokes the predicate for the row.
- *    3.3 `skipRow` applies predicates until one of them returns `false`. In that case, the method
- *        returns `true` to the parser.
+ *          been already set in the internal row, and the predicate can be applied to it.
+ *    3.3 `skipRow` applies the predicates of the group with zero reference counter until one
+ *        of them returns `false`. In that case, the method returns `true` to the parser.
  *    3.4 If all predicates with zero reference counter return `true`, the final result of
  *        the method is `false` which tells the parser to not skip the row.
- * 4. If the parser gets `true` from `JsonFilters.skipRow`, it must not call the method anymore
- *    for this internal row, and should go the step 1.
+ * 4. A JSON object can have a duplicate key whose later value replaces the earlier one, and a
+ *    record can turn out to be malformed after a predicate has failed. So the parser reads the
+ *    record to its end, calling `skipRow` for each field it converts (again for a duplicate key),
+ *    and then decides on the final row with `skipRow(row)`, which applies all predicates with
+ *    zero reference counter to it.
  *
  * Besides of `StructFilters` assumptions, `JsonFilters` assumes that:
- *   - `skipRow()` can be called for any valid index of the struct fields,
- *      and in any order.
- *   - After `skipRow()` returns `true`, the internal state of `JsonFilters` can be inconsistent,
- *     so, `skipRow()` must not be called for the current row anymore without `reset()`.
+ *   - `skipRow()` can be called for any valid index of the struct fields, in any order,
+ *     and more than once for the same index.
  *
  * @param pushedFilters The pushed down source filters. The filters should refer to
  *                      the fields of the provided schema.
@@ -124,12 +125,17 @@ class JsonFilters(pushedFilters: Seq[sources.Filter], schema: StructType)
     groupedPredicates
   }
 
+  // The predicates of all groups, each one once.
+  private val distinctPredicates: Array[JsonPredicate] = predicates.flatten.distinct
+
+  // Whether the field at the index has been set in the current row. A duplicate JSON key sets
+  // a field again, which must not decrement the reference counters once more.
+  private val isFieldSet: Array[Boolean] = new Array[Boolean](schema.length)
+
   /**
    * Applies predicates (compiled filters) associated with the row field value
    * at the position `index` only if other predicates dependencies are already
    * set in the given row.
-   *
-   * Note: If the function returns `true`, `refCount` of some predicates can be not decremented.
    *
    * @param row The row with fully or partially set values.
    * @param index The index of already set value.
@@ -140,18 +146,39 @@ class JsonFilters(pushedFilters: Seq[sources.Filter], schema: StructType)
     assert(0 <= index && index < schema.fields.length,
       s"The index $index is out of the valid range [0, ${schema.fields.length}). " +
       s"It must point out to a field of the schema: ${schema.catalogString}.")
+    val firstSet = !isFieldSet(index)
+    isFieldSet(index) = true
     var skip = false
-    for (pred <- predicates(index) if !skip) {
-      pred.refCount -= 1
-      assert(pred.refCount >= 0,
-        s"Predicate reference counter cannot be negative but got ${pred.refCount}.")
-      skip = pred.refCount == 0 && !pred.predicate.eval(row)
+    for (pred <- predicates(index)) {
+      // A predicate without references is in the groups of all fields with one reference,
+      // so it becomes applicable once any field is set.
+      if (firstSet && pred.refCount > 0) pred.refCount -= 1
+      skip = skip || (pred.refCount == 0 && !pred.predicate.eval(row))
     }
     skip
   }
 
   /**
+   * Applies all predicates whose dependencies are set to the given row, which the parser
+   * has completely read.
+   *
+   * @param row The row with all values of the JSON record set.
+   * @return `true` if at least one of applicable predicates returns `false`.
+   */
+  def skipRow(row: InternalRow): Boolean = {
+    distinctPredicates.exists(pred => pred.refCount == 0 && !pred.predicate.eval(row))
+  }
+
+  /**
+   * Returns `true` if a predicate refers to the field at the position `index`.
+   */
+  def isReferenced(index: Int): Boolean = predicates(index).nonEmpty
+
+  /**
    * Reset states of all predicates by re-initializing reference counters.
    */
-  override def reset(): Unit = predicates.foreach(_.foreach(_.reset()))
+  override def reset(): Unit = {
+    distinctPredicates.foreach(_.reset())
+    java.util.Arrays.fill(isFieldSet, false)
+  }
 }
