@@ -40,6 +40,7 @@ from pyspark.sql.pandas.types import (
     _create_converter_to_pandas,
     _dedup_names,
     _deduplicate_field_names,
+    _udt_storage_type,
     from_arrow_schema,
     to_arrow_schema,
 )
@@ -443,14 +444,17 @@ class PandasToArrowConversion:
         converted: List[Union["pa.Array", "pa.ChunkedArray"]] = []
         for col, field in zip(columns, schema.fields):
             if isinstance(col, pd.DataFrame):
-                assert isinstance(field.dataType, (StructType, SqlObjectType))
+                # A struct-backed UDT is exchanged as a DataFrame of the fields of its SQL type.
+                struct_type = _udt_storage_type(field.dataType)
+                if isinstance(struct_type, SqlObjectType):
+                    struct_type = struct_type._struct
+                assert isinstance(struct_type, StructType), (
+                    f"Cannot convert a pandas.DataFrame to {field.dataType} "
+                    f"for the column '{field.name}'."
+                )
                 nested_batch = cls.from_pandas(
                     col,
-                    (
-                        field.dataType
-                        if isinstance(field.dataType, StructType)
-                        else field.dataType._struct
-                    ),
+                    struct_type,
                     timezone=timezone,
                     safecheck=safecheck,
                     arrow_cast=arrow_cast,
@@ -460,8 +464,14 @@ class PandasToArrowConversion:
                     ignore_unexpected_complex_type_values=ignore_unexpected_complex_type_values,
                     use_legacy_error_handling=use_legacy_error_handling,
                 )
-                # Wrap the nested RecordBatch as a single StructArray column
-                converted.append(ArrowBatchTransformer.wrap_struct(nested_batch).column(0))
+                if isinstance(field.dataType, UserDefinedType):
+                    arrow_type = to_arrow_type(
+                        field.dataType, timezone=timezone, prefers_large_types=prefers_large_types
+                    )
+                    converted.append(cls._wrap_udt_struct(nested_batch, arrow_type))
+                else:
+                    # Wrap the nested RecordBatch as a single StructArray column
+                    converted.append(ArrowBatchTransformer.wrap_struct(nested_batch).column(0))
             else:
                 assert isinstance(col, pd.Series)
                 converted.append(
@@ -482,6 +492,24 @@ class PandasToArrowConversion:
         # (e.g. a pyarrow-backed extension dtype), which pa.RecordBatch.from_arrays rejects.
         arrays = [a.combine_chunks() if isinstance(a, pa.ChunkedArray) else a for a in converted]
         return pa.RecordBatch.from_arrays(arrays, schema.names)
+
+    @staticmethod
+    def _wrap_udt_struct(batch: "pa.RecordBatch", arrow_type: "pa.DataType") -> "pa.Array":
+        """
+        Wrap the converted fields of a struct-backed UDT into a StructArray of ``arrow_type``.
+
+        Unlike ``ArrowBatchTransformer.wrap_struct``, this keeps the nullability of the fields, so
+        the column has the same type as one converted from a Series of UDT values. A null struct
+        becomes a row of nulls when it is expanded to a DataFrame, so a row whose fields are all
+        null is restored as a null UDT value.
+        """
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        if batch.num_columns == 0:
+            return pa.array([{}] * batch.num_rows, type=arrow_type)
+        all_null = functools.reduce(pc.and_, [column.is_null() for column in batch.columns])
+        return pa.StructArray.from_arrays(batch.columns, fields=list(arrow_type), mask=all_null)
 
     @classmethod
     def _convert_column(
@@ -2358,6 +2386,17 @@ class ArrowToPandasConversion:
             # This name will be dropped after pa.compute functions.
             ser_name = arr._name
 
+        if isinstance(spark_type, UserDefinedType):
+            # UserDefinedType.deserialize expects the Python form of the SQL type, e.g. a Row for a
+            # struct, and not the dict that PyArrow gives. The converter localizes the timestamps
+            # itself, so they must not go through preprocess_time.
+            udt_series = cls._convert_array_legacy(
+                arr, spark_type, timezone=timezone, struct_in_pandas="row", ndarray_as_list=True
+            )
+            assert isinstance(udt_series, pd.Series)
+            udt_series.name = ser_name
+            return udt_series
+
         arr = ArrowArrayConversion.preprocess_time(arr)
 
         series: pd.Series
@@ -2402,14 +2441,6 @@ class ArrowToPandasConversion:
             ),
         ):
             series = arr.to_pandas()
-        elif isinstance(spark_type, UserDefinedType):
-            udt: UserDefinedType = spark_type
-            series = arr.to_pandas()
-            series = series.apply(
-                lambda v: (
-                    v if hasattr(v, "__UDT__") else udt.deserialize(v) if v is not None else None
-                )
-            )
         elif isinstance(spark_type, VariantType):
             series = arr.to_pandas()
             series = series.map(

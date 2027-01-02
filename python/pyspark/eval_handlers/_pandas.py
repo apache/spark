@@ -42,6 +42,9 @@ from pyspark.eval_handlers._base import (
 )
 from pyspark.eval_handlers.utils import extract_key_value_indexes, wrap_kwargs_support
 from pyspark.eval_handlers.verification import (
+    expected_pandas_iter_type,
+    expected_pandas_type,
+    type_label,
     verify_iter_result_row_count,
     verify_iterator_exhausted,
     verify_output_row_limit,
@@ -113,14 +116,12 @@ class PandasScalarUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                     **{k: pandas_columns[v] for k, v in udf.kwargs_offsets.items()},
                 )
                 if not hasattr(result, "__len__"):
-                    pd_type = (
-                        "pandas.DataFrame"
-                        if isinstance(return_type, (StructType, SqlObjectType))
-                        else "pandas.Series"
-                    )
                     raise PySparkTypeError(
                         errorClass="UDF_RETURN_TYPE",
-                        messageParameters={"expected": pd_type, "actual": type(result).__name__},
+                        messageParameters={
+                            "expected": type_label(expected_pandas_type(return_type)),
+                            "actual": type(result).__name__,
+                        },
                     )
                 verify_result_row_count(len(result), num_rows)
                 # struct_in_pandas="dict": UDF must return a DataFrame for struct types.
@@ -132,6 +133,7 @@ class PandasScalarUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                         "pandas.DataFrame when the specified return type is StructType or "
                         "SqlObjectType."
                     )
+                verify_return_type(result, expected_pandas_type(return_type))
                 results.append(result)
 
             # Output: pandas -> Arrow.
@@ -161,17 +163,11 @@ class PandasScalarIterUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
     def __init__(
         self, udf_descs: list[UDF], runner_conf: "RunnerConf", eval_conf: "EvalConf"
     ) -> None:
-        import pandas as pd
-
         require_minimum_pandas_version()
         require_minimum_pyarrow_version()
         super().__init__(udf_descs, runner_conf, eval_conf)
         self._return_schema = StructType([StructField("_0", self._udf_desc.return_type)])
-        self._expected_iter_type = (
-            Iterator[pd.DataFrame]
-            if isinstance(self._udf_desc.return_type, (StructType, SqlObjectType))
-            else Iterator[pd.Series]
-        )
+        self._expected_iter_type = expected_pandas_iter_type(self._udf_desc.return_type)
 
     def run(self, split_index: int, data: "Iterator[pa.RecordBatch]") -> "Iterator[pa.RecordBatch]":
         num_input_rows = 0
@@ -235,17 +231,11 @@ class PandasMapUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
     def __init__(
         self, udf_descs: list[UDF], runner_conf: "RunnerConf", eval_conf: "EvalConf"
     ) -> None:
-        import pandas as pd
-
         require_minimum_pandas_version()
         require_minimum_pyarrow_version()
         super().__init__(udf_descs, runner_conf, eval_conf)
         self._return_schema = StructType([StructField("_0", self._udf_desc.return_type)])
-        self._expected_iter_type = (
-            Iterator[pd.DataFrame]
-            if isinstance(self._udf_desc.return_type, StructType)
-            else Iterator[pd.Series]
-        )
+        self._expected_iter_type = expected_pandas_iter_type(self._udf_desc.return_type)
 
     def run(self, split_index: int, data: "Iterator[pa.RecordBatch]") -> "Iterator[pa.RecordBatch]":
         clock = time.perf_counter_ns

@@ -16,6 +16,7 @@
 #
 import datetime
 import decimal
+import itertools
 import unittest
 import unittest.mock
 from zoneinfo import ZoneInfo
@@ -29,6 +30,7 @@ from pyspark.sql.conversion import (
     LocalDataToArrowConversion,
     PandasToArrowConversion,
 )
+from pyspark.sql.pandas.types import to_arrow_type
 from pyspark.sql.types import (
     ArrayType,
     BinaryType,
@@ -43,6 +45,7 @@ from pyspark.sql.types import (
     MapType,
     NullType,
     Row,
+    SqlObjectType,
     StringType,
     StructField,
     StructType,
@@ -81,6 +84,84 @@ class Score:
 
     def __eq__(self, other):
         return self.score == other.score
+
+
+# SPARK-63498: UDTs that differ in how they are stored.
+class ObjectUDT(UserDefinedType):
+    """A UDT of dicts, stored as an OBJECT."""
+
+    @classmethod
+    def sqlType(cls):
+        return SqlObjectType([StructField("x", IntegerType()), StructField("s", StringType())])
+
+    def serialize(self, obj):
+        return (obj["x"], obj["s"])
+
+
+class ChainedVectorUDT(UserDefinedType):
+    """A UDT stored as a VectorUDT."""
+
+    @classmethod
+    def sqlType(cls):
+        from pyspark.ml.linalg import VectorUDT
+
+        return VectorUDT()
+
+    def serialize(self, obj):
+        return obj.vector
+
+
+class EmptyUDT(UserDefinedType):
+    """A UDT stored as a struct without fields."""
+
+    @classmethod
+    def sqlType(cls):
+        return StructType([])
+
+    def serialize(self, obj):
+        return ()
+
+
+class NoneUDT(EmptyUDT):
+    """A UDT whose ``serialize`` returns None."""
+
+    @classmethod
+    def sqlType(cls):
+        return StructType([StructField("x", IntegerType())])
+
+    def serialize(self, obj):
+        return None
+
+
+class Moment:
+    """The value of the timestamp-backed UDTs, which holds the deserialized SQL value."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+class MomentUDT(UserDefinedType):
+    @classmethod
+    def sqlType(cls):
+        return TimestampType()
+
+    def serialize(self, obj):
+        return obj.value
+
+    def deserialize(self, datum):
+        return Moment(datum)
+
+
+class MomentArrayUDT(MomentUDT):
+    @classmethod
+    def sqlType(cls):
+        return ArrayType(TimestampType())
+
+
+class MomentStructUDT(MomentUDT):
+    @classmethod
+    def sqlType(cls):
+        return StructType([StructField("ts", TimestampType())])
 
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
@@ -592,6 +673,143 @@ class PandasToArrowConversionTests(unittest.TestCase):
         self.assertIsInstance(result.column(0), pa.Array)
         self.assertEqual(result.column(0).to_pylist(), ["a", "b", "c", "d", "e"])
 
+    # SPARK-63498: pandas UDFs return UDT values in the form in which they receive them.
+    def test_from_pandas_udt_round_trip(self):
+        """Test UDT values read without their UDT, as by a pandas UDF, convert back to the same
+        Arrow data."""
+        from pyspark.ml.linalg import Matrices, MatrixUDT, Vectors, VectorUDT
+
+        dense, sparse = Vectors.dense(1.0, 2.0), Vectors.sparse(3, [1], [5.0])
+        matrix, point = Matrices.dense(1, 2, [1.0, 2.0]), ExamplePoint(1.0, 2.0)
+        for data_type, values in (
+            (VectorUDT(), [dense, None, sparse]),
+            (VectorUDT(), [None, None]),
+            (MatrixUDT(), [matrix, None]),
+            (ExamplePointUDT(), [point, None]),
+            (ScoreUDT(), [Score(1), None]),
+            (ObjectUDT(), [{"x": 1, "s": "a"}, None]),
+            (ArrayType(VectorUDT()), [[dense, None, sparse], [], None]),
+            (ArrayType(ArrayType(ExamplePointUDT())), [[[point], None, []], None]),
+            (ArrayType(ScoreUDT()), [[Score(1), None], None]),
+            (MapType(StringType(), MatrixUDT()), [{"a": matrix, "b": None}, {}, None]),
+            (
+                StructType().add("v", VectorUDT()).add("a", ArrayType(ExamplePointUDT())),
+                [(sparse, [point, None]), (None, None)],
+            ),
+        ):
+            schema = StructType([StructField("c", data_type)])
+            table = LocalDataToArrowConversion.convert(
+                [(v,) for v in values], schema, use_large_var_types=False
+            )
+            for source, df_for_struct, prefer_int_ext_dtype in itertools.product(
+                (table, table.slice(0, 0)), (False, True), (False, True)
+            ):
+                with self.subTest(
+                    data_type=data_type,
+                    num_rows=source.num_rows,
+                    df_for_struct=df_for_struct,
+                    prefer_int_ext_dtype=prefer_int_ext_dtype,
+                ):
+                    columns = ArrowToPandasConversion.to_pandas(
+                        source,
+                        timezone="UTC",
+                        df_for_struct=df_for_struct,
+                        prefer_int_ext_dtype=prefer_int_ext_dtype,
+                    )
+                    result = PandasToArrowConversion.from_pandas(
+                        columns, schema, timezone="UTC", arrow_cast=True
+                    )
+                    result.validate(full=True)
+                    self.assertEqual(result.to_pylist(), source.to_pylist())
+                    self.assertEqual(result.schema.types, source.schema.types)
+
+    # SPARK-63498: a pandas UDF receives a struct-backed UDT as a DataFrame.
+    def test_from_pandas_dataframe_for_udt(self):
+        """Test a DataFrame is accepted for a struct-backed UDT, and only for that."""
+        import pandas as pd
+
+        from pyspark.ml.linalg import Vectors, VectorUDT
+
+        fields = VectorUDT.sqlType().names
+        rows = [VectorUDT().serialize(Vectors.dense(1.0)), (None,) * 4]
+        df = pd.DataFrame(rows, columns=fields, dtype=object)
+        series = pd.Series([Vectors.dense(1.0), None])
+
+        for prefers_large_types in (False, True):
+            schema = StructType([StructField("v", VectorUDT())])
+            options = {"prefers_large_types": prefers_large_types}
+            expected = PandasToArrowConversion.from_pandas([series], schema, **options)
+            with self.subTest(prefers_large_types=prefers_large_types):
+                # A row of nulls is a null UDT value.
+                result = PandasToArrowConversion.from_pandas([df], schema, **options)
+                self.assertTrue(result.equals(expected))
+                self.assertIsNone(result.column(0).to_pylist()[1])
+                # The batches of one stream must have the same schema, including nullability.
+                self.assertTrue(result.schema.equals(expected.schema))
+                self.assertFalse(result.schema.field(0).type.field("type").nullable)
+
+                result = PandasToArrowConversion.from_pandas(
+                    [df[fields[::-1]]], schema, assign_cols_by_name=True, **options
+                )
+                self.assertTrue(result.equals(expected))
+
+                # a DataFrame without rows, or without columns
+                for pdf in (df.iloc[:0], pd.DataFrame(), pd.DataFrame(index=range(2))):
+                    result = PandasToArrowConversion.from_pandas([pdf], schema, **options)
+                    self.assertEqual(result.column(0).to_pylist(), [None] * len(pdf))
+                    self.assertTrue(result.schema.equals(expected.schema))
+
+        chained_schema = StructType([StructField("v", ChainedVectorUDT())])
+        result = PandasToArrowConversion.from_pandas([df], chained_schema)
+        self.assertEqual(result.to_pylist(), expected.to_pylist())
+
+        with self.assertRaisesRegex(AssertionError, "Cannot convert a pandas.DataFrame"):
+            PandasToArrowConversion.from_pandas([df], StructType().add("p", ExamplePointUDT()))
+
+        # A row of nulls of a plain struct is still a struct of nulls.
+        schema = StructType([StructField("s", StructType([StructField("a", IntegerType())]))])
+        result = PandasToArrowConversion.from_pandas([pd.DataFrame({"a": [None, 1]})], schema)
+        self.assertEqual(result.column(0).to_pylist(), [{"a": None}, {"a": 1}])
+
+    def test_from_pandas_dataframe_for_udt_without_fields(self):
+        # SPARK-63498: the number of rows is kept, though there are no columns to take it from.
+        import pandas as pd
+
+        schema = StructType([StructField("e", EmptyUDT())])
+        expected = PandasToArrowConversion.from_pandas([pd.Series([object()] * 2)], schema)
+        self.assertEqual(expected.column(0).to_pylist(), [{}, {}])
+        for num_rows in (2, 0):
+            with self.subTest(num_rows=num_rows):
+                result = PandasToArrowConversion.from_pandas(
+                    [pd.DataFrame(index=range(num_rows))], schema
+                )
+                self.assertTrue(result.equals(expected.slice(0, num_rows)))
+
+    def test_from_pandas_udt_serialized_to_none(self):
+        # SPARK-63498: the value becomes a null.
+        import pandas as pd
+
+        schema = StructType([StructField("n", NoneUDT())])
+        result = PandasToArrowConversion.from_pandas([pd.Series([object(), None])], schema)
+        self.assertEqual(result.column(0).to_pylist(), [None, None])
+
+    # SPARK-63498: missing values are nulls, and other values are rejected by serialize().
+    def test_from_pandas_udt_missing_and_invalid_values(self):
+        import pandas as pd
+
+        from pyspark.ml.linalg import Vectors, VectorUDT
+
+        schema = StructType([StructField("v", VectorUDT())])
+        series = pd.Series([Vectors.dense(1.0), float("nan"), pd.NA, None])
+        result = PandasToArrowConversion.from_pandas([series], schema)
+        self.assertEqual(
+            result.column(0).to_pylist(),
+            [{"type": 1, "size": None, "indices": None, "values": [1.0]}] + [None] * 3,
+        )
+
+        with self.assertRaisesRegex(TypeError, "cannot serialize"):
+            PandasToArrowConversion.from_pandas([pd.Series([{"values": [1.0]}])], schema)
+
 
 @unittest.skipIf(not have_pyarrow, pyarrow_requirement_message)
 class ConversionTests(unittest.TestCase):
@@ -874,6 +1092,93 @@ class ArrowToPandasConversionTests(unittest.TestCase):
         )
         self.assertIsInstance(result.iloc[0], PythonOnlyPoint)
         self.assertEqual(result.iloc[0], PythonOnlyPoint(5.0, 6.0))
+
+    def test_udt_convert_array_timestamp_backed(self):
+        # SPARK-63498: timestamps are shifted to the session timezone once, and back.
+        import pandas as pd
+        import pyarrow as pa
+
+        timezone = "America/New_York"
+        utc = datetime.datetime(2024, 1, 1, 12, tzinfo=datetime.timezone.utc)
+        local = datetime.datetime(2024, 1, 1, 7)
+        for udt, stored, value in (
+            (MomentUDT(), utc, local),
+            (MomentArrayUDT(), [utc, utc], [local, local]),
+            (MomentStructUDT(), {"ts": utc}, Row(ts=local)),
+        ):
+            schema = StructType([StructField("c", udt)])
+            for arrow_timezone in ("UTC", timezone):
+                with self.subTest(udt=udt, arrow_timezone=arrow_timezone):
+                    arrow_type = to_arrow_type(udt, timezone=arrow_timezone)
+                    column = pa.array([stored], arrow_type)
+                    series = ArrowToPandasConversion._convert_array(
+                        column, udt, ser_name="c", timezone=timezone
+                    )
+                    # as a field of a struct that is read as a DataFrame
+                    df = ArrowToPandasConversion._convert_array(
+                        pa.StructArray.from_arrays([column], names=["c"]),
+                        schema,
+                        timezone=timezone,
+                        df_for_struct=True,
+                    )
+                    self.assertIsInstance(df, pd.DataFrame)
+                    for decoded in (series, df["c"]):
+                        self.assertIsInstance(decoded.iloc[0], Moment)
+                        self.assertEqual(decoded.iloc[0].value, value)
+
+                    for data in ([series], df):
+                        result = PandasToArrowConversion.from_pandas(
+                            data, schema, timezone=timezone
+                        )
+                        self.assertEqual(result.column(0).to_pylist(), [stored])
+
+                    if arrow_timezone != timezone:
+                        # Plain timestamps are read in the timezone of the Arrow type.
+                        continue
+
+                    # as in a pandas UDF, without the UDT, where a struct is a DataFrame
+                    raw = ArrowToPandasConversion._convert_array(
+                        column, udt.sqlType(), timezone=timezone, df_for_struct=True
+                    )
+                    self.assertEqual(isinstance(raw, pd.DataFrame), udt == MomentStructUDT())
+                    result = PandasToArrowConversion.from_pandas([raw], schema, timezone=timezone)
+                    self.assertEqual(result.column(0).to_pylist(), [stored])
+
+    def test_udt_convert_array_without_timezone(self):
+        # SPARK-63498: the timezone is only required for timestamps.
+        import pyarrow as pa
+
+        result = ArrowToPandasConversion._convert_array(
+            pa.array([[1.0, 2.0], None]), ExamplePointUDT(), timezone=None
+        )
+        self.assertEqual(result.tolist(), [ExamplePoint(1.0, 2.0), None])
+
+    def test_udt_convert_array_struct_backed(self):
+        # SPARK-63498: the UDT deserializes a Row of the SQL type, not the dict that PyArrow gives.
+        from pyspark.ml.linalg import Matrices, MatrixUDT, Vectors, VectorUDT
+
+        for udt, values in (
+            (VectorUDT(), [Vectors.dense(1.0, 2.0), None, Vectors.sparse(3, [1], [2.0])]),
+            (MatrixUDT(), [Matrices.dense(1, 2, [1.0, 2.0]), None]),
+        ):
+            with self.subTest(udt=udt):
+                table = LocalDataToArrowConversion.convert(
+                    [(v,) for v in values],
+                    StructType([StructField("c", udt)]),
+                    use_large_var_types=False,
+                )
+                result = ArrowToPandasConversion._convert_array(table.column(0), udt, ser_name="c")
+                self.assertEqual(result.tolist(), values)
+                self.assertEqual(result.name, "c")
+
+    # SPARK-63498: nulls do not turn the other values into floats.
+    def test_udt_convert_array_integer_backed_with_nulls(self):
+        import pyarrow as pa
+
+        result = ArrowToPandasConversion._convert_array(pa.array([1, None], pa.int32()), ScoreUDT())
+        self.assertEqual(result.iloc[0], Score(1))
+        self.assertIsInstance(result.iloc[0].score, int)
+        self.assertIsNone(result.iloc[1])
 
     def test_udt_chunked_array(self):
         import pyarrow as pa

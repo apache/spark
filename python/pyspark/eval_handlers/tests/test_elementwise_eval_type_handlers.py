@@ -55,6 +55,7 @@ from pyspark.sql.types import (
     TimestampType,
     TimeType,
 )
+from pyspark.testing.objects import ExamplePointUDT
 from pyspark.testing.utils import (
     PySparkBaseTestCase,
     have_pandas,
@@ -84,6 +85,10 @@ if have_pandas and have_pyarrow:
         _ScalarElementwiseUDFHandler,
         _ScalarIterElementwiseUDFHandler,
     )
+
+    # pyspark.ml requires numpy.
+    from pyspark.ml.linalg import Vectors, VectorUDT
+    from pyspark.sql.conversion import LocalDataToArrowConversion
 
 
 class ElementwiseEvalTypeHandlerTestCase(PySparkBaseTestCase):
@@ -862,6 +867,101 @@ class PandasScalarIterElementwiseUDFHandlerTests(
 
         out = list(self._iter_handler(udf, return_type=return_type).run(0, iter([self._batch()])))
         self.assertEqual(self._column(out), [[{"v": 2}, {"v": 3}], [], None, [{"v": 4}]])
+
+
+# SPARK-63498: pandas UDFs in higher-order functions return UDT values.
+@unittest.skipIf(
+    not (have_pandas and have_pyarrow), pandas_requirement_message or pyarrow_requirement_message
+)
+class PandasUDTElementwiseUDFHandlerTests(ElementwiseEvalTypeHandlerTestCase):
+    """Both scalar pandas flavors over ``array<vector>``."""
+
+    def setUp(self):
+        super().setUp()
+        self._input_type = StructType([StructField("v", ArrayType(VectorUDT()))])
+        self._vectors = [Vectors.dense(1.0, 2.0), None, Vectors.sparse(3, [1], [5.0])]
+        self._input = self._to_batch([self._vectors[:2], None, [], self._vectors[2:]])
+
+    def _to_batch(self, arrays):
+        table = LocalDataToArrowConversion.convert(
+            [(a,) for a in arrays], self._input_type, use_large_var_types=False
+        )
+        return table.combine_chunks().to_batches()[0]
+
+    def _run(self, func, iterator):
+        """Run ``func``, from one flat input to one flat result, with either handler."""
+        if iterator:
+            handler_cls, udf = PandasScalarIterElementwiseUDFHandler, lambda it: map(func, it)
+        else:
+            handler_cls, udf = PandasScalarElementwiseUDFHandler, func
+        handler = self._handler(
+            handler_cls, (udf, [0], {}, VectorUDT()), input_type=self._input_type
+        )
+        return list(handler.run(0, iter([self._input])))
+
+    def test_returns_udt_values(self):
+        fields = VectorUDT.sqlType().names
+        serialized = [None if v is None else VectorUDT().serialize(v) for v in self._vectors]
+
+        def as_series(s):
+            # The input type carries the UDT, so the UDF receives the user objects.
+            self.assertEqual(s.tolist(), self._vectors)
+            return s
+
+        for name, func in (
+            ("series", as_series),
+            ("serialized", lambda s: pd.Series(serialized)),
+            (
+                "dataframe",
+                lambda s: pd.DataFrame(
+                    [v or (None,) * len(fields) for v in serialized], columns=fields, dtype=object
+                ),
+            ),
+        ):
+            for iterator in (False, True):
+                with self.subTest(result=name, iterator=iterator):
+                    out = self._run(func, iterator)
+                    self.assertEqual(self._column(out), self._input.column(0).to_pylist())
+                    self.assertEqual(out[0].column(0).type, self._input.column(0).type)
+
+    def test_rejects_wrong_result_type(self):
+        for iterator in (False, True):
+            with self.subTest(iterator=iterator):
+                with self.assertRaises(PySparkTypeError) as ctx:
+                    self._run(lambda s: 1, iterator)
+                self.assertEqual(ctx.exception.getCondition(), "UDF_RETURN_TYPE")
+                self.assertRegex(
+                    ctx.exception.getMessageParameters()["expected"],
+                    "pandas.Series or pandas.DataFrame$",
+                )
+
+    def test_rejects_dataframe_for_array_backed_udt(self):
+        # SPARK-63498: only a struct-backed UDT can be a DataFrame.
+        input_batch = pa.record_batch([pa.array([[1, 2]])], names=["a"])
+        input_type = StructType([StructField("a", ArrayType(LongType()))])
+
+        def func(s):
+            return pd.DataFrame({"x": s})
+
+        for handler_cls, udf, expected, actual in (
+            (PandasScalarElementwiseUDFHandler, func, "pandas.Series", "DataFrame"),
+            (
+                PandasScalarIterElementwiseUDFHandler,
+                lambda it: map(func, it),
+                "iterator of pandas.Series",
+                "iterator of DataFrame",
+            ),
+        ):
+            with self.subTest(handler=handler_cls.__name__):
+                handler = self._handler(
+                    handler_cls, (udf, [0], {}, ExamplePointUDT()), input_type=input_type
+                )
+                with self.assertRaises(PySparkTypeError) as ctx:
+                    list(handler.run(0, iter([input_batch])))
+                self.assertEqual(ctx.exception.getCondition(), "UDF_RETURN_TYPE")
+                self.assertEqual(
+                    ctx.exception.getMessageParameters(), {"expected": expected, "actual": actual}
+                )
 
 
 if __name__ == "__main__":
