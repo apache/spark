@@ -309,7 +309,8 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
         return self._jdf.isStreaming()
 
     def isEmpty(self) -> bool:
-        return self._jdf.isEmpty()
+        with SCCallSiteSync(self._sc):
+            return self._jdf.isEmpty()
 
     def show(self, n: int = 20, truncate: Union[bool, int] = True, vertical: bool = False) -> None:
         print(self._show_string(n, truncate, vertical))
@@ -352,7 +353,8 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
                     },
                 )
 
-            return self._jdf.showString(n, int_truncate, vertical)
+            with SCCallSiteSync(self._sc):
+                return self._jdf.showString(n, int_truncate, vertical)
 
     def __repr__(self) -> str:
         if not self._support_repr_html:
@@ -407,16 +409,18 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
             return None
 
     def checkpoint(self, eager: bool = True) -> ParentDataFrame:
-        jdf = self._jdf.checkpoint(eager)
+        with SCCallSiteSync(self._sc):
+            jdf = self._jdf.checkpoint(eager)
         return DataFrame(jdf, self.sparkSession)
 
     def localCheckpoint(
         self, eager: bool = True, storageLevel: Optional[StorageLevel] = None
     ) -> ParentDataFrame:
-        if storageLevel is None:
-            jdf = self._jdf.localCheckpoint(eager)
-        else:
-            jdf = self._jdf.localCheckpoint(eager, self._sc._getJavaStorageLevel(storageLevel))
+        with SCCallSiteSync(self._sc):
+            if storageLevel is None:
+                jdf = self._jdf.localCheckpoint(eager)
+            else:
+                jdf = self._jdf.localCheckpoint(eager, self._sc._getJavaStorageLevel(storageLevel))
         return DataFrame(jdf, self.sparkSession)
 
     def withWatermark(self, eventTime: str, delayThreshold: str) -> ParentDataFrame:
@@ -510,7 +514,8 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
         return DataFrame(jdf, self.sparkSession)
 
     def count(self) -> int:
-        return int(self._jdf.count())
+        with SCCallSiteSync(self._sc):
+            return int(self._jdf.count())
 
     def _check_timestamp_nanos_map_key(self) -> None:
         # SPARK-57462: a nanosecond timestamp map key collapses to a single microsecond
@@ -558,10 +563,12 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
             return list(stream)
 
     def foreach(self, f: Callable[[Row], None]) -> None:
-        self.rdd.foreach(f)
+        with SCCallSiteSync(self._sc):
+            self.rdd.foreach(f)
 
     def foreachPartition(self, f: Callable[[Iterator[Row]], None]) -> None:
-        self.rdd.foreachPartition(f)  # type: ignore[arg-type]
+        with SCCallSiteSync(self._sc):
+            self.rdd.foreachPartition(f)  # type: ignore[arg-type]
 
     def cache(self) -> ParentDataFrame:
         self.is_cached = True
@@ -1734,7 +1741,8 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
 
         relativeError = _validate_approx_quantile_relative_error(relativeError)
 
-        jaq = self._jdf.stat().approxQuantile(col, probabilities, relativeError)
+        with SCCallSiteSync(self._sc):
+            jaq = self._jdf.stat().approxQuantile(col, probabilities, relativeError)
         jaq_list = [list(j) for j in jaq]
         return jaq_list[0] if isStr else jaq_list
 
@@ -1764,7 +1772,8 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
                 errorClass="VALUE_NOT_ALLOWED",
                 messageParameters={"arg_name": "method", "allowed_values": "['pearson']"},
             )
-        return self._jdf.stat().corr(col1, col2, method)
+        with SCCallSiteSync(self._sc):
+            return self._jdf.stat().corr(col1, col2, method)
 
     def cov(self, col1: str, col2: str) -> float:
         if not isinstance(col1, str):
@@ -1785,7 +1794,8 @@ class DataFrame(ParentDataFrame, PandasMapOpsMixin, PandasConversionMixin):
                     "arg_type": type(col2).__name__,
                 },
             )
-        return self._jdf.stat().cov(col1, col2)
+        with SCCallSiteSync(self._sc):
+            return self._jdf.stat().cov(col1, col2)
 
     def crosstab(self, col1: str, col2: str) -> ParentDataFrame:
         if not isinstance(col1, str):
