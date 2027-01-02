@@ -2291,6 +2291,52 @@ class GeneratedColumnWriteSuite extends QueryTest with DatasourceV2SQLBase {
     }
   }
 
+  test("SPARK-62895: a function of a generated column does not follow the math " +
+    "implementation of the writer") {
+    // With either value, the stored expression sin(x) takes the default, LEGACY, so that the
+    // rows that the writers store agree. java.lang.Math and java.lang.StrictMath return
+    // different doubles for sin(0.48) on aarch64 and on x86-64 with JDK 21 to 27.
+    val legacySin = Math.sin(0.48)
+    val strictSin = StrictMath.sin(0.48)
+    withTable("testcat.t", "testcat.t2") {
+      Seq("t", "t2").foreach { name =>
+        sql(s"""CREATE TABLE testcat.$name(
+               |  x DOUBLE,
+               |  g DOUBLE GENERATED ALWAYS AS (sin(x))
+               |) USING foo""".stripMargin)
+      }
+      sql("INSERT INTO testcat.t(x) VALUES (0.48)")
+      withSQLConf(SQLConf.MATH_IMPLEMENTATION.key -> "STRICT") {
+        sql("INSERT INTO testcat.t(x) VALUES (0.48)")
+        // The rows that both writers stored pass the check of a provided value in either session.
+        sql("INSERT INTO testcat.t2 SELECT x, g FROM testcat.t")
+      }
+      sql("INSERT INTO testcat.t2 SELECT x, g FROM testcat.t")
+      checkAnswer(spark.table("testcat.t"), Seq.fill(2)(Row(0.48, legacySin)))
+      checkAnswer(spark.table("testcat.t2"), Seq.fill(4)(Row(0.48, legacySin)))
+      if (strictSin != legacySin) {
+        withSQLConf(SQLConf.MATH_IMPLEMENTATION.key -> "STRICT") {
+          assertWriteFails("CHECK_CONSTRAINT_VIOLATION") {
+            sql(s"INSERT INTO testcat.t2 VALUES (0.48, ${strictSin}D)")
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-62895: a CHECK constraint does not follow the math implementation of the writer") {
+    val legacySin = Math.sin(0.48)
+    withTable("testcat.t") {
+      sql("CREATE TABLE testcat.t(x DOUBLE) USING foo")
+      sql(s"ALTER TABLE testcat.t ADD CONSTRAINT c CHECK (sin(x) = ${legacySin}D)")
+      sql("INSERT INTO testcat.t VALUES (0.48)")
+      withSQLConf(SQLConf.MATH_IMPLEMENTATION.key -> "STRICT") {
+        sql("INSERT INTO testcat.t VALUES (0.48)")
+      }
+      checkAnswer(spark.table("testcat.t"), Seq.fill(2)(Row(0.48)))
+    }
+  }
+
   test("SPARK-60757: a temporary function does not replace a function of an auto-filled column") {
     val tblName = "my_tab"
     withTable(s"testcat.$tblName") {
