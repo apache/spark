@@ -93,7 +93,8 @@ object CoalesceHintUtils {
         numPartitions: Option[Int], partitionExprs: Seq[Expression]): RepartitionByExpression = {
       val sortOrders = partitionExprs.filter(_.isInstanceOf[SortOrder])
       if (sortOrders.nonEmpty) {
-        throw QueryCompilationErrors.invalidRepartitionExpressionsError(sortOrders)
+        throw QueryCompilationErrors.invalidRepartitionExpressionsError(
+          hint.name.toUpperCase(Locale.ROOT), sortOrders)
       }
       validateParameters(hint.name, partitionExprs)
       RepartitionByExpression(partitionExprs, hint.child, numPartitions)

@@ -630,14 +630,17 @@ class StatisticsSuite extends StatisticsCollectionTestBase with TestHiveSingleto
 
     val tableName = "analyzeTable_part"
 
-    def assertAnalysisException(partitionSpec: String): Unit = {
-      val message = intercept[AnalysisException] {
-        sql(s"ANALYZE TABLE $tableName $partitionSpec COMPUTE STATISTICS")
-      }.getMessage
-      assert(message.contains("The list of partition columns with values " +
-        s"in partition specification for table '${tableName.toLowerCase(Locale.ROOT)}' in " +
-        "database 'default' is not a prefix of the list of partition columns defined in " +
-        "the table schema"))
+    def assertAnalysisException(partitionSpec: String, columnsWithValues: String): Unit = {
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(s"ANALYZE TABLE $tableName $partitionSpec COMPUTE STATISTICS")
+        },
+        condition = "INVALID_PARTITION_SPEC",
+        sqlState = "42601",
+        parameters = Map("details" ->
+          (s"The partition columns with values ($columnsWithValues) must be a prefix of the " +
+            "partition columns (a, b, c) defined in table " +
+            s"`$SESSION_CATALOG_NAME`.`default`.`${tableName.toLowerCase(Locale.ROOT)}`")))
     }
 
     withTable(tableName) {
@@ -655,14 +658,14 @@ class StatisticsSuite extends StatisticsCollectionTestBase with TestHiveSingleto
       sql(s"ANALYZE TABLE $tableName PARTITION (b=10, a='a1') COMPUTE STATISTICS")
       sql(s"ANALYZE TABLE $tableName PARTITION (b=10, A='a1') COMPUTE STATISTICS")
 
-      assertAnalysisException("PARTITION (b=10)")
-      assertAnalysisException("PARTITION (a, b=10)")
-      assertAnalysisException("PARTITION (b=10, c='c1')")
-      assertAnalysisException("PARTITION (a, b=10, c='c1')")
-      assertAnalysisException("PARTITION (c='c1')")
-      assertAnalysisException("PARTITION (a, b, c='c1')")
-      assertAnalysisException("PARTITION (a='a1', c='c1')")
-      assertAnalysisException("PARTITION (a='a1', b, c='c1')")
+      assertAnalysisException("PARTITION (b=10)", "b")
+      assertAnalysisException("PARTITION (a, b=10)", "b")
+      assertAnalysisException("PARTITION (b=10, c='c1')", "b, c")
+      assertAnalysisException("PARTITION (a, b=10, c='c1')", "b, c")
+      assertAnalysisException("PARTITION (c='c1')", "c")
+      assertAnalysisException("PARTITION (a, b, c='c1')", "c")
+      assertAnalysisException("PARTITION (a='a1', c='c1')", "a, c")
+      assertAnalysisException("PARTITION (a='a1', b, c='c1')", "a, c")
     }
   }
 

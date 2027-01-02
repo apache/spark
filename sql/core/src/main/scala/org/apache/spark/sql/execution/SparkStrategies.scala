@@ -612,9 +612,8 @@ abstract class SparkStrategies extends QueryPlanner[SparkPlan] {
           new StreamingSymmetricHashJoinExec(stateLeftKeys, stateRightKeys, joinType,
             otherCondition, stateVersion, planLater(left), planLater(right)) :: Nil
 
-        case Join(left, right, _, _, _) if left.isStreaming && right.isStreaming =>
-          throw QueryCompilationErrors.streamJoinStreamWithoutEqualityPredicateUnsupportedError(
-            plan)
+        case j @ Join(left, right, _, _, _) if left.isStreaming && right.isStreaming =>
+          throw QueryCompilationErrors.streamJoinStreamWithoutEqualityPredicateUnsupportedError(j)
 
         case _ => Nil
       }

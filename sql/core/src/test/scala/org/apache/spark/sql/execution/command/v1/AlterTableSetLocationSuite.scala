@@ -127,11 +127,11 @@ trait AlterTableSetLocationSuiteBase extends command.AlterTableSetLocationSuiteB
         exception = intercept[AnalysisException] {
           sql(s"ALTER TABLE $t PARTITION (b='2') SET LOCATION '/mister/spark'")
         },
-        condition = "_LEGACY_ERROR_TEMP_1232",
-        parameters = Map(
-          "specKeys" -> "b",
-          "partitionColumnNames" -> "a, b",
-          "tableName" -> "`spark_catalog`.`ns`.`tbl`"))
+        condition = "INVALID_PARTITION_SPEC",
+        sqlState = "42601",
+        parameters = Map("details" ->
+          ("The spec (b) must match the partition spec (a, b) " +
+            "defined in table `spark_catalog`.`ns`.`tbl`")))
     }
   }
 }

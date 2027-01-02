@@ -1224,9 +1224,10 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     }
     checkError(
       exception = e,
-      condition = "_LEGACY_ERROR_TEMP_1226",
+      condition = "CANNOT_MODIFY_REMOVED_CONFIG",
+      sqlState = "46110",
       parameters = Map(
-        "configName" -> key,
+        "key" -> s""""$key"""",
         "version" -> "5.0.0",
         "comment" -> SQLConf.removedSQLConfigs(key).comment))
     val plan = Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation))

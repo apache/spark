@@ -828,11 +828,13 @@ class PlanExternalUDFsSuite extends QueryTest with SharedSparkSession {
     }
     checkError(
       exception = exception,
-      condition = "_LEGACY_ERROR_TEMP_1211",
+      condition = "IMPLICIT_CARTESIAN_PRODUCT",
+      sqlState = "42000",
       parameters = Map(
         "joinType" -> Inner.sql,
         "leftPlan" -> "Range (0, 10, step=1, splits=Some(1))",
-        "rightPlan" -> "Range (0, 10, step=1, splits=Some(1))"))
+        "rightPlan" -> "Range (0, 10, step=1, splits=Some(1))",
+        "config" -> "\"spark.sql.crossJoin.enabled\""))
   }
 
   test("SPARK-61482: an external UDF inside an EvalOnlyWhen marker gets the condition") {

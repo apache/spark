@@ -194,10 +194,13 @@ class HiveClientSuite(version: String) extends HiveVersionSuite(version) {
       assert(new Path(tempDatabasePath2.getPath).toUri.getPath === uriInCatalog.getPath,
         "Failed to alter database location")
     } else {
-      val e = intercept[AnalysisException] {
-        client.alterDatabase(database.copy(locationUri = tempDatabasePath2))
-      }
-      assert(e.getMessage.contains("does not support altering database location"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          client.alterDatabase(database.copy(locationUri = tempDatabasePath2))
+        },
+        condition = "UNSUPPORTED_FEATURE.HIVE_ALTER_DATABASE_LOCATION",
+        sqlState = "0A000",
+        parameters = Map("database" -> "`temporary`"))
     }
   }
 

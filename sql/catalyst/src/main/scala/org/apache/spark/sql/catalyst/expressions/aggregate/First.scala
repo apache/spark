@@ -129,7 +129,6 @@ case class First(child: Expression, ignoreNulls: Boolean)
 object FirstLast {
   def validateIgnoreNullExpr(exp: Expression, funcName: String): Boolean = exp match {
     case Literal(b: Boolean, BooleanType) => b
-    case _ => throw QueryCompilationErrors.secondArgumentInFunctionIsNotBooleanLiteralError(
-      funcName)
+    case _ => throw QueryCompilationErrors.invalidIgnoreNullsParameter(funcName, exp)
   }
 }

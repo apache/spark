@@ -56,7 +56,8 @@ class CheckCartesianProductsSuite extends PlanTest {
         val thrownException = the [AnalysisException] thrownBy {
           performCartesianProductCheck(joinType)
         }
-        assert(thrownException.message.contains("Detected implicit cartesian product"))
+        assert(thrownException.getCondition == "IMPLICIT_CARTESIAN_PRODUCT")
+        assert(thrownException.getSqlState == "42000")
       }
     }
   }

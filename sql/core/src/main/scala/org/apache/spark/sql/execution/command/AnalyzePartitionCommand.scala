@@ -55,11 +55,11 @@ case class AnalyzePartitionCommand(
     val isNotSpecified =
       table.partitionColumnNames.map(normalizedPartitionSpec.getOrElse(_, None).isEmpty)
     if (isNotSpecified.init.zip(isNotSpecified.tail).contains((true, false))) {
-      val tableId = table.identifier
-      val schemaColumns = table.partitionColumnNames.mkString(",")
-      val specColumns = normalizedPartitionSpec.keys.mkString(",")
+      val specifiedColumns = table.partitionColumnNames.zip(isNotSpecified).collect {
+        case (column, false) => column
+      }
       throw QueryCompilationErrors.unexpectedPartitionColumnPrefixError(
-        tableId.table, tableId.database.get, schemaColumns, specColumns)
+        table.identifier.nameParts, table.partitionColumnNames, specifiedColumns)
     }
 
     val filteredSpec = normalizedPartitionSpec.filter(_._2.isDefined).transform((_, v) => v.get)

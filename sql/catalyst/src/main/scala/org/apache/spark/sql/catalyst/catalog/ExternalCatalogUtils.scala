@@ -202,7 +202,7 @@ object ExternalCatalogUtils {
     }
     if (nonPartitionPruningPredicates.nonEmpty) {
       throw QueryCompilationErrors.nonPartitionPruningPredicatesNotExpectedError(
-        nonPartitionPruningPredicates)
+        catalogTable, nonPartitionPruningPredicates)
     }
 
     Predicate.createInterpreted(predicates.reduce(And).transform {

@@ -403,7 +403,7 @@ private[hive] class HiveClientImpl(
     if (changeLoc && getDatabase(database.name).locationUri.equals(loc)) {
       // Some Hive versions don't support changing database location, so we check here to see if
       // the location is actually changed, and throw an error if not.
-      throw QueryCompilationErrors.alterDatabaseLocationUnsupportedError()
+      throw QueryCompilationErrors.alterDatabaseLocationUnsupportedError(database.name)
     }
   }
 

@@ -36,8 +36,9 @@ class AlterNamespaceSetLocationSuite extends v1.AlterNamespaceSetLocationSuiteBa
         exception = intercept[AnalysisException] {
           sql(s"ALTER DATABASE $ns SET LOCATION 'loc'")
         },
-        condition = "_LEGACY_ERROR_TEMP_1219",
-        parameters = Map.empty
+        condition = "UNSUPPORTED_FEATURE.HIVE_ALTER_DATABASE_LOCATION",
+        sqlState = "0A000",
+        parameters = Map("database" -> s"`$namespace`")
       )
     }
   }

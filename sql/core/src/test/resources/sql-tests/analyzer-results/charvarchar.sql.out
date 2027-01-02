@@ -315,11 +315,10 @@ alter table char_part partition (v2='ke') rename to partition (v2='nt')
 -- !query analysis
 org.apache.spark.sql.AnalysisException
 {
-  "errorClass" : "_LEGACY_ERROR_TEMP_1232",
+  "errorClass" : "INVALID_PARTITION_SPEC",
+  "sqlState" : "42601",
   "messageParameters" : {
-    "partitionColumnNames" : "v2, c2",
-    "specKeys" : "v2",
-    "tableName" : "`spark_catalog`.`default`.`char_part`"
+    "details" : "The spec (v2) must match the partition spec (v2, c2) defined in table `spark_catalog`.`default`.`char_part`"
   }
 }
 

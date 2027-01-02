@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.expressions.GenericInternalRow
 import org.apache.spark.sql.catalyst.plans.logical.Range
 import org.apache.spark.sql.classic.Catalog
 import org.apache.spark.sql.connector.{FakeV2Provider, InMemoryTableSessionCatalog}
-import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogV2Util, Identifier, InMemoryBaseTable, InMemoryCatalog, TableCatalog}
+import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, CatalogManager, CatalogV2Util, Identifier, InMemoryBaseTable, InMemoryCatalog, TableCatalog}
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.CatalogHelper
 import org.apache.spark.sql.connector.catalog.functions._
 import org.apache.spark.sql.test.SharedSparkSession
@@ -1031,6 +1031,15 @@ class CatalogSuite extends SharedSparkSession with AnalysisTest with BeforeAndAf
     assert(db.description === name)
 
     intercept[AnalysisException](spark.catalog.getDatabase("randomcat.db10"))
+  }
+
+  test("get database of a catalog without namespaces") {
+    spark.conf.set("spark.sql.catalog.nonscat", classOf[BasicInMemoryTableCatalog].getName)
+    checkError(
+      exception = intercept[AnalysisException](spark.catalog.getDatabase("nonscat")),
+      condition = "EMPTY_MULTIPART_IDENTIFIER",
+      sqlState = "42601",
+      parameters = Map.empty)
   }
 
   test("qualified name with catalog - get database, same in hive and testcat") {
