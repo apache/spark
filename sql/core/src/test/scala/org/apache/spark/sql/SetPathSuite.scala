@@ -18,12 +18,13 @@
 package org.apache.spark.sql
 
 import org.apache.spark.SparkIllegalArgumentException
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.NoSuchNamespaceException
 import org.apache.spark.sql.catalyst.analysis.resolver.ExplicitlyUnsupportedResolverFeature
 import org.apache.spark.sql.connector.catalog.InMemoryCatalog
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{LongType, StringType, StructType}
 
 /**
  * Tests for SET PATH command and session path management.
@@ -1296,6 +1297,108 @@ class SetPathSuite extends SharedSparkSession {
       } finally {
         catalogManager.clearSessionPath()
         priorSessionPath.foreach(catalogManager.setSessionPath)
+      }
+    }
+  }
+
+  /**
+   * Runs `f` with only user schemas on the PATH (no `system.builtin`) against a partitioned
+   * table `t` that has rows (1, 10, 'us'), (2, 20, 'eu') and (3, 30, 'us'). The commands under
+   * test name no functions themselves, so they must not depend on builtins being on the PATH.
+   */
+  private def withNoBuiltinPathAndTable(f: => Unit): Unit = {
+    withPathEnabled {
+      withTable("t") {
+        sql("CREATE TABLE t (id INT, v INT, region STRING) USING PARQUET PARTITIONED BY (region)")
+        sql("INSERT INTO t VALUES (1, 10, 'us'), (2, 20, 'eu'), (3, 30, 'us')")
+        try {
+          sql("SET PATH = system.session, current_schema")
+          checkAnswer(sql("SELECT id FROM t WHERE region = 'us'"), Seq(Row(1), Row(3)))
+          f
+        } finally {
+          sql("SET PATH = DEFAULT_PATH")
+        }
+      }
+    }
+  }
+
+  test("PATH without system.builtin: ANALYZE TABLE COMPUTE STATISTICS") {
+    withNoBuiltinPathAndTable {
+      sql("ANALYZE TABLE t COMPUTE STATISTICS")
+      val stats = spark.sessionState.catalog.getTableMetadata(TableIdentifier("t")).stats
+      assert(stats.flatMap(_.rowCount) === Some(BigInt(3)))
+    }
+  }
+
+  test("PATH without system.builtin: ANALYZE TABLE PARTITION COMPUTE STATISTICS") {
+    withNoBuiltinPathAndTable {
+      sql("ANALYZE TABLE t PARTITION (region = 'us') COMPUTE STATISTICS")
+      val partition =
+        spark.sessionState.catalog.getPartition(TableIdentifier("t"), Map("region" -> "us"))
+      assert(partition.stats.flatMap(_.rowCount) === Some(BigInt(2)))
+    }
+  }
+
+  test("PATH without system.builtin: ANALYZE TABLE with a multi-column PARTITION spec") {
+    withPathEnabled {
+      withTable("t2") {
+        sql("CREATE TABLE t2 (id INT, region STRING, tier STRING) USING PARQUET " +
+          "PARTITIONED BY (region, tier)")
+        sql("INSERT INTO t2 VALUES (1, 'us', 'a'), (2, 'us', 'b'), (3, 'us', 'a'), (4, 'eu', 'a')")
+        try {
+          sql("SET PATH = system.session, current_schema")
+          sql("ANALYZE TABLE t2 PARTITION (region = 'us', tier = 'a') COMPUTE STATISTICS")
+          val partition = spark.sessionState.catalog.getPartition(
+            TableIdentifier("t2"), Map("region" -> "us", "tier" -> "a"))
+          assert(partition.stats.flatMap(_.rowCount) === Some(BigInt(2)))
+        } finally {
+          sql("SET PATH = DEFAULT_PATH")
+        }
+      }
+    }
+  }
+
+  test("PATH without system.builtin: eager CACHE TABLE") {
+    withNoBuiltinPathAndTable {
+      try {
+        sql("CACHE TABLE t")
+        assert(spark.catalog.isCached("t"))
+        assert(spark.table("t").count() === 3)
+      } finally {
+        sql("UNCACHE TABLE IF EXISTS t")
+      }
+    }
+  }
+
+  test("PATH without system.builtin: CSV schema inference with header") {
+    import testImplicits._
+    withTempPath { dir =>
+      val csvPath = dir.getCanonicalPath
+      Seq("a,b", "1,x", "2,y").toDF().coalesce(1).write.text(csvPath)
+      val expectedSchema = new StructType().add("a", StringType).add("b", StringType)
+      withNoBuiltinPathAndTable {
+        withTable("csv_t") {
+          sql(s"CREATE TABLE csv_t USING CSV OPTIONS (header 'true', path '$csvPath')")
+          assert(spark.table("csv_t").schema === expectedSchema)
+        }
+        assert(spark.read.option("header", "true").csv(csvPath).schema === expectedSchema)
+        assert(spark.read.option("header", "true").csv(Seq("a,b", "1,x").toDS()).schema ===
+          expectedSchema)
+      }
+    }
+  }
+
+  test("PATH without system.builtin: CSV schema inference with header and comment") {
+    import testImplicits._
+    withTempPath { dir =>
+      val csvPath = dir.getCanonicalPath
+      val lines = Seq("# a comment", "a,b", "1,x")
+      lines.toDF().coalesce(1).write.text(csvPath)
+      val expectedSchema = new StructType().add("a", StringType).add("b", StringType)
+      withNoBuiltinPathAndTable {
+        val reader = spark.read.option("header", "true").option("comment", "#")
+        assert(reader.csv(csvPath).schema === expectedSchema)
+        assert(reader.csv(lines.toDS()).schema === expectedSchema)
       }
     }
   }
