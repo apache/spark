@@ -18,9 +18,29 @@
 package org.apache.spark.sql.api.python
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.catalyst.expressions.ExpressionInfo
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 
 class PythonSQLUtilsSuite extends SparkFunSuite {
+
+  test("listing built-in function infos selects duplicates deterministically") {
+    val first = new ExpressionInfo(
+      "zClass", null, "duplicate", "z usage", "", "", "", "", "", "", "built-in")
+    val second = new ExpressionInfo(
+      "aClass", null, "duplicate", "a usage", "", "", "", "", "", "", "built-in")
+    val other = new ExpressionInfo(
+      "otherClass", null, "another", "other usage", "", "", "", "", "", "", "built-in")
+
+    val forward = PythonSQLUtils.deduplicateFunctionInfos(Seq(first, second, other))
+    val reverse = PythonSQLUtils.deduplicateFunctionInfos(Seq(other, second, first))
+
+    assert(forward.map(_.getName).sameElements(Array("another", "duplicate")))
+    assert(forward.map(_.getClassName).sameElements(reverse.map(_.getClassName)))
+    assert(forward.last.getClassName === "aClass")
+
+    val functionInfos = PythonSQLUtils.listBuiltinFunctionInfos()
+    assert(functionInfos.map(_.getName).distinct.length === functionInfos.length)
+  }
 
   test("listing sql configurations contains runtime ones only") {
     val configs = PythonSQLUtils.listRuntimeSQLConfigs()
