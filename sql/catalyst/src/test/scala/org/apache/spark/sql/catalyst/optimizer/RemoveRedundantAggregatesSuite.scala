@@ -294,6 +294,32 @@ class RemoveRedundantAggregatesSuite extends PlanTest {
       doubles.select(a).groupBy(a)(a).analyze)
   }
 
+  test("SPARK-62606: Lower aggregate on a collated key is kept only if the upper one tells " +
+      "equal keys apart") {
+    val r = $"r".string.withDataType(StringType("UTF8_LCASE"))
+    val a = $"a".int
+    val strings = LocalRelation(r, a)
+    val lower = strings.groupBy(r, a)(r, a)
+    // Grouped by directly, the upper aggregate compares the key with the same collation.
+    comparePlans(
+      Optimize.execute(lower.groupBy(r)(r, max(a).as("m")).analyze),
+      strings.groupBy(r)(r, max(a).as("m")).analyze)
+    // Under another collation, in a computed grouping expression or an aggregate function, the
+    // upper aggregate would read the raw strings without the lower one.
+    val binary = r.cast(StringType)
+    val inGrouping = lower.groupBy(binary)(binary.as("b")).analyze
+    comparePlans(Optimize.execute(inGrouping), inGrouping)
+    val inFunction = lower.groupBy(a)(a, max(binary).as("m")).analyze
+    comparePlans(Optimize.execute(inFunction), inFunction)
+    // So would an output of the lower aggregate computed from the key.
+    val readsComputed = strings.groupBy(r)(binary.as("b")).groupBy($"b")($"b").analyze
+    comparePlans(Optimize.execute(readsComputed), readsComputed)
+    // Removed when the upper aggregate does not read the collated key.
+    comparePlans(
+      Optimize.execute(lower.groupBy(a)(a).analyze),
+      strings.select(a).groupBy(a)(a).analyze)
+  }
+
   test("SPARK-60150: Streaming aggregates on a float key are removed as before") {
     val d = $"d".double
     val a = $"a".int
