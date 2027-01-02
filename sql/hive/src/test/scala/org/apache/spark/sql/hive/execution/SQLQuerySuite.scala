@@ -2490,6 +2490,36 @@ abstract class SQLQuerySuiteBase extends QueryTest with TestHiveSingleton {
     }
   }
 
+  Seq("TEXTFILE", "SEQUENCEFILE", "ORC", "PARQUET").foreach { format =>
+    test(s"SPARK-63547: INSERT INTO keeps the files of an unregistered partition - $format") {
+      withSQLConf(
+          "hive.exec.dynamic.partition.mode" -> "nonstrict",
+          HiveUtils.CONVERT_METASTORE_ORC.key -> "false",
+          HiveUtils.CONVERT_METASTORE_PARQUET.key -> "false") {
+        Seq("PARTITION (P1 = 'a b', p2 = 1) SELECT 2",
+          "PARTITION (P1 = 'a b', p2) SELECT 2, 1",
+          "PARTITION (P1, p2) SELECT 2, 'a b', 1").foreach { insert =>
+          withTable("t") {
+            withTempDir { dir =>
+              sql("CREATE EXTERNAL TABLE t (id INT) PARTITIONED BY (P1 STRING, p2 INT) " +
+                s"STORED AS $format LOCATION '${dir.toURI}'")
+              sql("INSERT INTO t PARTITION (P1 = 'a b', p2 = 1) SELECT 1")
+              sql("ALTER TABLE t DROP PARTITION (P1 = 'a b', p2 = 1)")
+              checkAnswer(sql("SELECT * FROM t"), Nil)
+
+              sql(s"INSERT INTO t $insert")
+              checkAnswer(sql("SELECT * FROM t"), Row(1, "a b", 1) :: Row(2, "a b", 1) :: Nil)
+              // now the partition is in the metastore
+              sql(s"INSERT INTO t $insert")
+              checkAnswer(sql("SELECT * FROM t"),
+                Row(1, "a b", 1) :: Row(2, "a b", 1) :: Row(2, "a b", 1) :: Nil)
+            }
+          }
+        }
+      }
+    }
+  }
+
   test("SPARK-29295: dynamic partition map parsed from partition path should be case insensitive") {
     withTable("t") {
       withSQLConf("hive.exec.dynamic.partition" -> "true",

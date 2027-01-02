@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.hive.execution
 
+import java.util.Locale
+
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.hive.conf.HiveConf
@@ -159,24 +161,7 @@ case class InsertIntoHiveTable(
           // insert overwrite to the same partition, the partition will have both old and new
           // data. We construct partition path. If the path exists, we delete it manually.
           writtenParts.foreach { partPath =>
-            val dpMap = partPath.split("/").map { part =>
-              val splitPart = part.split("=")
-              assert(splitPart.size == 2, s"Invalid written partition path: $part")
-              ExternalCatalogUtils.unescapePathName(splitPart(0)) ->
-                ExternalCatalogUtils.unescapePathName(splitPart(1))
-            }.toMap
-
-            val caseInsensitiveDpMap = CaseInsensitiveMap(dpMap)
-
-            val updatedPartitionSpec = partition.map {
-              case (key, Some(null)) => key -> ExternalCatalogUtils.DEFAULT_PARTITION_NAME
-              case (key, Some(value)) => key -> value
-              case (key, None) if caseInsensitiveDpMap.contains(key) =>
-                key -> caseInsensitiveDpMap(key)
-              case (key, _) =>
-                throw QueryExecutionErrors.dynamicPartitionKeyNotAmongWrittenPartitionPathsError(
-                  key)
-            }
+            val updatedPartitionSpec = getWrittenPartitionSpec(partPath)
             val partitionColumnNames = table.partitionColumnNames
             val tablePath = new Path(table.location)
             val partitionPath = ExternalCatalogUtils.generatePartitionPath(updatedPartitionSpec,
@@ -189,6 +174,10 @@ case class InsertIntoHiveTable(
               }
             }
           }
+        }
+        if (!overwrite) {
+          addUnregisteredPartitions(
+            externalCatalog, hadoopConf, writtenParts.toSeq.map(getWrittenPartitionSpec))
         }
 
         externalCatalog.loadDynamicPartitions(
@@ -208,6 +197,9 @@ case class InsertIntoHiveTable(
             table.database,
             table.identifier.table,
             partitionSpec)
+        if (oldPart.isEmpty && !overwrite) {
+          addUnregisteredPartitions(externalCatalog, hadoopConf, Seq(partitionSpec))
+        }
         if (oldPart.isEmpty || !ifPartitionNotExists) {
           // inheritTableSpecs is set to true. It should be set to false for an IMPORT query
           // which is currently considered as a Hive native command.
@@ -229,6 +221,57 @@ case class InsertIntoHiveTable(
         tmpLocation.toString, // TODO: URI
         overwrite,
         isSrcLocal = false)
+    }
+  }
+
+  /** Returns the full spec of a partition that was written to the relative path `partPath`. */
+  private def getWrittenPartitionSpec(partPath: String): TablePartitionSpec = {
+    val dpMap = partPath.split("/").map { part =>
+      val splitPart = part.split("=")
+      assert(splitPart.size == 2, s"Invalid written partition path: $part")
+      ExternalCatalogUtils.unescapePathName(splitPart(0)) ->
+        ExternalCatalogUtils.unescapePathName(splitPart(1))
+    }.toMap
+
+    val caseInsensitiveDpMap = CaseInsensitiveMap(dpMap)
+
+    partition.map {
+      case (key, Some(null)) => key -> ExternalCatalogUtils.DEFAULT_PARTITION_NAME
+      case (key, Some(value)) => key -> value
+      case (key, None) if caseInsensitiveDpMap.contains(key) =>
+        key -> caseInsensitiveDpMap(key)
+      case (key, _) =>
+        throw QueryExecutionErrors.dynamicPartitionKeyNotAmongWrittenPartitionPathsError(key)
+    }
+  }
+
+  /**
+   * Adds the partitions that are not in the metastore but whose directories exist. When Hive loads
+   * data into a partition that is not in the metastore, it replaces the files in the directory,
+   * even if it is asked to append. INSERT INTO must keep these files.
+   */
+  private def addUnregisteredPartitions(
+      externalCatalog: ExternalCatalog,
+      hadoopConf: Configuration,
+      specs: Seq[TablePartitionSpec]): Unit = {
+    val tablePath = new Path(table.location)
+    val parts = specs.flatMap { spec =>
+      // Hive uses lower-cased partition column names in the directory names.
+      val path = ExternalCatalogUtils.generatePartitionPath(
+        spec.map { case (name, value) => name.toLowerCase(Locale.ROOT) -> value },
+        table.partitionColumnNames.map(_.toLowerCase(Locale.ROOT)),
+        tablePath)
+      if (path.getFileSystem(hadoopConf).exists(path) &&
+          externalCatalog.getPartitionOption(
+            table.database, table.identifier.table, spec).isEmpty) {
+        Some(CatalogTablePartition(spec, table.storage.copy(locationUri = Some(path.toUri))))
+      } else {
+        None
+      }
+    }
+    if (parts.nonEmpty) {
+      externalCatalog.createPartitions(
+        table.database, table.identifier.table, parts, ignoreIfExists = true)
     }
   }
 
