@@ -4318,13 +4318,22 @@ object SQLConf {
     buildConf("spark.sql.optimizer.optimizeExpandRatio")
       .internal()
       .doc(
-        "Threshold for inserting a pre-aggregation step before the Expand operator " +
-        "produced by RewriteDistinctAggregates. Queries with multiple COUNT(DISTINCT) " +
-        "on different columns are rewritten using an Expand that duplicates each row " +
-        "N times (one per distinct group). When N >= this threshold, a de-duplication " +
-        "aggregate on (grouping keys + all distinct columns) is inserted before the " +
-        "Expand to reduce the amplified data volume. Only applies to pure distinct " +
-        "aggregates without non-distinct aggregates or FILTER clauses. " +
+        "Threshold for inserting a pre-aggregation step before the Expand " +
+        "operator produced by RewriteDistinctAggregates. Queries with multiple " +
+        "distinct aggregates are rewritten using an Expand that duplicates each " +
+        "row N times (one per distinct group). When N >= this threshold, a " +
+        "de-duplication aggregate on Expand's projected grouping keys, " +
+        "distinct expressions (NULL-guarded when applicable), and Boolean " +
+        "FILTER flags is inserted before the Expand to reduce the amplified " +
+        "data volume. Adding pre-aggregation introduces an extra grouping " +
+        "stage and can increase cost when input rows have few duplicates. " +
+        "Pre-aggregation is skipped when: non-distinct aggregates are present; " +
+        "any Expand projection (grouping key, distinct expression, or FILTER " +
+        "predicate) is nondeterministic, contains a subquery, or is an " +
+        "unfolded constant referencing input columns; there are no " +
+        "non-foldable pre-aggregation keys or overlapping distinct expressions " +
+        "require more pre-aggregation keys than the distinct grouping and " +
+        "filter columns; or any pre-aggregation key is a session-window key. " +
         "Set to -1 to disable.")
       .version("4.2.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
@@ -4352,11 +4361,7 @@ object SQLConf {
         "IF/CASE rewrite is only applied to base expressions that are safe to " +
         "evaluate unconditionally (e.g. plain columns), so the short-circuit " +
         "semantics of IF/CASE WHEN are preserved. A condition that contains a " +
-        "subquery is not rewritten. When spark.sql.optimizer.optimizeExpandRatio " +
-        "enables OptimizeExpand, the normalized FILTER form is not eligible for " +
-        "pre-aggregation because Expand projects filter flags. Enabling both can " +
-        "therefore trade lower Expand fan-out for losing pre-aggregation on " +
-        "duplicate-heavy inputs (SPARK-60318).")
+        "subquery is not rewritten.")
       .version("4.4.0")
       .withBindingPolicy(ConfigBindingPolicy.SESSION)
       .booleanConf
