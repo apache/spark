@@ -774,7 +774,9 @@ def pandas_udf(f=None, returnType=None, functionType=None):
     # have to be eventually documented externally.
     # The folder python/pyspark/sql/tests/udf_type_tests contains type tests and golden
     # files, as well as the code to regenerate the tables.
-    require_minimum_pandas_version()
+    # Arrow cogroups exchange Arrow tables without converting them to pandas.
+    if functionType != PythonEvalType.SQL_COGROUPED_MAP_ARROW_UDF:
+        require_minimum_pandas_version()
     require_minimum_pyarrow_version()
 
     return vectorized_udf(f, returnType, functionType, "pandas")
