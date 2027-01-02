@@ -786,6 +786,20 @@ class QueryExecutionSuite extends SharedSparkSession {
     assert(!QueryExecution.isEagerlyExecutedCommand(WithCTE(query, Nil)))
     assert(!QueryExecution.isEagerlyExecutedCommand(Union(Seq(command, query))))
   }
+
+  test("SPARK-63562: rendering a QueryExecution does not lock it") {
+    // A thread that is planning the query can need the lock of the QueryExecution while the
+    // rendering thread waits for the analyzed plan, so the rendering must not hold that lock.
+    val qe = spark.range(1).queryExecution
+    qe.executedPlan
+    val rendering = new Thread(() => qe.toString)
+    rendering.setDaemon(true)
+    qe.synchronized {
+      rendering.start()
+      rendering.join(60 * 1000)
+      assert(!rendering.isAlive, "toString waits for the lock of the QueryExecution")
+    }
+  }
 }
 
 class ExtendedInfo extends ExtendedExplainGenerator {
