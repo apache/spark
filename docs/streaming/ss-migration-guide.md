@@ -70,7 +70,9 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   another layout, for example without `partitionBy` to a partitioned table, fails to start with
   `STREAMING_FILE_SINK_PARTITIONING_MISMATCH`. As a result, such existing queries fail to restart.
   To recover, write to a new table location with a new checkpoint location, or rewrite the
-  committed files with the partition columns of the table.
+  committed files with the partition columns of the table. As an exception, if the catalog does not
+  have the schema of the table, as for Delta Lake tables, Spark does not compare `partitionBy` with
+  the partitioning of the table and passes `partitionBy` to the data source.
 
 - Since Spark 4.4, a DataFrame as-of join with a streaming left side, such as PySpark
   `DataFrame._joinAsOf` on a streaming DataFrame, runs with the stateless sort-merge as-of join.

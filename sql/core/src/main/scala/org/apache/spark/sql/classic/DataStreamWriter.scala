@@ -207,7 +207,7 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
       }
       // Like a batch append, the specified partitioning should match that of the table. An empty
       // `partitionBy()` is the same as no `partitionBy`, which is all Spark Connect can send.
-      partitioningColumns.filter(_.nonEmpty).foreach { cols =>
+      partitioningColumns.filter(_.nonEmpty && hasPartitioningInCatalog(table)).foreach { cols =>
         val resolver = ds.sparkSession.sessionState.analyzer.resolver
         val specifiedPartCols = CatalogUtils.normalizePartCols(
           table.qualifiedName, table.schema.map(_.name), cols, resolver)
@@ -231,6 +231,13 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
       case t => throw QueryCompilationErrors.tableNotSupportStreamingWriteError(tableName, t)
     }
   }
+
+  /**
+   * Whether the partition columns of the table in the catalog are those of the table. Some data
+   * sources, such as Delta Lake, keep the schema and the partitioning of a table in their own
+   * metadata and leave both empty in the catalog. They have to check `partitionBy` themselves.
+   */
+  private def hasPartitioningInCatalog(table: CatalogTable): Boolean = table.schema.nonEmpty
 
   private def startInternal(
       path: Option[String],
@@ -364,8 +371,10 @@ final class DataStreamWriter[T] private[sql](ds: Dataset[T]) extends streaming.D
           DataSourceUtils.encodePartitioningColumns(cols))
       case None => optionsWithoutClusteringKey
     }
-    // A table is written with its partitioning, which `toTable` checks against `partitionBy`.
-    val partitionColumns = catalogTable.map(_.partitionColumnNames.map(normalize(_, "Partition")))
+    // A table is written with its partitioning, which `toTable` checks against `partitionBy`. If
+    // the catalog does not have it, the data source gets the columns of `partitionBy`.
+    val partitionColumns = catalogTable.filter(hasPartitioningInCatalog)
+      .map(_.partitionColumnNames.map(normalize(_, "Partition")))
       .orElse(normalizedParCols)
     val ds = DataSource(
       this.ds.sparkSession,

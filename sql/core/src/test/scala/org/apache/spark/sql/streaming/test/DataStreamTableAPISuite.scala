@@ -18,6 +18,7 @@
 package org.apache.spark.sql.streaming.test
 
 import java.io.File
+import java.net.URI
 import java.util
 
 import org.apache.hadoop.fs.Path
@@ -29,7 +30,7 @@ import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.connector.{FakeV2Provider, FakeV2ProviderWithCustomSchema, InMemoryTableSessionCatalog}
-import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryTable, InMemoryTableCatalog, MetadataColumn, SupportsMetadataColumns, SupportsRead, Table, TableCapability, TableInfo, V2TableWithV1Fallback}
+import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryTable, InMemoryTableCatalog, MetadataColumn, SupportsMetadataColumns, SupportsRead, Table, TableCapability, TableCatalog, TableInfo, V2TableWithV1Fallback}
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, FieldReference, Transform}
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownRequiredColumns}
 import org.apache.spark.sql.connector.read.streaming.MicroBatchStream
@@ -571,6 +572,49 @@ class DataStreamTableAPISuite extends StreamTest with BeforeAndAfter {
     }
   }
 
+  test("SPARK-63523: write with partitionBy to a table whose schema is not in the catalog") {
+    spark.conf.set("spark.sql.catalog.testnoschema",
+      classOf[DataStreamTableAPISuite.NoSchemaV1FallbackTableCatalog].getName)
+    val tableName = "testnoschema.default.t"
+    for {
+      tableExists <- Seq(false, true)
+      // The data source gets the columns of `partitionBy`, whose names are those of the query.
+      (partitionColumns, expectedDirs) <- Seq(
+        (Some(Seq("p")), Set("p=0", "p=1")),
+        (Some(Seq("P")), Set("p=0", "p=1")),
+        (Some(Seq("i")), Set("i=1", "i=2")),
+        (Some(Seq.empty[String]), Set("t")),
+        (None, Set("t")))
+    } withClue(s"table exists: $tableExists, partitionBy: $partitionColumns: ") {
+      withTempDir { dir =>
+        withTable(tableName) {
+          val location = new File(dir, "t")
+          if (tableExists) {
+            sql(s"CREATE TABLE $tableName (i INT, p INT) USING parquet PARTITIONED BY (p) " +
+              s"LOCATION '${location.toURI}'")
+          }
+          val input = MemoryStream[Int]
+          val writer = input.toDF().selectExpr("value AS i", "value % 2 AS p")
+            .writeStream
+            .format("parquet")
+            .option("checkpointLocation", new File(dir, "checkpoint").getCanonicalPath)
+            .option("path", location.toURI.toString)
+          val query = partitionColumns.map(cols => writer.partitionBy(cols: _*)).getOrElse(writer)
+            .toTable(tableName)
+          try {
+            input.addData(1, 2)
+            query.processAllAvailable()
+          } finally {
+            query.stop()
+          }
+          val written = spark.read.parquet(location.getCanonicalPath)
+          checkAnswer(written.select("i", "p"), Seq(Row(1, 1), Row(2, 0)))
+          assert(written.inputFiles.map(new Path(_).getParent.getName).toSet === expectedDirs)
+        }
+      }
+    }
+  }
+
   test("write: write to new table with clusterBy") {
     val tableIdentifier = "testcat.cluster_test"
 
@@ -929,6 +973,38 @@ object DataStreamTableAPISuite {
       namespaces.putIfAbsent(ident.namespace.toList, Map())
       table
     }
+  }
+
+  /**
+   * A catalog whose tables are written as V1 tables without a schema and partition columns, as for
+   * a data source that keeps both in its own metadata.
+   */
+  class NoSchemaV1FallbackTableCatalog extends InMemoryTableCatalog {
+    override def createTable(ident: Identifier, tableInfo: TableInfo): Table = {
+      val table = new NoSchemaV1FallbackTable(
+        TableIdentifier(ident.name, ident.namespace.headOption, Some(name)), tableInfo)
+      tables.put(ident, table)
+      table
+    }
+  }
+
+  class NoSchemaV1FallbackTable(identifier: TableIdentifier, tableInfo: TableInfo)
+    extends SupportsRead with V2TableWithV1Fallback {
+    override def name(): String = identifier.unquotedString
+    override def columns(): Array[Column] = tableInfo.columns()
+    override def partitioning(): Array[Transform] = tableInfo.partitions()
+    // Each batch of a query refreshes the table, which has to be readable for that.
+    override def capabilities(): util.Set[TableCapability] =
+      util.EnumSet.of(TableCapability.BATCH_READ)
+    override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
+      new FakeScanBuilder
+    override def v1Table: CatalogTable = CatalogTable(
+      identifier = identifier,
+      tableType = CatalogTableType.EXTERNAL,
+      storage = CatalogStorageFormat.empty.copy(locationUri =
+        Some(new URI(tableInfo.properties.get(TableCatalog.PROP_LOCATION)))),
+      schema = new StructType(),
+      provider = Some(tableInfo.properties.get(TableCatalog.PROP_PROVIDER)))
   }
 }
 
