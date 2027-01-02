@@ -11070,9 +11070,9 @@ object SQLConf {
     buildConf("spark.sql.legacy.simplifyCasts.dropLossyInnerCast")
       .internal()
       .doc("When true, SimplifyCasts drops a rounding inner cast such as " +
-        "CAST(CAST(int AS FLOAT) AS DOUBLE), losing the FLOAT rounding, as in Spark 4.5 and " +
+        "CAST(CAST(int AS FLOAT) AS DOUBLE), losing the FLOAT rounding, as in Spark 4.4 and " +
         "earlier. When false, such inner casts are kept.")
-      .version("5.0.0")
+      .version("4.5.0")
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
