@@ -6266,8 +6266,8 @@ class AstBuilder extends DataTypeAstBuilder
                 shortValue.asInstanceOf[Short].toInt
               case LiteralValue(intValue, IntegerType) =>
                 intValue.asInstanceOf[Int]
-              case LiteralValue(longValue, LongType) =>
-                longValue.asInstanceOf[Long].toInt
+              case LiteralValue(longValue: Long, LongType) if longValue.isValidInt =>
+                longValue.toInt
               case lit =>
                 throw QueryParsingErrors.invalidBucketsNumberError(lit.describe, applyCtx)
             }
