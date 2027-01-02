@@ -325,16 +325,29 @@ class SeriesPlotMatplotlibTestsMixin:
             check_box_plot(p, k, usermedians=[2.0])
             check_box_plot(p, k, conf_intervals=[(1.0, 3.0)])
 
-        val = (1, 3)
-        self.assertRaises(
-            ValueError, lambda: check_box_plot(self.pdf1, self.psdf1, usermedians=[2.0, 3.0])
-        )
-        self.assertRaises(
-            ValueError, lambda: check_box_plot(self.pdf1, self.psdf1, conf_intervals=[val, val])
-        )
-        self.assertRaises(
-            ValueError, lambda: check_box_plot(self.pdf1, self.psdf1, conf_intervals=[(1,)])
-        )
+        psser = self.psdf1.a
+        _, ax = plt.subplots(1, 1)
+        try:
+            # patch_artist draws the box as a patch, a color in sym applies to the fliers, and
+            # manage_ticks=False keeps the default ticks instead of one tick at the box.
+            psser.plot.box(ax=ax, patch_artist=True, sym="r.", manage_ticks=False)
+            (box,) = ax.patches
+            self.assertEqual(box.get_linestyle(), "solid")
+            (fliers,) = [line for line in ax.get_lines() if line.get_marker() == "."]
+            self.assertEqual(fliers.get_markerfacecolor(), "r")
+            self.assertEqual(fliers.get_markeredgecolor(), "r")
+            self.assertGreater(len(ax.get_xticks()), 1)
+
+            # Call the pandas-on-Spark plot directly, since pandas raises first in check_box_plot.
+            val = (1, 3)
+            with self.assertRaisesRegex(ValueError, "usermedians length"):
+                psser.plot.box(ax=ax, usermedians=[2.0, 3.0])
+            with self.assertRaisesRegex(ValueError, "conf_intervals length"):
+                psser.plot.box(ax=ax, conf_intervals=[val, val])
+            with self.assertRaisesRegex(ValueError, "two values"):
+                psser.plot.box(ax=ax, conf_intervals=[(1,)])
+        finally:
+            plt.close(ax.figure)
 
     def test_kde_plot(self):
         def moving_average(a, n=10):
