@@ -17,6 +17,7 @@
 package org.apache.spark.sql.catalyst.xml
 
 import java.io.StringReader
+import java.nio.charset.Charset
 import javax.xml.namespace.QName
 import javax.xml.stream.{
   EventFilter,
@@ -72,8 +73,14 @@ object StaxXmlParserUtils {
     }
     val bomInputStreamBuilder = new BOMInputStream.Builder
     bomInputStreamBuilder.setInputStream(inputStream)
-    bomInputStreamBuilder.setCharset(options.charset)
-    val eventReader = factory.createXMLEventReader(bomInputStreamBuilder.get())
+    val stream = bomInputStreamBuilder.get()
+    val eventReader = if (options.parameters.contains(XmlOptions.ENCODING) ||
+        options.parameters.contains(XmlOptions.CHARSET)) {
+      factory.createXMLEventReader(stream, Charset.forName(options.charset).name())
+    } else {
+      // Let StAX detect the encoding from the XML declaration or BOM.
+      factory.createXMLEventReader(stream)
+    }
     factory.createFilteredReader(eventReader, filter)
   }
 

@@ -182,6 +182,48 @@ class XmlSuite
     assert(results.head() === Row("No comment", 2012))
   }
 
+  Seq("encoding", "charset").foreach { option =>
+    test(s"SPARK-63296: honor $option when reading multi-line XML without a declaration") {
+      withTempDir { dir =>
+        // The two Latin-1 bytes C3 A9 also form a single valid UTF-8 character.
+        val text = new String(Array(0xc3.toChar, 0xa9.toChar))
+        val path = dir.toPath.resolve("data.xml")
+        Files.writeString(path, s"<ROW>\n<t>$text</t>\n</ROW>", StandardCharsets.ISO_8859_1)
+        val reader = spark.read.options(baseOptions).option(option, "ISO-8859-1")
+        checkAnswer(reader.xml(path.toString), Row(text))
+        checkAnswer(reader.schema("t STRING").xml(path.toString), Row(text))
+      }
+    }
+  }
+
+  Seq("UTF-16", "ISO-8859-1").foreach { encoding =>
+    test(s"SPARK-63296: read XML written with $encoding and the default declaration") {
+      withTempPath { path =>
+        val data = Seq((1, "abc"), (2, 0xe9.toChar.toString)).toDF("i", "t")
+        val options = baseOptions + ("encoding" -> encoding)
+        data.write.options(options).xml(path.getCanonicalPath)
+        checkAnswer(spark.read.schema(data.schema).options(options).xml(path.getCanonicalPath),
+          data)
+      }
+    }
+  }
+
+  test("SPARK-63296: detect the XML declaration and BOM when no encoding is specified") {
+    withSQLConf(SQLConf.LEGACY_XML_PARSER_ENABLED.key -> "false") {
+      withTempDir { dir =>
+        val declaration = """<?xml version="1.0" encoding="ISO-8859-1"?>"""
+        val latinText = s"caf${0xe9.toChar}"
+        val snow = 0x96ea.toChar.toString
+        Files.writeString(dir.toPath.resolve("latin.xml"),
+          declaration + s"<ROW><t>$latinText</t></ROW>", StandardCharsets.ISO_8859_1)
+        Files.writeString(dir.toPath.resolve("utf16.xml"),
+          s"<ROW><t>$snow</t></ROW>", StandardCharsets.UTF_16)
+        checkAnswer(spark.read.options(baseOptions).xml(dir.getCanonicalPath),
+          Seq(Row(latinText), Row(snow)))
+      }
+    }
+  }
+
   test("DSL test compressed file") {
     val results = spark.read
       .option("rowTag", "ROW")
