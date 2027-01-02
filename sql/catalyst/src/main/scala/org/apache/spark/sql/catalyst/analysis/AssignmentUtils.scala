@@ -75,7 +75,6 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
     val coerceMode = if (coerceNestedTypes) RECURSE else NONE
     val columnAssignments = AssignmentTargetResolution.assignToColumns(
       assignments,
-      rawType = column => restoreActualType(column).dataType,
       currentValue = normalizeCharVarchar,
       cast = (value, part, path, addError) => TableOutputResolver.resolveUpdate(
         "", value, part, conf, addError, path, coerceMode, ansiStoreAssignmentCastCheck))

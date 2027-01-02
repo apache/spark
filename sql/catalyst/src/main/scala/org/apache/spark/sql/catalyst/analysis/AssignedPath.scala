@@ -19,10 +19,10 @@ package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.DataTypeMismatch
-import org.apache.spark.sql.catalyst.expressions.{AssignPaths, Attribute, Cast, EvalHelper, Expression, GetArrayItem, GetMapValue, GetStructField, Literal, VariableReference}
+import org.apache.spark.sql.catalyst.expressions.{AssignPaths, Attribute, Cast, CommonExpressionRef, EvalHelper, Expression, GetArrayItem, GetMapValue, GetStructField, Literal, VariableReference, With}
 import org.apache.spark.sql.catalyst.expressions.AssignPaths.{FieldStep, IndexStep, KeyStep, Step}
 import org.apache.spark.sql.catalyst.expressions.Cast.{ordinalNumber, toSQLExpr, toSQLType}
-import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
+import org.apache.spark.sql.catalyst.trees.TreePattern.{COMMON_EXPR_REF, CURRENT_LIKE, WITH_EXPRESSION}
 import org.apache.spark.sql.catalyst.util.{ArrayData, TypeUtils}
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.types._
@@ -167,11 +167,22 @@ object AssignedPath extends SQLConfHelper with EvalHelper {
     }
   }
 
-  // Functions such as `nvl` are only foldable after they are replaced.
-  private def isConstant(subscript: Expression): Boolean = prepareForEval(subscript).foldable
+  // Functions such as `nvl` and `nullif` are only foldable after they are replaced.
+  private def isConstant(subscript: Expression): Boolean = replaceFunctions(subscript).foldable
 
   private def foldSubscript(subscript: Expression, cast: Expression): Expression = {
-    if (isConstant(subscript)) Literal(prepareForEval(cast).eval(), cast.dataType) else cast
+    if (isConstant(subscript)) Literal(replaceFunctions(cast).eval(), cast.dataType) else cast
+  }
+
+  // Common expressions are not foldable. A subscript is deterministic, so they can be repeated.
+  private def replaceFunctions(subscript: Expression): Expression = {
+    prepareForEval(subscript).transformUpWithPruning(_.containsPattern(WITH_EXPRESSION)) {
+      case With(child, defs) =>
+        val values = defs.map(definition => definition.id -> definition.child).toMap
+        child.transformWithPruning(_.containsPattern(COMMON_EXPR_REF)) {
+          case ref: CommonExpressionRef if values.contains(ref.id) => values(ref.id)
+        }
+    }
   }
 
   /**
@@ -259,6 +270,9 @@ object AssignedPath extends SQLConfHelper with EvalHelper {
     val array = steps.foldLeft[Expression](variable.copy(canFold = true)) {
       case (struct, FieldStep(ordinal)) => GetStructField(struct, ordinal)
       case (map, KeyStep(key)) => GetMapValue(map, key)
+      // `GetArrayItem` only uses the lower 32 bits of an index.
+      case (array, IndexStep(Literal(index: Long, _), _)) if index > Int.MaxValue =>
+        Literal(null, array.dataType.asInstanceOf[ArrayType].elementType)
       case (array, IndexStep(index, _)) => GetArrayItem(array, index, failOnError = false)
     }.eval()
     if (array == null) 0 else array.asInstanceOf[ArrayData].numElements()

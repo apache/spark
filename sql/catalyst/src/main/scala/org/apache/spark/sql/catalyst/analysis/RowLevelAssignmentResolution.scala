@@ -43,7 +43,6 @@ private[sql] object RowLevelAssignmentResolution {
   def resolveAssignments(assignments: Seq[Assignment]): Seq[Assignment] = {
     AssignmentTargetResolution.assignToColumns(
       assignments,
-      rawType = column => CharVarcharUtils.getRawType(column.metadata).getOrElse(column.dataType),
       currentValue = identity,
       cast = (value, part, path, addError) => TableOutputResolver.resolveUpdate(
         "", value, part, SQLConf.get, addError, path, DefaultValueFillMode.NONE,

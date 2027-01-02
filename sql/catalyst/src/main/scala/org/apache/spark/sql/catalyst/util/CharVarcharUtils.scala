@@ -637,6 +637,15 @@ object CharVarcharUtils extends Logging with SparkCharVarcharUtils {
   }
 
   /**
+   * The type of `attr` with CHAR and VARCHAR. In contrast to [[getRawTypeWithNullability]], it has
+   * the nested NOT NULL of `attr` in all modes.
+   */
+  private[sql] def getRawTypeWithNotNull(attr: Attribute): DataType = {
+    getRawType(attr.dataType, attr.metadata)
+      .map(withNullabilityOf(_, attr.dataType)).getOrElse(attr.dataType)
+  }
+
+  /**
    * The column `attr` of a write target without its CHAR/VARCHAR metadata, once the write output
    * is resolved against [[getRawTypeWithNullability]] of `attr`. While [[trustsNestedNotNull]]
    * does not hold, that type has no nested NOT NULL, so the column takes its nested nullability.

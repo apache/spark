@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, AssignPaths, Attribute,
 import org.apache.spark.sql.catalyst.expressions.aggregate.CollectList
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Assignment, Generate, Limit, LogicalPlan, OneRowRelation, Project}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreeNodeTag}
-import org.apache.spark.sql.catalyst.util.{quoteNameParts, StringUtils}
+import org.apache.spark.sql.catalyst.util.{quoteNameParts, CharVarcharUtils, StringUtils}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.{containsExplicitDefaultColumn, isExplicitDefaultColumn}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
@@ -265,14 +265,12 @@ object AssignmentTargetResolution extends SQLConfHelper {
    * these columns. Returns the other assignments unchanged.
    *
    * @param assignments the resolved assignments of one action.
-   * @param rawType returns the type of a column with CHAR and VARCHAR.
    * @param currentValue returns the value that a query reads from a column.
    * @param cast casts a value to a column, which stands for a part, and reports errors. The column
    *             is nullable, because [[AssignPaths]] does the checks for NULL.
    */
   def assignToColumns(
       assignments: Seq[Assignment],
-      rawType: Attribute => DataType,
       currentValue: Attribute => Expression,
       cast: (Expression, Attribute, Seq[String], String => Unit) => Expression)
     : Seq[Assignment] = {
@@ -286,10 +284,12 @@ object AssignmentTargetResolution extends SQLConfHelper {
       throw QueryCompilationErrors.invalidRowLevelOperationAssignments(assignments, errors.toSeq)
     }
 
-    // The same targets over columns with their raw types.
+    // The same targets over columns with CHAR and VARCHAR types. The container has the nested NOT
+    // NULL of the column, so the assigned values must be checked against it.
     val rawKeys = assignments.map { assignment =>
       AssignedPath.mapRoot(assignment.key) {
-        case column: Attribute => column.withDataType(rawType(column))
+        case column: Attribute =>
+          column.withDataType(CharVarcharUtils.getRawTypeWithNotNull(column))
         case other => other
       }
     }
