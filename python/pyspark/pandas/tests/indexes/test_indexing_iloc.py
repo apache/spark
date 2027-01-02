@@ -107,6 +107,7 @@ class IndexingILocMixin:
             slice(1, 2**63),
             slice(10, 2**63),
             slice(1, 2**70, 2),
+            slice(None, -(2**70), -2),
             slice(8, -(2**70), -2),
             slice(8, 2**63, -2),
             slice(None, None, -2),
