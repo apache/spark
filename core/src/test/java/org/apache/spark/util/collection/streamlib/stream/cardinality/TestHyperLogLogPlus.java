@@ -1,6 +1,6 @@
 // Copied from stream-lib v2.9.8 (https://github.com/addthis/stream-lib)
 //   src/test/java/com/clearspring/analytics/stream/cardinality/TestHyperLogLogPlus.java
-// Changed: the package prefix, and JUnit 4 to JUnit 5.
+// Changed: the package prefix, JUnit 4 to JUnit 5, and a test for SPARK-63169 is added.
 
 /*
  * Copyright (C) 2011 Clearspring Technologies, Inc.
@@ -138,6 +138,17 @@ public class TestHyperLogLogPlus {
         System.out.println("Merged Cardinality: " + merged.cardinality());
         System.out.println("Merged Error: " + (merged.cardinality() - trueSize) / (float) trueSize);
         System.out.println("Duration: " + ((System.currentTimeMillis() - startTime) / 1000) + "s");
+    }
+
+    // SPARK-63169: with p = 29, 5 * m overflows an int, and small cardinalities came out
+    // as about 0.72 * 2^29 instead of using linear counting.
+    @Test
+    public void testSmallCardinalityWithP29() {
+        HyperLogLogPlus hyperLogLogPlus = new HyperLogLogPlus(29, 0);
+        for (int i = 0; i < 2000; i++) {
+            hyperLogLogPlus.offer(i);
+        }
+        assertEquals(2000, hyperLogLogPlus.cardinality());
     }
 
     @Test

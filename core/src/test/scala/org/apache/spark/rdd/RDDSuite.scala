@@ -128,6 +128,24 @@ class RDDSuite extends SparkFunSuite with SharedSparkContext with Eventually {
     assert(error(simpleRdd.countApproxDistinct(0.5), size) < 0.22)
   }
 
+  test("SPARK-63169: countApproxDistinct rejects invalid p, sp and relativeSD") {
+    val rdd = sc.makeRDD(1 to 1000, 4)
+    // With this many values split over 4 partitions, a sparse precision of 26 gives an
+    // estimate far too low.
+    val size = 200000
+    assert(math.abs(sc.makeRDD(1 to size, 4).countApproxDistinct(16, 25) - size) < size / 100)
+    Seq((16, 26), (16, 32), (26, 26), (31, 0), (32, 0)).foreach { case (p, sp) =>
+      intercept[IllegalArgumentException](rdd.countApproxDistinct(p, sp))
+    }
+    val e = intercept[IllegalArgumentException](rdd.countApproxDistinct(16, -1))
+    assert(e.getMessage.contains("sp (-1) must be >= 0"))
+    // 0.0000321 needs p = 31. A negative value would give p = 4 if relativeSD were not checked.
+    Seq(-0.01, 0.00002, 0.0000321).foreach { relativeSD =>
+      val e = intercept[IllegalArgumentException](rdd.countApproxDistinct(relativeSD))
+      assert(e.getMessage.contains("accuracy"))
+    }
+  }
+
   test("SparkContext.union") {
     val nums = sc.makeRDD(Array(1, 2, 3, 4).toImmutableArraySeq, 2)
     assert(sc.union(nums).collect().toList === List(1, 2, 3, 4))

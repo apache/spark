@@ -1448,18 +1448,20 @@ abstract class RDD[T: ClassTag](
    * Algorithmic Engineering of a State of The Art Cardinality Estimation Algorithm", available
    * <a href="https://doi.org/10.1145/2452376.2452456">here</a>.
    *
-   * The relative accuracy is approximately `1.054 / sqrt(2^p)`. Setting a nonzero (`sp` is greater
+   * The relative accuracy is approximately `1.054 / sqrt(2^p)`. Setting a nonzero `sp` (not less
    * than `p`) would trigger sparse representation of registers, which may reduce the memory
    * consumption and increase accuracy when the cardinality is small.
    *
-   * @param p The precision value for the normal set.
-   *          `p` must be a value between 4 and `sp` if `sp` is not zero (32 max).
-   * @param sp The precision value for the sparse set, between 0 and 32.
+   * @param p The precision value for the normal set, between 4 and 30.
+   *          If `sp` is not zero, `p` must not be greater than `sp`.
+   * @param sp The precision value for the sparse set, between 0 and 25.
    *           If `sp` equals 0, the sparse representation is skipped.
    */
   def countApproxDistinct(p: Int, sp: Int): Long = withScope {
     require(p >= 4, s"p ($p) must be >= 4")
-    require(sp <= 32, s"sp ($sp) must be <= 32")
+    require(p <= 30, s"p ($p) must be <= 30")
+    require(sp >= 0, s"sp ($sp) must be >= 0")
+    require(sp <= 25, s"sp ($sp) must be <= 25")
     require(sp == 0 || p <= sp, s"p ($p) cannot be greater than sp ($sp)")
     val zeroCounter = new HyperLogLogPlus(p, sp)
     aggregate(zeroCounter)(
@@ -1481,12 +1483,15 @@ abstract class RDD[T: ClassTag](
    * <a href="https://doi.org/10.1145/2452376.2452456">here</a>.
    *
    * @param relativeSD Relative accuracy. Smaller values create counters that require more space.
-   *                   It must be greater than 0.000017.
+   *                   It must be at least `1.054 / 2^15` (about 0.0000322).
    */
   def countApproxDistinct(relativeSD: Double = 0.05): Long = withScope {
-    require(relativeSD > 0.000017, s"accuracy ($relativeSD) must be greater than 0.000017")
+    require(relativeSD >= 1.054 / (1 << 15),
+      s"accuracy ($relativeSD) must be at least 1.054 / 2^15 (about 0.0000322)")
+    // The check above gives p <= 30. The upper clamp guards against a rounding error of
+    // math.log at the bound.
     val p = math.ceil(2.0 * math.log(1.054 / relativeSD) / math.log(2)).toInt
-    countApproxDistinct(if (p < 4) 4 else p, 0)
+    countApproxDistinct(math.min(math.max(p, 4), 30), 0)
   }
 
   /**

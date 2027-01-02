@@ -391,13 +391,16 @@ class PairRDDFunctions[K, V](self: RDD[(K, V)])
    * Algorithmic Engineering of a State of The Art Cardinality Estimation Algorithm", available
    * <a href="https://doi.org/10.1145/2452376.2452456">here</a>.
    *
-   * The relative accuracy is approximately `1.054 / sqrt(2^p)`. Setting a nonzero (`sp` is
-   * greater than `p`) would trigger sparse representation of registers, which may reduce the
+   * The relative accuracy is approximately `1.054 / sqrt(2^p)`. Setting a nonzero `sp` (not
+   * less than `p`) would trigger sparse representation of registers, which may reduce the
    * memory consumption and increase accuracy when the cardinality is small.
    *
-   * @param p The precision value for the normal set.
-   *          `p` must be a value between 4 and `sp` if `sp` is not zero (32 max).
-   * @param sp The precision value for the sparse set, between 0 and 32.
+   * There is no overload that takes only `p` and `sp`. A call with two `Int` arguments resolves
+   * to `countApproxDistinctByKey(relativeSD: Double, numPartitions: Int)` instead.
+   *
+   * @param p The precision value for the normal set, between 4 and 30.
+   *          If `sp` is not zero, `p` must not be greater than `sp`.
+   * @param sp The precision value for the sparse set, between 0 and 25.
    *           If `sp` equals 0, the sparse representation is skipped.
    * @param partitioner Partitioner to use for the resulting RDD.
    */
@@ -406,7 +409,9 @@ class PairRDDFunctions[K, V](self: RDD[(K, V)])
       sp: Int,
       partitioner: Partitioner): RDD[(K, Long)] = self.withScope {
     require(p >= 4, s"p ($p) must be >= 4")
-    require(sp <= 32, s"sp ($sp) must be <= 32")
+    require(p <= 30, s"p ($p) must be <= 30")
+    require(sp >= 0, s"sp ($sp) must be >= 0")
+    require(sp <= 25, s"sp ($sp) must be <= 25")
     require(sp == 0 || p <= sp, s"p ($p) cannot be greater than sp ($sp)")
     val createHLL = (v: V) => {
       val hll = new HyperLogLogPlus(p, sp)
@@ -434,16 +439,18 @@ class PairRDDFunctions[K, V](self: RDD[(K, V)])
    * <a href="https://doi.org/10.1145/2452376.2452456">here</a>.
    *
    * @param relativeSD Relative accuracy. Smaller values create counters that require more space.
-   *                   It must be greater than 0.000017.
+   *                   It must be at least `1.054 / 2^15` (about 0.0000322).
    * @param partitioner partitioner of the resulting RDD
    */
   def countApproxDistinctByKey(
       relativeSD: Double,
       partitioner: Partitioner): RDD[(K, Long)] = self.withScope {
-    require(relativeSD > 0.000017, s"accuracy ($relativeSD) must be greater than 0.000017")
+    require(relativeSD >= 1.054 / (1 << 15),
+      s"accuracy ($relativeSD) must be at least 1.054 / 2^15 (about 0.0000322)")
+    // The check above gives p <= 30. The upper clamp guards against a rounding error of
+    // math.log at the bound.
     val p = math.ceil(2.0 * math.log(1.054 / relativeSD) / math.log(2)).toInt
-    assert(p <= 32)
-    countApproxDistinctByKey(if (p < 4) 4 else p, 0, partitioner)
+    countApproxDistinctByKey(math.min(math.max(p, 4), 30), 0, partitioner)
   }
 
   /**
@@ -454,7 +461,7 @@ class PairRDDFunctions[K, V](self: RDD[(K, V)])
    * <a href="https://doi.org/10.1145/2452376.2452456">here</a>.
    *
    * @param relativeSD Relative accuracy. Smaller values create counters that require more space.
-   *                   It must be greater than 0.000017.
+   *                   It must be at least `1.054 / 2^15` (about 0.0000322).
    * @param numPartitions number of partitions of the resulting RDD
    */
   def countApproxDistinctByKey(
@@ -471,7 +478,7 @@ class PairRDDFunctions[K, V](self: RDD[(K, V)])
    * <a href="https://doi.org/10.1145/2452376.2452456">here</a>.
    *
    * @param relativeSD Relative accuracy. Smaller values create counters that require more space.
-   *                   It must be greater than 0.000017.
+   *                   It must be at least `1.054 / 2^15` (about 0.0000322).
    */
   def countApproxDistinctByKey(relativeSD: Double = 0.05): RDD[(K, Long)] = self.withScope {
     countApproxDistinctByKey(relativeSD, defaultPartitioner(self))

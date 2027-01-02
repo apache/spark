@@ -986,7 +986,7 @@ class JavaPairRDD[K, V](val rdd: RDD[(K, V)])
    * <a href="https://doi.org/10.1145/2452376.2452456">here</a>.
    *
    * @param relativeSD Relative accuracy. Smaller values create counters that require more space.
-   *                   It must be greater than 0.000017.
+   *                   It must be at least `1.054 / 2^15` (about 0.0000322).
    * @param partitioner partitioner of the resulting RDD.
    */
   def countApproxDistinctByKey(relativeSD: Double, partitioner: Partitioner)
@@ -1003,7 +1003,7 @@ class JavaPairRDD[K, V](val rdd: RDD[(K, V)])
    * <a href="https://doi.org/10.1145/2452376.2452456">here</a>.
    *
    * @param relativeSD Relative accuracy. Smaller values create counters that require more space.
-   *                   It must be greater than 0.000017.
+   *                   It must be at least `1.054 / 2^15` (about 0.0000322).
    * @param numPartitions number of partitions of the resulting RDD.
    */
   def countApproxDistinctByKey(relativeSD: Double, numPartitions: Int): JavaPairRDD[K, jl.Long] = {
@@ -1019,7 +1019,7 @@ class JavaPairRDD[K, V](val rdd: RDD[(K, V)])
    * <a href="https://doi.org/10.1145/2452376.2452456">here</a>.
    *
    * @param relativeSD Relative accuracy. Smaller values create counters that require more space.
-   *                   It must be greater than 0.000017.
+   *                   It must be at least `1.054 / 2^15` (about 0.0000322).
    */
   def countApproxDistinctByKey(relativeSD: Double): JavaPairRDD[K, jl.Long] = {
     fromRDD(rdd.countApproxDistinctByKey(relativeSD)).asInstanceOf[JavaPairRDD[K, jl.Long]]
