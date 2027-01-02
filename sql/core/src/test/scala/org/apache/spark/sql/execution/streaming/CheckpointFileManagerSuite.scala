@@ -115,6 +115,43 @@ abstract class CheckpointFileManagerTests extends SparkFunSuite {
       fm.close()
     }
   }
+
+  private def tempFiles(fm: CheckpointFileManager, dir: Path): Seq[String] =
+    fm.list(dir).map(_.getPath.getName).filter(_.endsWith(".tmp")).toSeq
+
+  test("SPARK-63446: createAtomic without overwrite deletes its temp file if the file exists") {
+    withTempHadoopPath { basePath =>
+      val fm = createManager(basePath)
+      val path = new Path(basePath, "file")
+      fm.createAtomic(path, overwriteIfPossible = false).writeContent(1).close()
+      quietly {
+        intercept[FileAlreadyExistsException] {
+          fm.createAtomic(path, overwriteIfPossible = false).writeContent(2).close()
+        }
+      }
+      assert(fm.open(path).readContent() === 1)
+      assert(tempFiles(fm, basePath).isEmpty)
+      fm.close()
+    }
+  }
+
+  test("SPARK-63446: createAtomicIfAbsent creates the file or keeps an existing one") {
+    withTempHadoopPath { basePath =>
+      val fm = createManager(basePath)
+      val path = new Path(basePath, "file")
+      CheckpointFileManager.createAtomicIfAbsent(fm, path).writeContent(1).cancel()
+      assert(!fm.exists(path))
+      CheckpointFileManager.createAtomicIfAbsent(fm, path).writeContent(2).close()
+      assert(fm.open(path).readContent() === 2)
+      // A second writer neither fails nor replaces the existing file.
+      quietly {
+        CheckpointFileManager.createAtomicIfAbsent(fm, path).writeContent(3).close()
+      }
+      assert(fm.open(path).readContent() === 2)
+      assert(tempFiles(fm, basePath).isEmpty)
+      fm.close()
+    }
+  }
 }
 
 class CheckpointFileManagerSuite extends SharedSparkSession {

@@ -151,7 +151,7 @@ private[sql] class HDFSBackedStateStoreProvider extends StateStoreProvider with 
     private val finalDeltaFile: Path = deltaFile(newVersion)
     private lazy val deltaFileStream = {
       createBaseDirIfNotExists()
-      fm.createAtomic(finalDeltaFile, overwriteIfPossible = true)
+      createStateFile(finalDeltaFile)
     }
     private lazy val compressedStream = compressStream(deltaFileStream)
 
@@ -567,6 +567,21 @@ private[sql] class HDFSBackedStateStoreProvider extends StateStoreProvider with 
       }
     }
   }
+
+  /**
+   * Opens a delta or snapshot file for writing. Every attempt of a task writes the same path for
+   * a version. With `keepExistingFiles`, a file that already exists is kept instead of replaced:
+   * on file systems whose overwrite rename is a delete followed by a rename, a later attempt
+   * that dies in between would otherwise remove a committed file.
+   */
+  private def createStateFile(path: Path): CancellableFSDataOutputStream = {
+    if (storeConf.keepExistingFiles) {
+      CheckpointFileManager.createAtomicIfAbsent(fm, path)
+    } else {
+      fm.createAtomic(path, overwriteIfPossible = true)
+    }
+  }
+
   // Visible to state pkg for testing.
   private[state] lazy val fm = {
     val mgr = CheckpointFileManager.create(baseDir, hadoopConf)
@@ -934,7 +949,7 @@ private[sql] class HDFSBackedStateStoreProvider extends StateStoreProvider with 
     var output: DataOutputStream = null
     try {
       createBaseDirIfNotExists()
-      rawOutput = fm.createAtomic(targetFile, overwriteIfPossible = true)
+      rawOutput = createStateFile(targetFile)
       output = compressStream(rawOutput)
       // Entry iterator doesn't do verification, we will do it ourselves
       // Using this instead of iterator() since we want the UnsafeRowWrapper

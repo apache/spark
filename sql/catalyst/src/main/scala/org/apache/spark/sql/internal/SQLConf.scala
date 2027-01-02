@@ -4931,6 +4931,19 @@ object SQLConf {
       .booleanConf
       .createWithDefault(true)
 
+  val STATE_STORE_KEEP_EXISTING_FILES_ENABLED =
+    buildConf("spark.sql.streaming.stateStore.keepExistingFiles.enabled")
+      .doc("When true, HDFSBackedStateStoreProvider never replaces a delta or snapshot file " +
+        "that already exists for the same version. If another attempt of the same task has " +
+        "already written the file, the new content is discarded and the existing file is " +
+        "kept. This prevents a later attempt from deleting a committed state file on file " +
+        "systems whose overwrite rename is not atomic, such as object stores accessed through " +
+        "the default FileContext-based checkpoint file manager.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val CHECKPOINT_RENAMEDFILE_CHECK_ENABLED =
     buildConf("spark.sql.streaming.checkpoint.renamedFileCheck.enabled")
       .doc("When true, after renaming a checkpoint file from its temporary file, Spark " +
@@ -12029,6 +12042,8 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
   def stateStoreUnloadOnCommit: Boolean = getConf(STATE_STORE_UNLOAD_ON_COMMIT)
 
   def stateStoreCommitValidationEnabled: Boolean = getConf(STATE_STORE_COMMIT_VALIDATION_ENABLED)
+
+  def stateStoreKeepExistingFiles: Boolean = getConf(STATE_STORE_KEEP_EXISTING_FILES_ENABLED)
 
   def streamingMaintenanceInterval: Long = getConf(STREAMING_MAINTENANCE_INTERVAL)
 

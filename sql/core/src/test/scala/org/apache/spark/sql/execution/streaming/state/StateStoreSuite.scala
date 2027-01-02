@@ -429,6 +429,112 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
     }
   }
 
+  test("SPARK-63446: keepExistingFiles keeps the state file of the first attempt to commit") {
+    Seq(false, true).foreach { keepExistingFiles =>
+      val sqlConf = getDefaultSQLConf(
+        SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.defaultValue.get,
+        SQLConf.MAX_BATCHES_TO_RETAIN_IN_MEMORY.defaultValue.get)
+      sqlConf.setConf(SQLConf.STATE_STORE_KEEP_EXISTING_FILES_ENABLED, keepExistingFiles)
+      val dir = newDir()
+      def newProvider(): HDFSBackedStateStoreProvider =
+        newStoreProvider(opId = 0, partition = 0, dir = dir, sqlConfOpt = Some(sqlConf))
+
+      // Two attempts of the same task, on different executors, both commit version 1.
+      tryWithProviderResource(newProvider()) { first =>
+        tryWithProviderResource(newProvider()) { second =>
+          val firstStore = first.getStore(0)
+          val secondStore = second.getStore(0)
+          put(firstStore, "a", 0, 1)
+          put(secondStore, "a", 0, 2)
+          firstStore.commit()
+          secondStore.commit()
+        }
+      }
+
+      val expected = if (keepExistingFiles) 1 else 2
+      tryWithProviderResource(newProvider()) { reloaded =>
+        val store = reloaded.getStore(1)
+        try {
+          assert(rowPairsToDataSet(store.iterator()) === Set(("a", 0) -> expected))
+        } finally {
+          store.abort()
+        }
+      }
+      val storeDir = new File(dir, "0/0")
+      assert(storeDir.list().filter(_.endsWith(".tmp")).isEmpty)
+    }
+  }
+
+  testQuietly("SPARK-63446: a later attempt that dies in an overwrite rename does not delete " +
+      "the committed state file when keepExistingFiles is enabled") {
+    import DeleteThenRenameFileSystem._
+
+    for (fileName <- Seq("1.delta", "1.snapshot"); keepExistingFiles <- Seq(false, true)) {
+      val conf = new Configuration()
+      conf.set(s"fs.AbstractFileSystem.$scheme.impl", classOf[DeleteThenRenameFs].getName)
+      val localDir = newDir()
+      val dir = s"$scheme://$localDir"
+      val sqlConf = getDefaultSQLConf(
+        SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.defaultValue.get,
+        SQLConf.MAX_BATCHES_TO_RETAIN_IN_MEMORY.defaultValue.get)
+      sqlConf.setConf(SQLConf.STATE_STORE_KEEP_EXISTING_FILES_ENABLED, keepExistingFiles)
+      def newProvider(): HDFSBackedStateStoreProvider = newStoreProvider(
+        opId = 0, partition = 0, dir = dir, sqlConfOpt = Some(sqlConf), hadoopConf = conf)
+      val committedFile = new File(localDir, s"0/0/$fileName")
+      val withSnapshot = fileName.endsWith(".snapshot")
+
+      // The attempt that the batch is committed with writes version 1, and its snapshot when
+      // the snapshot is the file under test.
+      tryWithProviderResource(newProvider()) { provider =>
+        val store = provider.getStore(0, forceSnapshotOnCommit = withSnapshot)
+        put(store, "a", 0, 1)
+        store.commit()
+      }
+      assert(committedFile.exists())
+
+      // A later attempt of the same task writes version 1 again, and dies after the overwrite
+      // rename has deleted the destination but before it renamed its own temp file.
+      tryWithProviderResource(newProvider()) { provider =>
+        val store = provider.getStore(0, forceSnapshotOnCommit = withSnapshot)
+        put(store, "a", 0, 2)
+        try {
+          failRenameTo = Some(fileName)
+          if (keepExistingFiles) {
+            store.commit()
+            // Without overwrite, the rename is refused before anything is deleted.
+            assert(failRenameTo === Some(fileName))
+          } else {
+            val e = intercept[SparkException](store.commit())
+            assert(e.getCondition === "CANNOT_WRITE_STATE_STORE.CANNOT_COMMIT")
+            assert(failRenameTo.isEmpty)
+          }
+        } finally {
+          failRenameTo = None
+        }
+      }
+
+      assert(committedFile.exists() === keepExistingFiles,
+        s"$fileName with keepExistingFiles = $keepExistingFiles")
+      if (keepExistingFiles) {
+        assert(new File(localDir, "0/0").list().filter(_.endsWith(".tmp")).isEmpty)
+        tryWithProviderResource(newProvider()) { reloaded =>
+          val store = reloaded.getStore(1)
+          try {
+            assert(rowPairsToDataSet(store.iterator()) === Set(("a", 0) -> 1))
+          } finally {
+            store.abort()
+          }
+        }
+      } else if (!withSnapshot) {
+        // Every later load of version 1 fails, as on a restart of the query.
+        tryWithProviderResource(newProvider()) { reloaded =>
+          val e = intercept[SparkException](reloaded.getStore(1))
+          assert(e.getCondition === "CANNOT_LOAD_STATE_STORE.CANNOT_READ_DELTA_FILE_NOT_EXISTS")
+        }
+      }
+    }
+  }
+
   test("empty or missing file handling") {
     tryWithProviderResource(newStoreProvider(opId = Random.nextInt(), partition = 0,
       minDeltasForSnapshot = 5)) { provider =>
@@ -2563,6 +2669,41 @@ class RenameReturnsFalseFileSystem extends RawLocalFileSystem {
 
 object RenameReturnsFalseFileSystem {
   val scheme = s"StateStoreSuite${math.abs(Random.nextInt())}fs"
+}
+
+/**
+ * A FileContext binding layered like object store connectors such as ABFS: it extends
+ * DelegateToFileSystem and does not override `renameInternal(src, dst, overwrite)`, so an
+ * overwrite rename uses Hadoop's default implementation, which deletes the destination and then
+ * renames. See [[DeleteThenRenameFileSystem]] for the fault it can inject.
+ */
+class DeleteThenRenameFs(uri: URI, conf: Configuration)
+  extends DelegateToFileSystem(
+    uri, new DeleteThenRenameFileSystem, conf, DeleteThenRenameFileSystem.scheme, false)
+
+/**
+ * A local file system that fails the next rename onto the file named `failRenameTo`. With an
+ * overwrite rename through [[DeleteThenRenameFs]], this fails after the destination was deleted,
+ * like a writer that dies between the two steps.
+ */
+class DeleteThenRenameFileSystem extends RawLocalFileSystem {
+  import DeleteThenRenameFileSystem._
+
+  override def getUri: URI = URI.create(s"$scheme:///")
+
+  override def rename(src: Path, dst: Path): Boolean = {
+    if (failRenameTo.contains(dst.getName)) {
+      failRenameTo = None
+      throw new IOException(s"Injected failure renaming $src to $dst")
+    }
+    super.rename(src, dst)
+  }
+}
+
+object DeleteThenRenameFileSystem {
+  val scheme = s"DeleteThenRenameFileSystem${math.abs(Random.nextInt())}"
+
+  @volatile var failRenameTo: Option[String] = None
 }
 
 /**

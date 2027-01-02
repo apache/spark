@@ -162,7 +162,16 @@ object CheckpointFileManager extends Logging {
           case fe: FileAlreadyExistsException =>
             logWarning(log"Failed to rename temp file ${MDC(TEMP_PATH, tempPath)} to " +
               log"${MDC(PATH, finalPath)} because file exists", fe)
-            if (!overwriteIfPossible) throw fe
+            if (!overwriteIfPossible) {
+              // The temp file will never be renamed, so do not leave it behind.
+              try {
+                fm.delete(tempPath)
+              } catch {
+                case NonFatal(e) =>
+                  logWarning(log"Error deleting temp file ${MDC(TEMP_PATH, tempPath)}", e)
+              }
+              throw fe
+            }
         }
 
         // Optionally, check if the renamed file exists
@@ -198,6 +207,33 @@ object CheckpointFileManager extends Logging {
     }
   }
 
+  /**
+   * Like `fm.createAtomic(path, overwriteIfPossible = false)`, but if `path` already exists when
+   * the returned stream is closed, the new content is discarded, the existing file is kept and
+   * no exception is thrown.
+   *
+   * Unlike an overwrite, this never deletes an existing file. File systems whose overwrite
+   * rename is not atomic implement it as a delete followed by a rename, so a writer that dies
+   * between the two would remove a file that was already in place.
+   */
+  def createAtomicIfAbsent(
+      fm: CheckpointFileManager,
+      path: Path): CancellableFSDataOutputStream = {
+    val underlying = fm.createAtomic(path, overwriteIfPossible = false)
+    new CancellableFSDataOutputStream(underlying) {
+      override def cancel(): Unit = underlying.cancel()
+
+      override def close(): Unit = {
+        try {
+          underlying.close()
+        } catch {
+          case _: FileAlreadyExistsException =>
+            logWarning(log"Kept the existing file ${MDC(PATH, path)} and discarded the new " +
+              log"content, as the file was already written by another writer")
+        }
+      }
+    }
+  }
 
   /** Create an instance of [[CheckpointFileManager]] based on the path and configuration. */
   def create(path: Path, hadoopConf: Configuration): CheckpointFileManager = {
