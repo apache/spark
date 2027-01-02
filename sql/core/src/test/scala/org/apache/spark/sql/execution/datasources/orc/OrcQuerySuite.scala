@@ -1490,6 +1490,18 @@ abstract class OrcQuerySuite extends OrcQueryTest with SharedSparkSession {
       checkAnswer(result, df)
     }
   }
+
+  test("SPARK-63290: filter on a column whose name consists only of digits") {
+    withSQLConf(SQLConf.ORC_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+      withTempPath { dir =>
+        val path = dir.getCanonicalPath
+        // ORC takes the name `2` as the column id 2, which is the column `1`.
+        val df = Seq(("a", 10, 200), ("b", 20, 300)).toDF("shop", "1", "2")
+        df.write.orc(path)
+        checkAnswer(spark.read.orc(path).where("`2` > 100"), df)
+      }
+    }
+  }
 }
 
 class OrcV1QuerySuite extends OrcQuerySuite {

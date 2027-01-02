@@ -48,7 +48,8 @@ trait OrcFiltersBase {
    * of the names contains `dots`, it is quoted to avoid confusion. See
    * `org.apache.spark.sql.connector.catalog.quoted` for implementation details.
    *
-   * BinaryType, UserDefinedType, ArrayType and MapType are ignored.
+   * BinaryType, UserDefinedType, ArrayType and MapType are ignored. Top-level columns whose name
+   * consists only of digits are ignored too, because ORC takes such a name as a column id.
    */
   protected[sql] def getSearchableTypeMap(
       schema: StructType,
@@ -63,6 +64,7 @@ trait OrcFiltersBase {
           case StructLike(nested) =>
             getPrimitiveFields(nested.toImmutableArraySeq, parentFieldNames :+ f.name)
           case BinaryType => None
+          case _ if parentFieldNames.isEmpty && f.name.matches("[0-9]+") => None
           case _: AtomicType =>
             val fieldName = (parentFieldNames :+ f.name).quoted
             val orcField = OrcPrimitiveField(fieldName, f.dataType)
