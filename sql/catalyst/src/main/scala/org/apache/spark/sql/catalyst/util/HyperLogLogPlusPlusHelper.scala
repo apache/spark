@@ -130,21 +130,29 @@ class HyperLogLogPlusPlusHelper(relativeSD: Double) extends Serializable {
    * maximum number of leading zeros for each register.
    */
   def merge(buffer1: InternalRow, buffer2: InternalRow, offset1: Int, offset2: Int): Unit = {
-    var idx = 0
     var wordOffset = 0
     while (wordOffset < numWords) {
-      val word1 = buffer1.getLong(offset1 + wordOffset)
+      // Most words in a small group's sketch are empty. An empty source cannot increase any
+      // register, and Spark initializes the unused destination bits to zero.
       val word2 = buffer2.getLong(offset2 + wordOffset)
-      var word = 0L
-      var i = 0
-      var mask = REGISTER_WORD_MASK
-      while (idx < m && i < REGISTERS_PER_WORD) {
-        word |= Math.max(word1 & mask, word2 & mask)
-        mask <<= REGISTER_SIZE
-        i += 1
-        idx += 1
+      if (word2 != 0L) {
+        val word1 = buffer1.getLong(offset1 + wordOffset)
+        val end = math.min(REGISTERS_PER_WORD, m - wordOffset * REGISTERS_PER_WORD)
+        if (word1 == 0L) {
+          // Copy only the registers in use, including a partially filled last word.
+          buffer1.setLong(offset1 + wordOffset, word2 & ((1L << (REGISTER_SIZE * end)) - 1L))
+        } else {
+          var word = 0L
+          var mask = REGISTER_WORD_MASK
+          var i = 0
+          while (i < end) {
+            word |= Math.max(word1 & mask, word2 & mask)
+            mask <<= REGISTER_SIZE
+            i += 1
+          }
+          buffer1.setLong(offset1 + wordOffset, word)
+        }
       }
-      buffer1.setLong(offset1 + wordOffset, word)
       wordOffset += 1
     }
   }
