@@ -907,7 +907,7 @@ class Index(IndexOpsMixin):
         if not is_hashable(name):
             raise TypeError("Series.name must be a hashable type")
         scol = self.spark.column
-        field = self._internal.data_fields[0]
+        field = self._internal.data_fields[0].without_object_cast()
         if name is not None:
             scol = scol.alias(name_like_string(name))
             field = field.copy(name=name_like_string(name))
