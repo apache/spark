@@ -1551,7 +1551,10 @@ class SparkConnectClientTestCase(unittest.TestCase):
 
             def fake_call(req, metadata=None, timeout="unset"):
                 captured["timeout"] = timeout
-                return proto.ExecutePlanResponse()
+                return proto.ExecutePlanResponse(
+                    session_id=client._session_id,
+                    operation_id=req.operation_id,
+                )
 
             client._channel = MagicMock()
             client._channel.unary_unary.return_value = fake_call
@@ -1567,6 +1570,128 @@ class SparkConnectClientTestCase(unittest.TestCase):
         rel, captured = make_relation(RpcDeadlines.disabled())
         rel.__del__()
         self.assertIsNone(captured["timeout"])
+
+    def test_ml_cache_cleanup_uses_release_ml_cache_deadline(self):
+        """Best-effort ML cache release commands must use their dedicated deadline."""
+        from unittest.mock import MagicMock
+
+        def make_client(deadlines):
+            client = SparkConnectClient(
+                "sc://foo/",
+                rpc_deadlines=deadlines,
+                retry_policy=dict(max_retries=0),
+            )
+            captured = []
+
+            def fake_call(req, metadata=None, timeout="unset"):
+                command = req.plan.command.ml_command
+                call = {
+                    "delete": command.HasField("delete"),
+                    "clean_cache": command.HasField("clean_cache"),
+                    "timeout": timeout,
+                }
+                captured.append(call)
+                response = proto.ExecutePlanResponse(
+                    session_id=client._session_id,
+                    operation_id=req.operation_id,
+                )
+                if command.HasField("delete"):
+                    response.ml_command_result.operator_info.obj_ref.id = "model-id"
+
+                return response
+
+            # Mock the unary transport to capture the cleanup request and its deadline.
+            client._channel = MagicMock()
+            client._channel.unary_unary.return_value = fake_call
+            return client, captured
+
+        client, captured = make_client(RpcDeadlines(release_ml_cache=44.0))
+        self.assertEqual(client._delete_ml_cache(["model-id"]), ["model-id"])
+        cleanup_command = proto.Command()
+        cleanup_command.ml_command.clean_cache.SetInParent()
+        # This module stubs _cleanup_ml_cache to prevent live RPCs at interpreter exit.
+        client._execute_ml_cache_command(cleanup_command)
+        self.assertEqual(
+            captured,
+            [
+                {
+                    "delete": True,
+                    "clean_cache": False,
+                    "timeout": 44.0,
+                },
+                {
+                    "delete": False,
+                    "clean_cache": True,
+                    "timeout": 44.0,
+                },
+            ],
+        )
+        client.close()
+
+        client, captured = make_client(RpcDeadlines.disabled())
+        client._execute_ml_cache_command(cleanup_command)
+        self.assertIsNone(captured[0]["timeout"])
+        self.assertEqual(len(captured), 1)
+        client.close()
+
+        # Cleanup is best effort, so transient failures are not retried.
+        client = SparkConnectClient("sc://foo/")
+        client._channel = MagicMock()
+        call = client._channel.unary_unary.return_value
+        call.side_effect = TestException("unavailable", grpc.StatusCode.UNAVAILABLE)
+        self.assertEqual(client._delete_ml_cache(["model-id"]), [])
+        call.assert_called_once()
+        client.close()
+
+    def test_ml_cache_release_does_not_retry_or_reattach(self):
+        for release in ("ml_delete", "ml_cleanup"):
+            for code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                with self.subTest(release=release, code=code):
+                    client = SparkConnectClient(
+                        "sc://foo/",
+                        retry_policy=dict(max_retries=1, initial_backoff=0, jitter=0),
+                    )
+                    # Fail only the transport to exercise cleanup's retry and reattach behavior.
+                    client._stub = mock.MagicMock()
+                    client._channel = mock.MagicMock()
+                    call = client._channel.unary_unary.return_value
+                    call.side_effect = TestException("cleanup failed", code)
+                    try:
+                        if release == "ml_delete":
+                            self.assertEqual(client._delete_ml_cache(["model-id"]), [])
+                        else:
+                            command = proto.Command()
+                            command.ml_command.clean_cache.SetInParent()
+                            with self.assertRaises(TestException):
+                                client._execute_ml_cache_command(command)
+                        call.assert_called_once()
+                        client._stub.ExecutePlan.assert_not_called()
+                        client._stub.Config.assert_not_called()
+                        client._stub.ReattachExecute.assert_not_called()
+                        request = call.call_args.args[0]
+                        self.assertFalse(
+                            any(opt.HasField("reattach_options") for opt in request.request_options)
+                        )
+                    finally:
+                        client.close()
+
+    def test_ml_cache_release_ignores_missing_result(self):
+        for missing_response in (False, True):
+            with self.subTest(missing_response=missing_response):
+                client = SparkConnectClient("sc://foo/")
+                # A best-effort release does not require a response or deleted-object IDs.
+                client._channel = mock.MagicMock()
+                call = client._channel.unary_unary.return_value
+                call.return_value = (
+                    None
+                    if missing_response
+                    else proto.ExecutePlanResponse(session_id=client._session_id)
+                )
+                try:
+                    self.assertEqual(client._delete_ml_cache(["model-id"]), [])
+                    call.assert_called_once()
+                finally:
+                    client.close()
 
 
 @unittest.skipIf(not should_test_connect, connect_requirement_message)
