@@ -5514,4 +5514,21 @@ class SubquerySuite extends SharedSparkSession
       checkAnswer(sql(query), spark.range(0, 400).selectExpr("id as a").collect().toSeq)
     }
   }
+
+  test("SPARK-60156: domain join keeps outer aggregates that change how others are computed") {
+    withTempView("t") {
+      Seq((1, "a", 1.0), (1, "b", 1e16), (1, "a", 1.0), (1, "b", -1e16))
+        .toDF("k", "c", "x")
+        .repartition(1)
+        .createOrReplaceTempView("t")
+      val outer = "SELECT k, count(DISTINCT c) AS n, sum(x) AS s FROM t GROUP BY k"
+      val counts = sql(
+        s"""SELECT k, n, s, (SELECT count(*) FROM t WHERE t.x < g.s) AS m,
+           |  EXISTS (SELECT 1 FROM t WHERE t.x < g.s) AS e
+           |FROM ($outer) g""".stripMargin)
+      checkAnswer(
+        counts.select("m", "e"),
+        Row(3L, true))
+    }
+  }
 }
