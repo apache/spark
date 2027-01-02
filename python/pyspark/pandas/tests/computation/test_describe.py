@@ -152,6 +152,31 @@ class FrameDescribeMixin:
             pandas_result.loc[["count", "mean", "min", "max"]],
         )
 
+        # Numeric & timestamp columns with a non-whole mean and
+        # percentiles given out of order (SPARK-63410)
+        psdf = ps.DataFrame(
+            {
+                "A": [1, 2, 3, 100],
+                "B": [
+                    pd.Timestamp("2021-11-20"),
+                    pd.Timestamp("2023-06-02"),
+                    pd.Timestamp("2026-07-11"),
+                    pd.Timestamp("2026-07-11"),
+                ],
+            }
+        )
+        result = psdf.describe(percentiles=[0.9, 0.5])
+        self.assert_eq(result.loc["mean", "A"], 26.5)
+        self.assert_eq(result.loc["50%", "A"], 2)
+        self.assert_eq(result.loc["90%", "A"], 100)
+        pdf = psdf._to_pandas()
+        pandas_result = pdf.describe()
+        pandas_result.B = pandas_result.B.astype(str)
+        self.assert_eq(
+            result.loc[["count", "mean", "min", "max"]],
+            pandas_result.loc[["count", "mean", "min", "max"]],
+        )
+
         msg = r"Percentiles should all be in the interval \[0, 1\]"
         with self.assertRaisesRegex(ValueError, msg):
             psdf.describe(percentiles=[1.1])
