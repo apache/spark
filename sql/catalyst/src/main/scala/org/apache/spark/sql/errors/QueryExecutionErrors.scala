@@ -2416,6 +2416,12 @@ private[sql] object QueryExecutionErrors extends QueryErrorsBase with ExecutionE
         "operation" -> operation))
   }
 
+  def realTimeSourceUnconsumedRowsError(partitionIndex: Int): SparkException = {
+    SparkException.internalError(
+      s"Cannot complete real-time source partition $partitionIndex because its consumer left a " +
+        "source row unread. The completed source offset will not be reported.")
+  }
+
   def pythonStreamingDataSourceRuntimeError(
       action: String,
       message: String): SparkException = {

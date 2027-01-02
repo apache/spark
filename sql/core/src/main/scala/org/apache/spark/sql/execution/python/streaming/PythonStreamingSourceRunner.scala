@@ -43,8 +43,7 @@ import org.apache.spark.sql.util.ArrowUtils
 import org.apache.spark.sql.vectorized.{ArrowColumnVector, ColumnarBatch, ColumnVector}
 
 object PythonStreamingSourceRunner {
-  // When the python process for python_streaming_source_runner receives one of the
-  // integers below, it will invoke the corresponding function of StreamReader instance.
+  // Worker command IDs.
   val INITIAL_OFFSET_FUNC_ID = 884
   val LATEST_OFFSET_FUNC_ID = 885
   val PARTITIONS_FUNC_ID = 886
@@ -54,6 +53,67 @@ object PythonStreamingSourceRunner {
   val LATEST_OFFSET_ADMISSION_CONTROL_FUNC_ID = 890
   val GET_DEFAULT_READ_LIMIT_FUNC_ID = 891
   val REPORT_LATEST_OFFSET_FUNC_ID = 892
+  val MERGE_OFFSETS_FUNC_ID = 893
+  val PREPARE_FOR_REAL_TIME_MODE_FUNC_ID = 894
+  val POLL_FUNC_ID = 895
+  val STOP_FUNC_ID = 896
+  val PLAN_REAL_TIME_PARTITIONS_FUNC_ID = 897
+  val INITIALIZE_REAL_TIME_PARTITION_FUNC_ID = 898
+
+  // Real-time response frames.
+  val POLL_RESULT = 0
+  val POLL_DATA = 1
+  val POLL_DATA_END = 2
+
+  // Poll window completion status.
+  val POLL_COMPLETED = 0
+  val POLL_SKIPPED = 1
+  val WORKER_ROLE_ENV_VAR = "SPARK_PYTHON_STREAMING_SOURCE_ROLE"
+  val WORKER_STOP_TIMEOUT_MS = 10000L
+
+  private[streaming] def readStatus(in: DataInputStream, action: String): Int = {
+    val status = in.readInt()
+    if (status == SpecialLengths.PYTHON_EXCEPTION_THROWN) {
+      throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+        action, PythonWorkerUtils.readUTF(in))
+    }
+    status
+  }
+
+  private[streaming] def readExpectedStatus(
+      in: DataInputStream,
+      action: String,
+      expected: Int): Unit = {
+    val status = readStatus(in, action)
+    if (status != expected) {
+      throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+        action, s"Expected status $expected, got $status")
+    }
+  }
+
+  private[streaming] def readNonnegativeCount(
+      in: DataInputStream,
+      action: String,
+      name: String): Int = {
+    val count = readStatus(in, action)
+    if (count < 0) {
+      throw QueryExecutionErrors.pythonStreamingDataSourceRuntimeError(
+        action, s"Expected nonnegative $name (>= 0), got $count")
+    }
+    count
+  }
+
+  private[streaming] def readRealTimePreparation(in: DataInputStream): Unit = {
+    readExpectedStatus(in, "prepare real-time mode", 0)
+  }
+
+  private[streaming] def readRealTimePartitions(in: DataInputStream): Array[Array[Byte]] = {
+    val count = readNonnegativeCount(in, "plan real-time partitions", "partition count")
+    Array.fill(count) {
+      PythonWorkerUtils.readBytes(in)
+    }
+  }
+
   // Status code for JVM to decide how to receive prefetched record batches
   // for simple stream reader.
   val PREFETCHED_RECORDS_NOT_FOUND = 0
@@ -61,7 +121,10 @@ object PythonStreamingSourceRunner {
   val EMPTY_PYARROW_RECORD_BATCHES = 2
   val READ_ALL_AVAILABLE_JSON = """{"_type": "ReadAllAvailable"}"""
 
-  case class SupportedFeatures(admissionControl: Boolean, triggerAvailableNow: Boolean)
+  case class SupportedFeatures(
+      admissionControl: Boolean,
+      triggerAvailableNow: Boolean,
+      realTimeMode: Boolean)
 }
 
 /**
@@ -108,6 +171,7 @@ class PythonStreamingSourceRunner(
     envVars.put("SPARK_AUTH_SOCKET_TIMEOUT", authSocketTimeout.toString)
     envVars.put("SPARK_BUFFER_SIZE", bufferSize.toString)
     envVars.put("SPARK_PYTHON_RUNTIME", "PYTHON_WORKER")
+    envVars.put(WORKER_ROLE_ENV_VAR, "driver")
     // The stream thread creates the source under the artifact state of the stream's session, so
     // that this worker sees the files of that session, as its executor-side readers do.
     val jobArtifactUUID =
@@ -168,7 +232,32 @@ class PythonStreamingSourceRunner(
     val admissionControl = (featureBits & (1 << 0)) == 1
     val availableNow = (featureBits & (1 << 1)) == (1 << 1)
 
-    SupportedFeatures(admissionControl, availableNow)
+    val realTimeMode = (featureBits & (1 << 2)) != 0
+    SupportedFeatures(admissionControl, availableNow, realTimeMode)
+  }
+
+  private var realTimeMode = false
+  def isRealTimeMode: Boolean = realTimeMode
+
+  def prepareForRealTimeMode(): Unit = {
+    dataOut.writeInt(PREPARE_FOR_REAL_TIME_MODE_FUNC_ID)
+    dataOut.flush()
+    readRealTimePreparation(dataIn)
+    realTimeMode = true
+  }
+
+  def planRealTimePartitions(start: String): Array[Array[Byte]] = {
+    dataOut.writeInt(PLAN_REAL_TIME_PARTITIONS_FUNC_ID)
+    PythonWorkerUtils.writeUTF(start, dataOut)
+    dataOut.flush()
+    readRealTimePartitions(dataIn)
+  }
+
+  def mergeOffsets(offsets: Array[String]): String = {
+    dataOut.writeInt(MERGE_OFFSETS_FUNC_ID)
+    PythonWorkerUtils.writeUTF(offsets.mkString("[", ",", "]"), dataOut)
+    dataOut.flush()
+    PythonWorkerUtils.readUTF(readStatus(dataIn, "merge offsets"), dataIn)
   }
 
   def getDefaultReadLimit(): String = {

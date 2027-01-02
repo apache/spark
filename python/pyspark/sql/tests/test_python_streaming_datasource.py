@@ -35,6 +35,7 @@ from pyspark.sql.streaming.datasource import (
     ReadAllAvailable,
     ReadLimit,
     ReadMaxRows,
+    SupportsRealTimeMode,
     SupportsTriggerAvailableNow,
 )
 from pyspark.sql.types import Row
@@ -997,7 +998,171 @@ class BasePythonStreamingDataSourceTestsMixin:
 
 
 class PythonStreamingDataSourceTests(BasePythonStreamingDataSourceTestsMixin, ReusedSQLTestCase):
-    pass
+    def test_real_time_python_source_writes_finite_rows(self):
+        import shutil
+        from builtins import BaseExceptionGroup
+
+        from pyspark import RDD
+
+        class FiniteReader(DataSourceStreamReader, SupportsRealTimeMode):
+            def initialOffset(self):
+                return {"0": 0}
+
+            def planInputPartitions(self, start):
+                return [InputPartition(start["0"])]
+
+            def open(self, partition):
+                self.offset = partition.value
+
+            def poll(self, timeout):
+                if self.offset < 3:
+                    rows = [(i,) for i in range(self.offset + 1, 4)]
+                    self.offset = 3
+                    return iter(rows), self.offset
+                time.sleep(min(timeout, 0.01))
+                return iter([]), self.offset
+
+        class FiniteSource(DataSource):
+            @classmethod
+            def name(cls):
+                return "test_finite_real_time_source"
+
+            def schema(self):
+                return "id INT"
+
+            def streamReader(self, schema):
+                return FiniteReader()
+
+        # Constructing a session rebinds RDD.toDF even though its SparkContext is shared.
+        original_to_df = RDD.toDF
+        try:
+            session = self.spark.newSession()
+        finally:
+            RDD.toDF = original_to_df
+        session.dataSource.register(FiniteSource)
+        conf = {
+            "spark.sql.streaming.realTimeMode.allowlistCheck": "true",
+            "spark.sql.streaming.realTimeMode.minBatchDuration": "1000ms",
+            "spark.sql.streaming.pythonSource.realTimeMode.maxBatchDelay": "0ms",
+            "spark.sql.streaming.realTimeMode.asyncProgressTrackingByDefault.enabled": "false",
+            "spark.sql.streaming.stopTimeout": "10s",
+            "spark.sql.streaming.offsetLog.formatVersion": "1",
+        }
+        for key, value in conf.items():
+            session.conf.set(key, value)
+        directory = tempfile.mkdtemp(prefix="python-rtm-query-")
+        query = None
+        start_attempted = False
+        primary_error = None
+        try:
+            output = os.path.join(directory, "rows.jsonl")
+            checkpoint = os.path.join(directory, "checkpoint")
+            with open(output, "w"):
+                pass
+
+            def write_row(row):
+                with open(output, "a") as stream:
+                    stream.write(json.dumps({"id": row.id}) + "\n")
+
+            logs = session._jvm.org.apache.spark.sql.execution.streaming.checkpointing
+            commits = logs.CommitLog(session._jsparkSession, checkpoint + "/commits", True)
+            offsets = logs.OffsetSeqLog(session._jsparkSession, checkpoint + "/offsets", True)
+            writer = (
+                session.readStream.format(FiniteSource.name())
+                .load()
+                .writeStream.outputMode("update")
+                .foreach(write_row)
+                .option("checkpointLocation", checkpoint)
+                .option("asyncProgressTrackingEnabled", "false")
+                .trigger(realTime="1 second")
+            )
+            start_attempted = True
+            query = writer.start()
+
+            def check_committed_rows():
+                error = query.exception()
+                if error is not None:
+                    raise error
+                with open(output) as stream:
+                    complete_lines = stream.read().split("\n")[:-1]
+                ids = sorted(json.loads(line)["id"] for line in complete_lines)
+                self.assertEqual(ids, [1, 2, 3])
+                progress = query.lastProgress
+                self.assertIsNotNone(progress)
+                self.assertEqual(len(progress["sources"]), 1)
+                self.assertEqual(json.loads(progress["sources"][0]["endOffset"]), {"0": 3})
+                batch_id = progress["batchId"]
+                self.assertTrue(commits.get(batch_id).isDefined(), progress)
+                batch_offsets = offsets.get(batch_id)
+                self.assertTrue(batch_offsets.isDefined(), progress)
+                source_offsets = batch_offsets.get().offsets()
+                self.assertEqual(source_offsets.size(), 1)
+                self.assertTrue(source_offsets.apply(0).isDefined())
+                self.assertEqual(json.loads(source_offsets.apply(0).get().json()), {"0": 3})
+
+            eventually(timeout=60, catch_assertions=True)(check_committed_rows)()
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            cleanup_errors = []
+            inactive = not start_attempted
+            removed = not start_attempted
+            tasks_drained = False
+            if query is not None:
+                try:
+                    query.stop()
+                except BaseException as error:
+                    cleanup_errors.append(error)
+                try:
+                    self.assertFalse(query.isActive)
+                    inactive = True
+                except BaseException as error:
+                    cleanup_errors.append(error)
+                try:
+                    self.assertNotIn(query.id, [active.id for active in session.streams.active])
+                    removed = True
+                except BaseException as error:
+                    cleanup_errors.append(error)
+
+            # Even a stop timeout must not skip waiting for executor-side cancellation.
+            try:
+
+                def check_tasks_finished():
+                    executors = session.sparkContext.statusTracker().getExecutorInfos()
+                    self.assertEqual(sum(info.numRunningTasks for info in executors), 0)
+
+                eventually(timeout=60, catch_assertions=True)(check_tasks_finished)()
+                tasks_drained = True
+            except BaseException as error:
+                cleanup_errors.append(error)
+
+            if inactive and removed and tasks_drained:
+                try:
+                    if primary_error is None and query is not None:
+                        self.assertIsNone(query.exception())
+                        with open(output) as stream:
+                            ids = sorted(json.loads(line)["id"] for line in stream)
+                        self.assertEqual(ids, [1, 2, 3])
+                except BaseException as error:
+                    cleanup_errors.append(error)
+                finally:
+                    try:
+                        shutil.rmtree(directory)
+                    except BaseException as error:
+                        cleanup_errors.append(error)
+            else:
+                cleanup_errors.append(
+                    AssertionError(
+                        f"Retained RTM output and checkpoint at {directory}: "
+                        f"inactive={inactive}, removed={removed}, tasks_drained={tasks_drained}"
+                    )
+                )
+            if cleanup_errors:
+                cleanup_failure = BaseExceptionGroup("RTM query cleanup failed", cleanup_errors)
+                if primary_error is not None:
+                    raise primary_error from cleanup_failure
+                raise cleanup_failure
 
 
 if __name__ == "__main__":

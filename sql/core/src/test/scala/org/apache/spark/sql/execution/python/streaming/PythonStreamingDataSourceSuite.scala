@@ -1186,6 +1186,49 @@ class PythonStreamingDataSourceSuite extends PythonDataSourceSuiteBase {
     assert(err.getMessage.contains("error reading data"))
   }
 
+  test("Stream reader without read() fails the micro-batch task") {
+    assume(shouldTestPandasUDFs)
+    val dataSourceScript =
+      s"""
+         |from pyspark.sql.datasource import DataSource, DataSourceStreamReader, InputPartition
+         |
+         |class NoReadStreamReader(DataSourceStreamReader):
+         |    def initialOffset(self):
+         |        return {"offset": 0}
+         |    def latestOffset(self):
+         |        return {"offset": 2}
+         |    def partitions(self, start: dict, end: dict):
+         |        return [InputPartition(0)]
+         |
+         |class $dataSourceName(DataSource):
+         |    def schema(self) -> str:
+         |        return "id INT"
+         |
+         |    def streamReader(self, schema):
+         |        return NoReadStreamReader()
+         |""".stripMargin
+    val dataSource = createUserDefinedPythonDataSource(dataSourceName, dataSourceScript)
+    spark.dataSource.registerPython(dataSourceName, dataSource)
+    val df = spark.readStream.format(dataSourceName).load()
+
+    val err = intercept[StreamingQueryException] {
+      val q = df.writeStream
+        .foreachBatch((df: DataFrame, _: Long) => {
+          df.count()
+          ()
+        })
+        .start()
+      q.awaitTermination()
+    }
+    val chain = Iterator.iterate[Throwable](err)(_.getCause).takeWhile(_ != null).toSeq
+    val messages = chain.map(e => String.valueOf(e.getMessage)).mkString("\n")
+    // The executor's Python read function fails, not the driver's stream reader.
+    assert(chain.exists(e => e.isInstanceOf[org.apache.spark.api.python.PythonException] &&
+      e.getMessage.contains("data_source_read_func")), messages)
+    assert(messages.contains("[NOT_IMPLEMENTED] read is not implemented."), messages)
+    assert(!messages.contains("Can't instantiate abstract class"), messages)
+  }
+
   test("Method not implemented in stream reader") {
     assume(shouldTestPandasUDFs)
     val dataSourceScript =

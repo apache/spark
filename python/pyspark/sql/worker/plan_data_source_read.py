@@ -183,6 +183,7 @@ def records_to_arrow_batches(
     max_arrow_batch_size: int,
     return_type: StructType,
     data_source: DataSource,
+    method: str = "read",
 ) -> Iterable[pa.RecordBatch]:
     """
     First check if the iterator yields PyArrow's `pyarrow.RecordBatch`, if so, yield
@@ -191,7 +192,7 @@ def records_to_arrow_batches(
     and append it to the records batch.
     """
 
-    converter = RowsToArrowConverter(return_type, data_source.name)
+    converter = RowsToArrowConverter(return_type, data_source.name, method=method)
 
     try:
         first_element = next(output_iter)

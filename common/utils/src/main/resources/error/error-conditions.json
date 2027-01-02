@@ -9677,6 +9677,11 @@
           "The output mode <outputMode> is not supported. To work around this limitation, set the output mode to Update. In the future, <outputMode> may be supported."
         ]
       },
+      "READ_LIMIT_NOT_SUPPORTED" : {
+        "message" : [
+          "Data source <sourceName> specifies a per-batch read limit that is not supported for Python data sources in real-time mode."
+        ]
+      },
       "SINK_NOT_SUPPORTED" : {
         "message" : [
           "The <className> sink is currently not supported. See the Real-Time Mode User Guide for a list of supported sinks."

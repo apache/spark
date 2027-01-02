@@ -25,11 +25,12 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, SortOrder}
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory, Scan}
-import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, SupportsRealTimeMode, SupportsRealTimeRead}
+import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset, PartitionOffset, SupportsRealTimeMode, SupportsRealTimeRead}
 import org.apache.spark.sql.connector.read.streaming.SupportsRealTimeRead.RecordStatus
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.LeafExecNode
 import org.apache.spark.sql.internal.connector.PartitionOffsetWithIndex
-import org.apache.spark.util.{Clock, CollectionAccumulator, SystemClock}
+import org.apache.spark.util.{Clock, CollectionAccumulator, SystemClock, TaskCompletionListener, Utils}
 import org.apache.spark.util.ArrayImplicits._
 
 /* The singleton object to control the time in testing */
@@ -48,6 +49,115 @@ object LowLatencyClock {
 
   def setClock(inputClock: Clock): Unit = {
     clock = inputClock
+  }
+}
+
+/** A finite source response has one resume position after all of its rows are consumed. */
+private[sql] trait SupportsRealTimeBatchRead extends PartitionReader[InternalRow] {
+  def partitionIndex: Int
+  def readNext(deadlineMs: Long): Boolean
+  def hasPendingRecords: Boolean
+  def stopPolling(): Unit
+  def completedOffset: Option[PartitionOffset]
+  private[sql] def onBatchReadCompletion(successful: Boolean): Unit = {}
+}
+
+private[sql] class RealTimeBatchReaderWrap(
+    reader: SupportsRealTimeBatchRead,
+    deadlineMs: Long,
+    offsets: CollectionAccumulator[PartitionOffsetWithIndex]) extends PartitionReader[InternalRow] {
+  private var finished = false
+  private var preparedRow = false
+  private var firstFailure: Option[Throwable] = None
+  private var closed = false
+
+  TaskContext.get().addTaskPreCompletionListener(new TaskCompletionListener {
+    override def onTaskCompletion(context: TaskContext): Unit = {
+      if (!context.isInterrupted() && !context.isFailed()) finish()
+    }
+  })
+
+  private def retainingFailure[T](body: => T): T = {
+    firstFailure.foreach(throw _)
+    try body catch {
+      case error: Throwable =>
+        reader.onBatchReadCompletion(successful = false)
+        if (firstFailure.isEmpty) firstFailure = Some(error)
+        throw error
+    }
+  }
+
+  // Successful cleanup may complete a trailer but must not discard an unread row. Rows are
+  // forwarded at get(), not at sink acknowledgement. An unread row prevents offset reporting.
+  private def finish(): Unit = retainingFailure {
+    val context = TaskContext.get()
+    def successful: Boolean = !context.isInterrupted() && !context.isFailed()
+    if (!finished && successful) {
+      reader.stopPolling()
+      if (successful && preparedRow) {
+        throw QueryExecutionErrors.realTimeSourceUnconsumedRowsError(reader.partitionIndex)
+      }
+      while (successful && reader.hasPendingRecords) {
+        val unread = reader.readNext(0L)
+        if (successful && unread) {
+          throw QueryExecutionErrors.realTimeSourceUnconsumedRowsError(reader.partitionIndex)
+        }
+      }
+      if (successful) {
+        val completed = reader.completedOffset
+        if (successful) {
+          completed.foreach { offset =>
+            offsets.add(PartitionOffsetWithIndex(reader.partitionIndex, offset))
+          }
+          finished = true
+          reader.onBatchReadCompletion(successful = true)
+        }
+      }
+    }
+  }
+
+  override def next(): Boolean = retainingFailure {
+    if (preparedRow) {
+      throw QueryExecutionErrors.realTimeSourceUnconsumedRowsError(reader.partitionIndex)
+    }
+    if (finished) {
+      false
+    } else {
+      var available = false
+      while (!available &&
+          (reader.hasPendingRecords || LowLatencyClock.getTimeMillis() < deadlineMs)) {
+        available = reader.readNext(deadlineMs)
+      }
+      if (available) preparedRow = true else finish()
+      available
+    }
+  }
+
+  override def get(): InternalRow = retainingFailure {
+    val row = reader.get()
+    preparedRow = false
+    row
+  }
+
+  override def close(): Unit = Utils.tryWithSafeFinally {
+    firstFailure.foreach(throw _)
+    val context = TaskContext.get()
+    if (!context.isInterrupted() && !context.isFailed()) finish()
+  } {
+    if (!closed) {
+      closed = true
+      val context = TaskContext.get()
+      if (!finished || preparedRow || firstFailure.nonEmpty ||
+          context.isInterrupted() || context.isFailed()) {
+        reader.onBatchReadCompletion(successful = false)
+      }
+      try reader.close() catch {
+        case error: Throwable =>
+          reader.onBatchReadCompletion(successful = false)
+          if (firstFailure.isEmpty) firstFailure = Some(error)
+          throw error
+      }
+    }
   }
 }
 
@@ -90,7 +200,9 @@ case class LowLatencyReaderWrap(
 }
 
 /**
- * Wrapper factory that creates LowLatencyReaderWrap from reader as SupportsRealTimeRead
+ * Wrapper factory that creates RealTimeBatchReaderWrap for a reader that implements
+ * SupportsRealTimeBatchRead, and LowLatencyReaderWrap for a reader that implements
+ * SupportsRealTimeRead.
  */
 case class LowLatencyReaderFactoryWrap(
     partitionReaderFactory: PartitionReaderFactory,
@@ -100,6 +212,11 @@ case class LowLatencyReaderFactoryWrap(
     with Logging {
   override def createReader(partition: InputPartition): PartitionReader[InternalRow] = {
     val rowReader = partitionReaderFactory.createReader(partition)
+    rowReader match {
+      case batch: SupportsRealTimeBatchRead =>
+        return new RealTimeBatchReaderWrap(batch, lowLatencyEndTime, endOffsets)
+      case _ =>
+    }
     assert(rowReader.isInstanceOf[SupportsRealTimeRead[InternalRow]])
     logInfo(
       log"Creating low latency PartitionReader, stopping at " +
