@@ -24,6 +24,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.catalyst.optimizer.ConstantFolding
 import org.apache.spark.sql.catalyst.util.V2ExpressionBuilder
+import org.apache.spark.sql.connector.catalog.functions.YearsFunction
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, FieldReference, GeneralScalarExpression, LiteralValue, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.filter.{AlwaysFalse, AlwaysTrue, And => V2And, Not => V2Not, Or => V2Or, Predicate}
 import org.apache.spark.sql.internal.SQLConf
@@ -1052,6 +1053,41 @@ class DataSourceV2StrategySuite extends SharedSparkSession {
       // this test instead of failing it, as the recursion is in tail position.
       assert(new V2ExpressionBuilder(folded, isPredicate = true).build().isEmpty)
     }
+  }
+
+  test("SPARK-62922: NULL comparison over a data source function becomes ALWAYS_FALSE") {
+    val years = ApplyFunctionExpression(YearsFunction, Seq($"cts".timestamp))
+    val nullInt = Literal(null, IntegerType)
+    Seq(
+      GreaterThan(years, nullInt),
+      GreaterThan(Add(years, nullInt), Literal(5)),
+      EqualTo(Cast(Add(years, nullInt), StringType), Literal("113"))).foreach { filter =>
+      assert(DataSourceV2Strategy.translateScalarSubqueryFilterV2(filter)
+        .contains(new AlwaysFalse()), filter)
+    }
+  }
+
+  test("SPARK-62922: NULL comparisons keep the rows of the original filter") {
+    val nullInt = Literal(null, IntegerType)
+    val nullCmp = EqualTo($"cint".int, nullInt)
+    val three = EqualTo($"cint".int, Literal(3))
+    def rewrite(e: Expression): Option[Predicate] =
+      DataSourceV2Strategy.translateScalarSubqueryFilterV2(e)
+    def translate(e: Expression): Option[Predicate] =
+      DataSourceV2Strategy.translateFilterV2(e)
+    // a NULL under a NULL-tolerant expression does not make the predicate NULL
+    Seq(
+      EqualNullSafe($"cint".int, nullInt),
+      IsNull(nullCmp),
+      GreaterThan(Coalesce(Seq($"cint".int, nullInt)), Literal(5)),
+      In($"cint".int, Seq(nullInt, Literal(3)))).foreach { e =>
+      assert(rewrite(e) == translate(e), e)
+    }
+    // the constants are folded out of AND, OR and NOT
+    assert(rewrite(Or(And(nullCmp, three), three)) == translate(three))
+    assert(rewrite(Not(And(nullCmp, three))) == translate(Not(three)))
+    assert(rewrite(Not(Or(nullCmp, three))).contains(new AlwaysFalse()))
+    assert(rewrite(Not(Not(nullCmp))).contains(new AlwaysFalse()))
   }
 
   /**
