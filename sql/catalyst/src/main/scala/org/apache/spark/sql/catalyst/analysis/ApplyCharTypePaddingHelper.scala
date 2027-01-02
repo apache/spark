@@ -28,16 +28,21 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   ExprId,
   ExprUtils,
+  GreaterThan,
+  Greatest,
   GroupedRowField,
+  If,
   In,
   InSet,
   InSubquery,
+  Length,
   ListQuery,
   Literal,
   NamedExpression,
   Or,
   OuterReference,
-  ScalarSubquery
+  ScalarSubquery,
+  TryEval
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationDef,
@@ -54,7 +59,14 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   WithCTE
 }
-import org.apache.spark.sql.catalyst.trees.TreePattern.{BINARY_COMPARISON, IN, IN_SUBQUERY, INSET}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{
+  BINARY_COMPARISON,
+  CURRENT_LIKE,
+  IN,
+  IN_SUBQUERY,
+  INSET,
+  PLAN_EXPRESSION
+}
 import org.apache.spark.sql.catalyst.util.{CharVarcharReadMode, CharVarcharUtils}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils.createStringRPad
 import org.apache.spark.sql.internal.SQLConf
@@ -196,6 +208,9 @@ object ApplyCharTypePaddingHelper {
    * without padding, as a direct comparison with a STRING column is, even when that column is
    * of char type.
    *
+   * A session constant (see `isSessionConstant`), such as `current_catalog()`, is constant too,
+   * but its value is only known when the query runs, so `unapply` does not return it.
+   *
    * TODO: Other subqueries, e.g. a UNION ALL of constants, a constant over a relation or an
    * aggregate, and expressions over a constant subquery, e.g. `upper((SELECT 'a'))`, are not
    * recognized and stay unpadded.
@@ -205,10 +220,50 @@ object ApplyCharTypePaddingHelper {
       plan.collectWithSubqueries { case d: CTERelationDef => d.id -> d.child }.toMap
 
     /**
-     * Whether `e` has a shape that `unapply` may recognize. It is checked before the char type of
-     * the column compared with `e` is parsed, so it must admit every form `unapply` recognizes.
+     * Whether `e` has a shape that `isConstant` may accept: a form that `unapply` may recognize, or
+     * an expression that reads a session value (see `isSessionConstant`). It is checked before the
+     * char type of the column compared with `e` is parsed, so it must admit every form that
+     * `isConstant` accepts.
      */
-    def isCandidate(e: Expression): Boolean = e.foldable || e.isInstanceOf[ScalarSubquery]
+    def isCandidate(e: Expression): Boolean =
+      e.foldable || e.isInstanceOf[ScalarSubquery] || e.containsPattern(CURRENT_LIKE)
+
+    /** Whether `e` is a constant that `unapply` recognizes, or a session constant. */
+    def isConstant(e: Expression): Boolean = unapply(e).isDefined || isSessionConstant(e)
+
+    /**
+     * Whether `e` is a string that reads a session value, such as the current catalog, schema,
+     * path, user or time zone, and is constant otherwise, e.g. `current_catalog()` or
+     * `upper(current_user())`. The optimizer replaces these reads with literals (see
+     * `ReplaceCurrentLike` and `ComputeCurrentTime`) only after the padding is decided, so the
+     * length of `e` is not known here: a comparison with it is padded to a length computed when
+     * the query runs (see `padToRuntimeLength`). A subquery is not one, even if its plan reads a
+     * session value.
+     */
+    def isSessionConstant(e: Expression): Boolean =
+      !e.foldable && e.deterministic && e.dataType.isInstanceOf[StringType] &&
+        e.containsPattern(CURRENT_LIKE) && !e.containsPattern(PLAN_EXPRESSION) &&
+        withSessionValuesInlined(e).foldable
+
+    /** Whether a session constant may fail to evaluate, such as `element_at` in ANSI mode. */
+    def mayFail(sessionConstant: Expression): Boolean =
+      !ExprUtils.canEvaluateUnconditionally(withSessionValuesInlined(sessionConstant))
+
+    /**
+     * Whether `e` can be evaluated on any row without failing, as
+     * `ExprUtils.canEvaluateUnconditionally` decides, where a session constant counts as the
+     * literal that the optimizer replaces its session values with.
+     */
+    def canEvaluateUnconditionally(e: Expression): Boolean =
+      ExprUtils.canEvaluateUnconditionally(e) || (isSessionConstant(e) && !mayFail(e))
+
+    // `e` with each session value it reads replaced with a literal, as the optimizer replaces it.
+    // Only whether the result is foldable or can fail is checked, so the literal is NULL.
+    private def withSessionValuesInlined(e: Expression): Expression =
+      e.transformUpWithPruning(_.containsPattern(CURRENT_LIKE)) {
+        case sessionValue if sessionValue.children.isEmpty =>
+          Literal.create(null, sessionValue.dataType)
+      }
 
     def unapply(e: Expression): Option[Expression] = e match {
       case _ if e.foldable => Some(e)
@@ -388,12 +443,12 @@ object ApplyCharTypePaddingHelper {
           if i.resolved && attr.dataType.isInstanceOf[StringType] && list.forall(_.foldable) =>
         padInWithLiterals(i, padCharCol, constantString)
 
-      // A list of string literals and subqueries that return constant strings.
+      // A list of string literals, subqueries that return constant strings and session constants.
       case i @ In(AttrOrOuterRef(attr), list)
           if i.resolved && attr.dataType.isInstanceOf[StringType] &&
             list.forall(constantString.isCandidate) =>
         charTypeOf(attr)
-          .filter(_ => list.forall(constantString.unapply(_).isDefined))
+          .filter(_ => list.forall(constantString.isConstant))
           .map(c => padInWithLiterals(i, padCharCol, constantString, Some(c)))
           .getOrElse(i)
 
@@ -425,9 +480,9 @@ object ApplyCharTypePaddingHelper {
   }
 
   /**
-   * Pads `value IN (list)` whose value is a CHAR column and whose elements are all foldable, or
-   * subqueries that return a constant string, as the comparisons of the value with string
-   * literals pad it.
+   * Pads `value IN (list)` whose value is a CHAR column and whose elements are all foldable,
+   * subqueries that return a constant string, or session constants, as the comparisons of the
+   * value with string literals pad it.
    */
   private def padInWithLiterals(
       i: In,
@@ -438,6 +493,10 @@ object ApplyCharTypePaddingHelper {
       parsedCharType
         .orElse(CharVarcharUtils.getRawType(attr.metadata))
         .flatMap {
+          case c: CharType if i.list.exists(constantString.isSessionConstant) =>
+            val (paddedValue, paddedList) =
+              padToRuntimeLength(e, c.length, padCharCol, i.list, constantString)
+            Some(i.copy(value = paddedValue, list = paddedList))
           case c: CharType =>
             // Compute the length of every list element in place, so that each length stays
             // aligned with the element it came from. NULL elements, and elements that fail to
@@ -620,7 +679,7 @@ object ApplyCharTypePaddingHelper {
     element match {
       case e if e.foldable => if (valueIsChar) PaddedLiteral else NotPadded
       case e
-          if valueIsChar && constantString.isCandidate(e) && constantString.unapply(e).isDefined =>
+          if valueIsChar && constantString.isCandidate(e) && constantString.isConstant(e) =>
         PaddedLiteral
       case ColumnElement(a) =>
         CharVarcharUtils.getRawType(a.dataType, a.metadata)
@@ -665,7 +724,7 @@ object ApplyCharTypePaddingHelper {
           val distinctPaddings = paddings.distinct
           if (distinctPaddings.length <= 1) {
             None
-          } else if (in.list.forall(ExprUtils.canEvaluateUnconditionally)) {
+          } else if (in.list.forall(constantString.canEvaluateUnconditionally)) {
             Some(valueCharType -> distinctPaddings.map { padding =>
               padding -> in.list.zip(paddings).collect { case (e, p) if p == padding => e }
             })
@@ -713,7 +772,11 @@ object ApplyCharTypePaddingHelper {
       padCharCol: Boolean,
       lit: Expression,
       constantString: ConstantString): Option[Seq[Expression]] = {
-    constantString.unapply(lit).flatMap(literalCharLength).flatMap { stringLitLen =>
+    if (constantString.isSessionConstant(lit)) {
+      val (paddedExpr, paddedLit) =
+        padToRuntimeLength(expr, c.length, padCharCol, Seq(lit), constantString)
+      Some(paddedExpr +: paddedLit)
+    } else constantString.unapply(lit).flatMap(literalCharLength).flatMap { stringLitLen =>
       if (c.length < stringLitLen) {
         Some(Seq(createStringRPad(expr, Literal(stringLitLen)), lit))
       } else if (c.length > stringLitLen) {
@@ -729,6 +792,50 @@ object ApplyCharTypePaddingHelper {
         None
       }
     }
+  }
+
+  /**
+   * Pads a CHAR column `expr` of length `charLength`, and the constants it is compared with, some
+   * of which are session constants, as a comparison with string literals pads them: both sides
+   * to the longest of `charLength` and the lengths of the constants, and the column to its own
+   * length if `padCharCol`. The length is computed when the query runs, from the session
+   * constants and the lengths of the other constants. A NULL constant, or one that fails to
+   * evaluate, does not count. Such a constant is left as it is, but a session constant is padded,
+   * and a failing one still fails only where the comparison evaluates it: the length is computed
+   * for every row, so the length of a session constant that may fail is NULL if it fails. Once the
+   * optimizer replaces the session values with literals, the length and the padded constants fold
+   * to what a comparison with those literals is padded with.
+   */
+  private def padToRuntimeLength(
+      expr: Expression,
+      charLength: Int,
+      padCharCol: Boolean,
+      constants: Seq[Expression],
+      constantString: ConstantString): (Expression, Seq[Expression]) = {
+    val sessionConstants = constants.map(constantString.isSessionConstant)
+    val knownLengths = constants.zip(sessionConstants).map {
+      case (_, true) => None
+      case (constant, false) => constantString.charLength(constant)
+    }
+    val targetLen = Greatest(Literal((charLength +: knownLengths.flatten).max) +:
+      constants.zip(sessionConstants).collect {
+        case (constant, true) if constantString.mayFail(constant) => TryEval(Length(constant))
+        case (constant, true) => Length(constant)
+      })
+    val paddedExpr = if (padCharCol) {
+      createStringRPad(expr, targetLen)
+    } else {
+      If(GreaterThan(targetLen, Literal(charLength)), createStringRPad(expr, targetLen), expr)
+    }
+    val paddedConstants = constants.zip(sessionConstants.zip(knownLengths)).map {
+      case (constant, (isSessionConstant, knownLength)) =>
+        if (isSessionConstant || knownLength.isDefined) {
+          createStringRPad(constant, targetLen)
+        } else {
+          constant
+        }
+    }
+    (paddedExpr, paddedConstants)
   }
 
   private def addPadding(
