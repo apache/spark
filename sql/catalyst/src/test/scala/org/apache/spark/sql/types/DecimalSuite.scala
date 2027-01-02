@@ -17,7 +17,10 @@
 
 package org.apache.spark.sql.types
 
+import scala.util.{Failure, Success, Try}
+
 import org.scalatest.PrivateMethodTester
+import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkArithmeticException, SparkException, SparkFunSuite, SparkNumberFormatException}
 import org.apache.spark.sql.AnalysisException
@@ -121,6 +124,93 @@ class DecimalSuite extends SparkFunSuite with PrivateMethodTester with SQLHelper
       checkDecimal(Decimal(BigDecimal(1.579e12), 4, -10), "1.58E+12", 4, -10)
       checkDecimal(Decimal(103050709L, 9, -10), "1.03050709E+18", 9, -10)
       checkDecimal(Decimal(1e8.toLong, 10, -10), "1.00000000E+18", 10, -10)
+    }
+  }
+
+  /** Check that a compact Decimal converts to integral types as a BigDecimal-backed one does */
+  private def checkIntegralConversions(compact: Decimal): Unit = {
+    assert(compact.toDebugString.startsWith("Decimal(compact"))
+    val expanded = Decimal(compact.toBigDecimal, compact.precision, compact.scale)
+    assert(expanded.toDebugString.startsWith("Decimal(expanded"))
+    assert(compact.toLong === expanded.toLong)
+    assert(compact.toInt === expanded.toInt)
+    assert(compact.toShort === expanded.toShort)
+    assert(compact.toByte === expanded.toByte)
+    assert(compact.toScalaBigInt === expanded.toScalaBigInt)
+    assert(compact.toJavaBigInteger === expanded.toJavaBigInteger)
+    Seq[Decimal => Any](_.roundToLong(), _.roundToInt(), _.roundToShort(), _.roundToByte())
+      .foreach { f =>
+        (Try(f(compact)), Try(f(expanded))) match {
+          case (Success(got), Success(want)) =>
+            assert(got === want, s"$compact")
+          case (Failure(got: SparkArithmeticException), Failure(want: SparkArithmeticException)) =>
+            assert(got.getCondition === "CAST_OVERFLOW", s"$compact")
+            assert(got.getCondition === want.getCondition, s"$compact")
+            assert(got.getMessageParameters === want.getMessageParameters, s"$compact")
+          case (got, want) =>
+            fail(s"$compact: compact returned $got but expanded returned $want")
+        }
+      }
+  }
+
+  test("SPARK-62122: integral conversions of compact decimals with negative scale") {
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      Seq(
+        (12L, 2, -1),
+        (123L, 5, -2),
+        (-123L, 5, -2),
+        (103050709L, 9, -10),
+        (999999999L, 9, -11),
+        (0L, 1, -30),
+        // 19 digits, above Long.MaxValue.
+        (95L, 2, -17)).foreach {
+        case (unscaled, precision, scale) =>
+          checkIntegralConversions(Decimal(unscaled, precision, scale))
+      }
+      assert(Decimal(123L, 5, -2).toLong === 12300L)
+      checkError(
+        exception = intercept[SparkArithmeticException](Decimal(95L, 2, -17).roundToLong()),
+        condition = "CAST_OVERFLOW",
+        parameters = Map(
+          "value" -> "9.5E+18BD",
+          "sourceType" -> "\"DECIMAL(2,-17)\"",
+          "targetType" -> "\"BIGINT\"",
+          "ansiConfig" -> "\"spark.sql.ansi.enabled\""))
+    }
+  }
+
+  test("SPARK-62122: roundToLong of decimals with a large negative scale") {
+    withSQLConf(SQLConf.LEGACY_ALLOW_NEGATIVE_SCALE_OF_DECIMAL_ENABLED.key -> "true") {
+      // 19 integral digits that fit in a Long.
+      assert(Decimal(922L, 3, -16).roundToLong() === 9220000000000000000L)
+      assert(Decimal(-922L, 3, -16).roundToLong() === -9220000000000000000L)
+      // Expanding 1E+100000000 to a BigInteger takes far longer than this limit, so the overflow
+      // has to be found without doing that.
+      failAfter(10.seconds) {
+        assert(Decimal(0L, 1, -100000000).roundToLong() === 0L)
+        checkError(
+          exception = intercept[SparkArithmeticException](
+            Decimal(1L, 1, -100000000).roundToLong()),
+          condition = "CAST_OVERFLOW",
+          parameters = Map(
+            "value" -> "1E+100000000BD",
+            "sourceType" -> "\"DECIMAL(1,-100000000)\"",
+            "targetType" -> "\"BIGINT\"",
+            "ansiConfig" -> "\"spark.sql.ansi.enabled\""))
+      }
+    }
+  }
+
+  test("SPARK-62122: integral conversions of compact decimals with scale above 18") {
+    for (scale <- Seq(19, 20, 36); unscaled <- Seq(0L, 5L, -5L)) {
+      val compact = Decimal(unscaled, 38, scale - 17)
+      assert(compact.changePrecision(38, scale))
+      checkIntegralConversions(compact)
+      assert(compact.toLong === 0L)
+      assert(compact.roundToLong() === 0L)
+      assert(compact.roundToInt() === 0)
+      assert(compact.roundToShort() === 0)
+      assert(compact.roundToByte() === 0)
     }
   }
 
