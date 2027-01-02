@@ -638,16 +638,22 @@ class QueryExecution(
     if (callExecuted) this else callForExplain
 
   // Built once: every explain string and SQL UI description of a runnable CALL that did not run
-  // renders this staged copy, which plans the CALL without running it.
-  private lazy val callForExplain: QueryExecution = Try(analyzed).toOption match {
-    case Some(call: Call) if call.execute =>
-      new QueryExecution(
-        sparkSession,
-        call.copy(execute = false),
-        mode = CommandExecutionMode.SKIP,
-        analyzerOpt = Some(analyzer))
-    case _ => this
+  // renders this staged copy, which plans the CALL without running it. This is a LazyTry because a
+  // lazy val would hold the lock of this QueryExecution while it waits for `analyzed`, and deadlock
+  // with a thread that is planning the query.
+  private val lazyCallForExplain = LazyTry {
+    Try(analyzed).toOption match {
+      case Some(call: Call) if call.execute =>
+        new QueryExecution(
+          sparkSession,
+          call.copy(execute = false),
+          mode = CommandExecutionMode.SKIP,
+          analyzerOpt = Some(analyzer))
+      case _ => this
+    }
   }
+
+  private def callForExplain: QueryExecution = lazyCallForExplain.get
 
   private def explainString(mode: ExplainMode, maxFields: Int, append: String => Unit): Unit = {
     val queryExecution = queryExecutionForExplain
