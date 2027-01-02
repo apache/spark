@@ -2001,7 +2001,8 @@ class ExecutorAllocationManagerSuite extends SparkFunSuite {
 
     rpManager = new ResourceProfileManager(conf, listenerBus)
     val manager = new ExecutorAllocationManager(client, listenerBus, conf, clock = clock,
-      resourceProfileManager = rpManager, reliableShuffleStorage = false)
+      resourceProfileManager = rpManager, reliableShuffleStorage = false,
+      isShuffleReliablyStored = _ => false)
     managers += manager
     manager.start()
     manager
