@@ -21,6 +21,7 @@ import faulthandler
 import functools
 import gc
 import itertools
+import math
 import os
 import re
 import socket
@@ -352,7 +353,13 @@ def _parse_memory(s: str) -> int:
     units = {"g": 1024, "m": 1, "t": 1 << 20, "k": 1.0 / 1024}
     if not s or s[-1].lower() not in units:
         raise ValueError("invalid format: " + s)
-    return int(float(s[:-1]) * units[s[-1].lower()])
+    try:
+        value = float(s[:-1])
+    except ValueError:
+        raise ValueError("invalid format: " + s) from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("invalid format: " + s)
+    return int(value * units[s[-1].lower()])
 
 
 def inheritable_thread_target(f: Union[Callable, "SparkSession"]) -> Callable:
