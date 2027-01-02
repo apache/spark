@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution.command.v2
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.NanosTimestampSubtractionCheck
 import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Literal, VariableReference}
+import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
 /**
@@ -93,7 +94,10 @@ object ParameterBindingUtils {
    *
    * Supported expressions:
    * - VariableReference: Evaluated to their current value
-   * - Foldable expressions: Constants, literals, and compile-time evaluable expressions
+   * - Foldable expressions: Constants, literals, and compile-time evaluable expressions.
+   *   EXECUTE IMMEDIATE gets here before the optimizer has run, so a RuntimeReplaceable expression
+   *   such as `nvl` or `to_json` is replaced first: it can be constant without being foldable
+   *   itself (SPARK-63464).
    *
    * Unsupported expressions:
    * - Non-foldable expressions (e.g., column references, subqueries)
@@ -103,7 +107,7 @@ object ParameterBindingUtils {
    * @throws QueryCompilationErrors if expression is not foldable
    */
   def evaluateParameterExpression(expr: Expression): Any = {
-    expr match {
+    ReplaceExpressions.replace(expr) match {
       case varRef: VariableReference =>
         // Variable references: evaluate to their values and wrap in Literal
         // to preserve type information
@@ -112,9 +116,9 @@ object ParameterBindingUtils {
         // For foldable expressions, return Literal to preserve type information.
         // This ensures DATE '2023-12-25' remains a DateType literal, not just an Int.
         Literal.create(foldable.eval(InternalRow.empty), foldable.dataType)
-      case other =>
+      case _ =>
         // Expression is not foldable - not supported for parameters
-        throw QueryCompilationErrors.unsupportedParameterExpression(other)
+        throw QueryCompilationErrors.unsupportedParameterExpression(expr)
     }
   }
 }

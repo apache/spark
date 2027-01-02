@@ -2899,6 +2899,29 @@ class ParametersSuite extends SharedSparkSession {
       Row("x:y", "a?b"))
   }
 
+  test("SPARK-63464: EXECUTE IMMEDIATE accepts constant calls of runtime replaceable functions") {
+    Seq(
+      "to_json(named_struct('a', 1))" -> """{"a":1}""",
+      "upper(to_json(named_struct('a', 1)))" -> """{"A":1}""",
+      "nvl(NULL, 'a')" -> "a",
+      "left('abc', 2)" -> "ab",
+      "try_add(1, 2)" -> 3,
+      "url_encode('a b')" -> "a+b"
+    ).foreach { case (arg, expected) =>
+      checkAnswer(spark.sql(s"EXECUTE IMMEDIATE 'SELECT ?' USING $arg"), Row(expected))
+      checkAnswer(spark.sql(s"EXECUTE IMMEDIATE 'SELECT :p' USING $arg AS p"), Row(expected))
+    }
+    checkAnswer(
+      spark.sql("""EXECUTE IMMEDIATE 'SELECT to_json(?)' USING parse_json('{"a":1}')"""),
+      Row("""{"a":1}"""))
+    // The replacement is not constant, and the error shows the call as written.
+    val e = intercept[AnalysisException] {
+      spark.sql("EXECUTE IMMEDIATE 'SELECT ?' USING nvl(rand(1), 0.5D)")
+    }
+    assert(e.getCondition === "UNSUPPORTED_EXPR_FOR_PARAMETER")
+    assert(e.getMessage.contains("nvl(rand(1), 0.5)"), e.getMessage)
+  }
+
   test("a parameter marker after STRUCT<> is substituted before a shift operator") {
     checkAnswer(
       spark.sql("SELECT CAST(NULL AS STRUCT<>) AS s, :p >> 1 AS v", Map("p" -> 8)),
