@@ -77,8 +77,12 @@ class XmlInferSchemaTypeCastingSuite extends SparkFunSuite with SQLHelper {
     var inferSchema = newInferSchema(Map("timestampFormat" -> "yyyy-mm"))
     assert(inferSchema.inferFrom("2015-08", TimestampType) == TimestampType)
 
+    // A value that is a number from scratch widens a Timestamp-so-far field to String, as
+    // from-scratch inference does, even when the timestamp format would parse it.
     inferSchema = newInferSchema(Map("timestampFormat" -> "yyyy"))
-    assert(inferSchema.inferFrom("2015", TimestampType) == TimestampType)
+    assert(inferSchema.inferFrom("2015", TimestampType) == StringType)
+    inferSchema = newInferSchema(Map("timestampFormat" -> "[yyyy-MM-dd'T'HH:mm:ss][yyyy.MM]"))
+    assert(inferSchema.inferFrom("2024.02", TimestampType) == StringType)
 
     val combined = Map(
       "timestampFormat" -> "yyyy-MM-dd'T'HH:mm:ss",
@@ -160,13 +164,12 @@ class XmlInferSchemaTypeCastingSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("Refining a temporal type-so-far matches fresh inference (SPARK-57802)") {
-    // Refining a temporal `typeSoFar` re-enters the cascade at the top of the temporal sub-cascade
-    // (`tryParseTime`, flowing Time -> Date -> TimestampNTZ -> Timestamp), so a date-only value
-    // infers as `Date` exactly as from-scratch inference would, and the merge with `typeSoFar`
-    // widens through `findWiderDateTimeType` to the same type as the legacy path. Otherwise, with a
-    // time-requiring `timestampFormat`, a `Timestamp`-so-far field seeing a date-only value would
-    // fail `tryParseTimestamp`, fall through to `String`, and merge to `String` -- an
-    // order-dependent divergence from the legacy `Date`-then-merge result.
+    // Refining a temporal `typeSoFar` re-enters the cascade at its top (`tryParseLong`), so a
+    // date-only value infers as `Date` exactly as from-scratch inference would, and the merge with
+    // `typeSoFar` widens through `findWiderDateTimeType` to the same type as the legacy path.
+    // Otherwise, with a time-requiring `timestampFormat`, a `Timestamp`-so-far field seeing a
+    // date-only value would fail `tryParseTimestamp`, fall through to `String`, and merge to
+    // `String` -- an order-dependent divergence from the legacy `Date`-then-merge result.
     val inferSchema = newInferSchema(Map("timestampFormat" -> "yyyy-MM-dd'T'HH:mm:ss"))
     // "2024-01-15" fresh -> Date; compatibleType(Timestamp, Date) -> Timestamp (DATE adopts the
     // LTZ family of the other side).
@@ -175,6 +178,12 @@ class XmlInferSchemaTypeCastingSuite extends SparkFunSuite with SQLHelper {
     assert(inferSchema.inferFrom("2024-01-15", TimestampNTZType) == TimestampNTZType)
     // A Date-so-far field seeing a timestamp value widens to Timestamp.
     assert(inferSchema.inferFrom("2024-01-15T10:00:00", DateType) == TimestampType)
+    // A bare integer infers as Long from scratch, so a temporal field widens to String rather
+    // than parsing the integer as a timestamp year.
+    val defaultFormats = newInferSchema(Map.empty[String, String])
+    assert(defaultFormats.inferFrom("94105", DateType) == StringType)
+    assert(defaultFormats.inferFrom("94105", TimestampType) == StringType)
+    assert(defaultFormats.inferFrom("2024", TimestampNTZType) == StringType)
   }
 
   test("preferDate gates date inference (consistent with CSV)") {
@@ -187,12 +196,12 @@ class XmlInferSchemaTypeCastingSuite extends SparkFunSuite with SQLHelper {
       .inferFrom("2024-01-15", NullType) == TimestampType)
   }
 
-  test("preferDate gates the incremental temporal re-entry (tryParseTime)") {
-    // Refining a temporal `typeSoFar` re-enters the cascade at `tryParseTime`, which must honor
+  test("preferDate gates the incremental temporal re-entry") {
+    // Refining a temporal `typeSoFar` re-enters the cascade at its top, which must honor
     // `preferDate` just like the fresh path (`tryParseDouble`). With a `Date`-so-far field seeing
     // another date-only value: preferDate=true re-infers `Date` and the merge stays `Date`;
     // preferDate=false skips date inference so the value falls through to `Timestamp`, and the
-    // merge widens `Date` to `Timestamp`. This guards the `tryParseTime` branch, which the
+    // merge widens `Date` to `Timestamp`. This guards the temporal re-entry, which the
     // incremental-vs-legacy parity test does not cover (it runs only at the default
     // preferDate=true).
     assert(newInferSchema(Map("preferDate" -> "true"))
@@ -203,7 +212,7 @@ class XmlInferSchemaTypeCastingSuite extends SparkFunSuite with SQLHelper {
 
   test("TIME inference precedes the preferDate gate") {
     // TIME is tried ahead of date/timestamp in both `tryParseDouble` (fresh path) and
-    // `tryParseTime` (incremental temporal re-entry), so a TIME-shaped value infers as `TimeType`
+    // the incremental temporal re-entry, so a TIME-shaped value infers as `TimeType`
     // regardless of `preferDate`. This guards against a refactor that would move the TIME guard
     // inside the `preferDate` branch and silently drop TIME inference when preferDate=false.
     val time = TimeType(TimeType.DEFAULT_PRECISION)
@@ -212,7 +221,7 @@ class XmlInferSchemaTypeCastingSuite extends SparkFunSuite with SQLHelper {
       // Fresh path (typeSoFar == NullType, enters via tryParseDouble).
       assert(inferSchema.inferFrom("10:00:00", NullType) == time,
         s"expected TimeType with preferDate=$preferDate")
-      // Incremental temporal re-entry (typeSoFar == TimeType, enters via tryParseTime).
+      // Incremental temporal re-entry (typeSoFar == TimeType, re-enters at tryParseLong).
       assert(inferSchema.inferFrom("10:00:00", time) == time,
         s"expected TimeType with preferDate=$preferDate")
     }
