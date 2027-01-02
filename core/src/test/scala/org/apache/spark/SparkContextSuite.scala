@@ -18,13 +18,14 @@
 package org.apache.spark
 
 import java.io.File
-import java.net.{MalformedURLException, URI}
+import java.net.{InetSocketAddress, MalformedURLException, URI}
 import java.nio.file.Files
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Semaphore, TimeUnit}
 
 import scala.concurrent.duration._
 import scala.io.Source
 
+import com.sun.net.httpserver.{HttpServer, SimpleFileServer}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.hadoop.io.{BytesWritable, LongWritable, Text}
@@ -170,6 +171,60 @@ class SparkContextSuite extends SparkFunSuite with LocalSparkContext with Eventu
       } finally {
         sc.stop()
       }
+    }
+  }
+
+  test("SPARK-63022: local mode fetches files and archives only once") {
+    withTempDir { dir =>
+      for (name <- Seq("initial", "dynamic")) {
+        val file = new File(dir, s"$name.txt")
+        Files.writeString(file.toPath, name)
+        createJar(Seq(file), new File(dir, s"$name.zip"))
+      }
+      val requests = new ConcurrentLinkedQueue[String]()
+      val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+      val handler = SimpleFileServer.createFileHandler(dir.toPath)
+      server.createContext("/", exchange => {
+        requests.add(exchange.getRequestURI.getPath)
+        handler.handle(exchange)
+      })
+      server.start()
+      try {
+        val base = s"http://127.0.0.1:${server.getAddress.getPort}"
+        sc = new SparkContext(new SparkConf().setMaster("local[2]").setAppName("test")
+          .set(FILES, Seq(s"$base/initial.txt"))
+          .set(ARCHIVES, Seq(s"$base/initial.zip#first")))
+        sc.addFile(s"$base/dynamic.txt")
+        sc.addArchive(s"$base/dynamic.zip#second")
+
+        val paths = Seq("initial.txt", "first/initial.txt", "dynamic.txt", "second/dynamic.txt")
+        val expected = Seq("initial", "initial", "dynamic", "dynamic")
+        val read = (path: String) => Files.readString(new File(SparkFiles.get(path)).toPath)
+        assert(paths.map(read) == expected)
+        val contents = sc.parallelize(paths, 2).map(read)
+        for (_ <- 1 to 2) {
+          assert(contents.collect().toSeq == expected)
+        }
+        assert(requests.toArray(new Array[String](0)).sorted.toSeq ==
+          Seq("/dynamic.txt", "/dynamic.zip", "/initial.txt", "/initial.zip"))
+      } finally {
+        server.stop(0)
+      }
+    }
+  }
+
+  test("SPARK-63022: local executor fetches a missing file before the first task") {
+    withTempDir { dir =>
+      val file = new File(dir, "data.txt")
+      Files.writeString(file.toPath, "data")
+      sc = new SparkContext(new SparkConf().setMaster("local").setAppName("test"))
+      sc.addFile(file.getAbsolutePath)
+      Files.delete(new File(SparkFiles.get("data.txt")).toPath)
+
+      val contents = sc.parallelize(Seq("data.txt"), 1).map { name =>
+        Files.readString(new File(SparkFiles.get(name)).toPath)
+      }.collect()
+      assert(contents.toSeq == Seq("data"))
     }
   }
 

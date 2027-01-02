@@ -1478,32 +1478,50 @@ private[spark] class Executor(
         new File(SparkFiles.getRootDirectory())
       }
 
+      def fetchedByDriver(name: String, timestamp: Long, isArchive: Boolean): Boolean = {
+        if (isLocal && isDefaultState(state.sessionUUID)) {
+          val uri = new URI(name)
+          val fileName = if (isArchive && uri.getFragment != null) {
+            uri.getFragment
+          } else {
+            Utils.decodeFileNameInURI(uri)
+          }
+          val dest = new File(root, fileName)
+          env.driverLocalFiles.remove(dest).contains((name, timestamp, isArchive)) && dest.exists()
+        } else {
+          false
+        }
+      }
+
       // Fetch missing dependencies
       for ((name, timestamp) <- newFiles if state.currentFiles.getOrElse(name, -1L) < timestamp) {
-        logInfo(log"Fetching ${MDC(FILE_NAME, name)} with" +
-          log" timestamp ${MDC(TIMESTAMP, timestamp)}")
-        // Fetch file with useCache mode, close cache for local mode.
-        Utils.fetchFile(name, root, conf, hadoopConf, timestamp, useCache = !isLocal)
+        if (!fetchedByDriver(name, timestamp, isArchive = false)) {
+          logInfo(log"Fetching ${MDC(FILE_NAME, name)} with" +
+            log" timestamp ${MDC(TIMESTAMP, timestamp)}")
+          Utils.fetchFile(name, root, conf, hadoopConf, timestamp, useCache = !isLocal)
+        }
         state.currentFiles(name) = timestamp
       }
       for ((name, timestamp) <- newArchives if
           state.currentArchives.getOrElse(name, -1L) < timestamp) {
-        logInfo(log"Fetching ${MDC(ARCHIVE_NAME, name)} with" +
-          log" timestamp ${MDC(TIMESTAMP, timestamp)}")
-        val sourceURI = new URI(name)
-        val uriToDownload = Utils.getUriBuilder(sourceURI).fragment(null).build()
-        val source = Utils.fetchFile(uriToDownload.toString, Utils.createTempDir(), conf,
-          hadoopConf, timestamp, useCache = !isLocal, shouldUntar = false)
-        val dest = new File(
-          root,
-          if (sourceURI.getFragment != null) sourceURI.getFragment else source.getName)
-        logInfo(
-          log"Unpacking an archive ${MDC(ARCHIVE_NAME, name)}" +
-            log" (${MDC(BYTE_SIZE, source.length)} bytes)" +
-            log" from ${MDC(SOURCE_PATH, source.getAbsolutePath)}" +
-            log" to ${MDC(DESTINATION_PATH, dest.getAbsolutePath)}")
-        Utils.deleteRecursively(dest)
-        Utils.unpack(source, dest)
+        if (!fetchedByDriver(name, timestamp, isArchive = true)) {
+          logInfo(log"Fetching ${MDC(ARCHIVE_NAME, name)} with" +
+            log" timestamp ${MDC(TIMESTAMP, timestamp)}")
+          val sourceURI = new URI(name)
+          val uriToDownload = Utils.getUriBuilder(sourceURI).fragment(null).build()
+          val source = Utils.fetchFile(uriToDownload.toString, Utils.createTempDir(), conf,
+            hadoopConf, timestamp, useCache = !isLocal, shouldUntar = false)
+          val dest = new File(
+            root,
+            if (sourceURI.getFragment != null) sourceURI.getFragment else source.getName)
+          logInfo(
+            log"Unpacking an archive ${MDC(ARCHIVE_NAME, name)}" +
+              log" (${MDC(BYTE_SIZE, source.length)} bytes)" +
+              log" from ${MDC(SOURCE_PATH, source.getAbsolutePath)}" +
+              log" to ${MDC(DESTINATION_PATH, dest.getAbsolutePath)}")
+          Utils.deleteRecursively(dest)
+          Utils.unpack(source, dest)
+        }
         state.currentArchives(name) = timestamp
       }
       for ((name, timestamp) <- newJars) {

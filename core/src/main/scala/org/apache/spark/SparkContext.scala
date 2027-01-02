@@ -1907,6 +1907,18 @@ class SparkContext(config: SparkConf) extends Logging {
     }
 
     val timestamp = if (addedOnSubmit) startTime else System.currentTimeMillis
+    val resourceKey = if (isArchive) {
+      Utils.getUriBuilder(new URI(key)).fragment(uri.getFragment).build().toString
+    } else {
+      key
+    }
+
+    def recordLocalFile(dest: File): Unit = {
+      if (isLocal && jobArtifactUUID == "default") {
+        env.driverLocalFiles(dest) = (resourceKey, timestamp, isArchive)
+      }
+    }
+
     // If the session ID was specified from SparkSession, it's from a Spark Connect client.
     // Specify a dedicated directory for Spark Connect client.
     // We're running Spark Connect as a service so regular PySpark path
@@ -1922,20 +1934,20 @@ class SparkContext(config: SparkConf) extends Logging {
       !isArchive &&
         addedFiles
           .getOrElseUpdate(jobArtifactUUID, new ConcurrentHashMap[String, Long]().asScala)
-          .putIfAbsent(key, timestamp).isEmpty) {
+          .putIfAbsent(resourceKey, timestamp).isEmpty) {
       logInfo(log"Added file ${MDC(LogKeys.PATH, path)} at ${MDC(LogKeys.KEY, key)} with" +
         log" timestamp ${MDC(LogKeys.TIMESTAMP, timestamp)}")
       // Fetch the file locally so that closures which are run on the driver can still use the
       // SparkFiles API to access files.
-      Utils.fetchFile(uri.toString, root, conf, hadoopConfiguration, timestamp, useCache = false)
+      val dest = Utils.fetchFile(
+        uri.toString, root, conf, hadoopConfiguration, timestamp, useCache = false)
+      recordLocalFile(dest)
       postEnvironmentUpdate()
     } else if (
       isArchive &&
         addedArchives
           .getOrElseUpdate(jobArtifactUUID, new ConcurrentHashMap[String, Long]().asScala)
-          .putIfAbsent(
-          Utils.getUriBuilder(new URI(key)).fragment(uri.getFragment).build().toString,
-          timestamp).isEmpty) {
+          .putIfAbsent(resourceKey, timestamp).isEmpty) {
       logInfo(log"Added archive ${MDC(LogKeys.PATH, path)} at ${MDC(LogKeys.KEY, key)}" +
         log" with timestamp ${MDC(LogKeys.TIMESTAMP, timestamp)}")
       // If the scheme is file, use URI to simply copy instead of downloading.
@@ -1953,6 +1965,7 @@ class SparkContext(config: SparkConf) extends Logging {
           log" to ${MDC(LogKeys.DESTINATION_PATH, dest.getAbsolutePath)}")
       Utils.deleteRecursively(dest)
       Utils.unpack(source, dest)
+      recordLocalFile(dest)
       postEnvironmentUpdate()
     } else {
       logWarning(log"The path ${MDC(LogKeys.PATH, path)} " +
