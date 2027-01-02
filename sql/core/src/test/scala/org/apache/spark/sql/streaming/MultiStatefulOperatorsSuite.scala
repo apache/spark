@@ -21,7 +21,7 @@ import java.sql.Timestamp
 
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
 import org.apache.spark.sql.execution.streaming.operators.stateful.{EventTimeWatermarkExec, StateStoreSaveExec}
 import org.apache.spark.sql.execution.streaming.operators.stateful.join.StreamingSymmetricHashJoinExec
@@ -51,6 +51,31 @@ class MultiStatefulOperatorsSuite
       testBody: OutputMode => Any): Unit = {
     Seq(OutputMode.Append(), OutputMode.Update()).foreach { outputMode =>
       test(s"$testName - $outputMode")(testBody(outputMode))
+    }
+  }
+
+  {
+    val countsQuery =
+      """WITH counts AS (SELECT user, count(*) AS n FROM clicks GROUP BY user)
+        |SELECT n, count(*) AS users FROM counts GROUP BY n""".stripMargin
+    for {
+      (name, query) <- Seq("CTE" -> countsQuery,
+        "nested CTE" -> s"WITH dist AS ($countsQuery) SELECT * FROM dist")
+      mode <- Seq(OutputMode.Complete(), OutputMode.Update())
+    } {
+      test(s"SPARK-63340: reject chained aggregations through a $name in $mode mode") {
+        withTempView("clicks", "result") {
+          MemoryStream[String].toDS().toDF("user").createOrReplaceTempView("clicks")
+          val writer = spark.sql(query).writeStream.format("memory").queryName("result")
+            .outputMode(mode)
+          val error = intercept[AnalysisException] {
+            // Stop the query if start unexpectedly succeeds.
+            writer.start().stop()
+          }
+          assert(error.message.contains("Detected chained stateful operators that can return " +
+            "wrong results"), error.message)
+        }
+      }
     }
   }
 

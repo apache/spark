@@ -43,8 +43,14 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   A `distinct` here is a SQL `SELECT DISTINCT` or `UNION`. The Dataset method `distinct()` is an
   alias for `dropDuplicates()`, which emits each row only once, and does not count as such an
   upstream operator. A `dropDuplicates` whose columns do not include the event time column does not
-  count as such a downstream operator. The only exception to the failure is a session that turns off
-  all streaming unsupported-operation checks with `spark.sql.streaming.unsupportedOperationCheck`.
+  count as such a downstream operator. A stateful operator also follows such an upstream operator
+  when it reads its output through a CTE, directly or through other CTEs. For example, in Update
+  or Complete output mode, `WITH counts AS (SELECT user, count(*) AS n FROM clicks GROUP BY user)
+  SELECT n, count(*) FROM counts GROUP BY n` fails, including on restart from an existing
+  checkpoint. Operators in a CTE the query never reads, directly or through other CTEs, count as
+  neither upstream nor downstream operators for this check.
+  The only exception to the failure is a session that turns off all streaming unsupported-operation
+  checks with `spark.sql.streaming.unsupportedOperationCheck`.
   Earlier versions let such a query run, with only a warning, when
   `spark.sql.streaming.statefulOperator.checkCorrectness.enabled` was set to `false`.
   Some of those queries returned correct results, because their downstream operator dropped or

@@ -1143,6 +1143,57 @@ class UnsupportedOperationsSuite extends SparkFunSuite with SQLHelper {
     Aggregate(Nil, aggExprs("c"), Aggregate(Nil, aggExprs("d"), streamRelation)),
     outputMode = Complete)
 
+  {
+    def ref(d: CTERelationDef): CTERelationRef =
+      CTERelationRef(d.id, d.resolved, d.output, d.isStreaming)
+
+    val counts = CTERelationDef(Aggregate(Nil, aggExprs("n"), streamRelation))
+    val chained = WithCTE(Aggregate(Nil, aggExprs("users"), ref(counts)), Seq(counts))
+    assertFailOnGlobalWatermarkLimit(
+      "SPARK-63340: aggregation over a CTE in Complete mode", chained, Complete)
+    assertFailOnGlobalWatermarkLimit(
+      "SPARK-63340: aggregation over a CTE in Update mode", chained, Update)
+    assertPassOnGlobalWatermarkLimit(
+      "SPARK-63340: aggregation over a CTE in Append mode", chained, Append)
+
+    val repeated = CTERelationDef(Union(Seq(ref(counts), ref(counts).newInstance())))
+    assertFailOnGlobalWatermarkLimit(
+      "SPARK-63340: aggregation over nested and repeated CTE references",
+      WithCTE(Aggregate(Nil, aggExprs("users"), ref(repeated)), Seq(counts, repeated)),
+      Complete)
+    assertPassOnGlobalWatermarkLimit(
+      "SPARK-63340: repeated CTE references without a downstream stateful operator",
+      WithCTE(ref(repeated), Seq(counts, repeated)),
+      Complete)
+    assertPassOnGlobalWatermarkLimit(
+      "SPARK-63340: independent aggregations in separate union branches",
+      WithCTE(Union(Seq(ref(counts), Aggregate(Nil, aggExprs("n"), streamRelation))), Seq(counts)),
+      Complete)
+
+    val users = CTERelationDef(Aggregate(Nil, aggExprs("users"), ref(counts)))
+    for (outputMode <- Seq(Complete, Update)) {
+      assertFailOnGlobalWatermarkLimit(
+        s"SPARK-63340: a CTE that aggregates an aggregating CTE in $outputMode mode",
+        WithCTE(ref(users), Seq(counts, users)),
+        outputMode)
+      assertFailOnGlobalWatermarkLimit(
+        s"SPARK-63340: aggregation over a subquery with a CTE in $outputMode mode",
+        Aggregate(Nil, aggExprs("users"), WithCTE(ref(counts), Seq(counts))),
+        outputMode)
+    }
+    assertPassOnGlobalWatermarkLimit(
+      "SPARK-63340: an unused CTE aggregates a referenced CTE",
+      WithCTE(ref(counts), Seq(counts, users)),
+      Complete)
+    val branches = Seq(ref(counts), users.child)
+    Seq(branches, branches.reverse).zipWithIndex.foreach { case (children, index) =>
+      assertFailOnGlobalWatermarkLimit(
+        s"SPARK-63340: only union branch $index reads a CTE directly",
+        WithCTE(Union(children), Seq(counts)),
+        Complete)
+    }
+  }
+
   test("Global watermark limit - the error names the upstream operator and the fix") {
     def eventTimeTimeoutFmgws(isMapGroupsWithState: Boolean, operatorMode: OutputMode)
         : LogicalPlan =
