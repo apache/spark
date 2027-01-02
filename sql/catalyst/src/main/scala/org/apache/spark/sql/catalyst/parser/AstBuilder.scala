@@ -1284,7 +1284,7 @@ class AstBuilder extends DataTypeAstBuilder
     if (ctx.subscripts.isEmpty && !unset) {
       UnresolvedAttribute(nameParts)
     } else {
-      if (!conf.getConf(SQLConf.ASSIGNMENT_TARGETS_ENABLED)) {
+      if (!assignmentTargetsEnabled) {
         throw QueryParsingErrors.assignmentTargetsNotEnabledError(
           SQLConf.ASSIGNMENT_TARGETS_ENABLED.key, ctx)
       }
@@ -1303,6 +1303,9 @@ class AstBuilder extends DataTypeAstBuilder
     }
   }
 
+  private def assignmentTargetsEnabled: Boolean =
+    conf.getConf(SQLConf.ASSIGNMENT_TARGETS_ENABLED)
+
   /** Creates the value of an assignment, which can be the keyword `UNSET`. */
   private def assignmentValue(ctx: ExpressionContext): Expression = {
     if (isUnsetKeyword(ctx)) {
@@ -1314,20 +1317,26 @@ class AstBuilder extends DataTypeAstBuilder
   }
 
   /**
-   * Whether an expression is only the keyword `UNSET`. As for `DEFAULT`, the keyword wins over a
+   * Whether an expression is only the keyword `UNSET`. Unlike `DEFAULT`, the keyword wins over a
    * column or variable of that name, which can be written as `` `unset` ``. It is a keyword only
    * if assignment targets are enabled.
    */
   private def isUnsetKeyword(ctx: ParserRuleContext): Boolean =
     (ctx.getStart eq ctx.getStop) && ctx.getStart.getType == SqlBaseParser.UNSET &&
-      conf.getConf(SQLConf.ASSIGNMENT_TARGETS_ENABLED)
+      assignmentTargetsEnabled
 
   /** Fails if `UNSET` is used as a value anywhere in the expression, except in a subquery. */
   private def checkNoUnsetKeyword(ctx: ParserRuleContext): Unit = {
-    val pending = mutable.Stack[ParseTree](ctx)
+    val pending = mutable.Stack.empty[ParseTree]
+    if (assignmentTargetsEnabled) {
+      pending.push(ctx)
+    }
     while (pending.nonEmpty) {
       pending.pop() match {
         case _: QueryContext =>
+        case lambda: LambdaContext
+            if lambda.identifier.asScala.exists(getIdentifierText(_).equalsIgnoreCase("unset")) =>
+          // In the lambda function, `unset` is its parameter.
         case column: ColumnReferenceContext =>
           // `unset.a` is a field or column of something that is named `unset`.
           val isQualifier = column.getParent.isInstanceOf[DereferenceContext]
@@ -1340,7 +1349,10 @@ class AstBuilder extends DataTypeAstBuilder
     }
   }
 
-  /** Fails if `UNSET` is used as a value in a select list that produces the rows of the query. */
+  /**
+   * Fails if `UNSET` is used as a value in a select list or a `VALUES` clause that produces the
+   * rows of the query.
+   */
   private def checkNoUnsetKeywordInSelectList(ctx: ParserRuleContext): Unit = {
     val pending = mutable.Stack[ParserRuleContext](ctx)
     while (pending.nonEmpty) {
@@ -1348,11 +1360,26 @@ class AstBuilder extends DataTypeAstBuilder
         case query: QueryContext => pending.push(query.queryTerm)
         case setOperation: SetOperationContext =>
           pending.push(setOperation.left, setOperation.right)
+        case pipe: OperatorPipeStatementContext =>
+          val right = pipe.operatorPipeRightSide
+          if (right.selectClause != null) {
+            checkNoUnsetKeyword(right.selectClause.namedExpressionSeq)
+          } else if (right.AGGREGATE == null && right.pivotClause == null &&
+              right.unpivotClause == null) {
+            // The other operators keep the columns of their input.
+            pending.push(pipe.left)
+            Option(right.right).foreach(pending.push(_))
+          }
         case term: QueryTermDefaultContext => pending.push(term.queryPrimary)
         case subquery: SubqueryContext => pending.push(subquery.query)
         case primary: QueryPrimaryDefaultContext => pending.push(primary.querySpecification)
         case select: RegularQuerySpecificationContext =>
           checkNoUnsetKeyword(select.selectClause.namedExpressionSeq)
+        case from: FromStmtContext =>
+          from.fromStatement.fromStatementBody.asScala.flatMap(body => Option(body.selectClause))
+            .foreach(select => checkNoUnsetKeyword(select.namedExpressionSeq))
+        case values: InlineTableDefault1Context =>
+          values.inlineTable.expression.asScala.foreach(checkNoUnsetKeyword)
         case _ =>
       }
     }

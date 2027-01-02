@@ -52,8 +52,13 @@ case class UnresolvedAssignmentTarget(
     copy(steps = newChildren.map(_.asInstanceOf[AssignmentPathStep]))
 }
 
-/** One step from a value to a part of it in an [[UnresolvedAssignmentTarget]]. */
+/**
+ * One step from a value to a part of it in an [[UnresolvedAssignmentTarget]]. The steps `.x` and
+ * `['x']` are kept apart because they differ for a map whose keys are not strings: `['x']` is cast
+ * to the key type, and `.x` is an error.
+ */
 sealed trait AssignmentPathStep extends Expression with Unevaluable {
+  override lazy val resolved: Boolean = false
   override def dataType: DataType = throw new UnresolvedException("dataType")
   override def nullable: Boolean = throw new UnresolvedException("nullable")
 }

@@ -110,7 +110,7 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
     new ParseException(
       errorClass = "FEATURE_NOT_ENABLED",
       messageParameters = Map(
-        "featureName" -> "ASSIGNMENT_TARGETS",
+        "featureName" -> "Subscripts in assignment targets",
         "configKey" -> configKey,
         "configValue" -> "true"),
       ctx)

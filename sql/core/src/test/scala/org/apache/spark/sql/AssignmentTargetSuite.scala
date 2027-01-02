@@ -29,9 +29,12 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     .set("spark.sql.catalog.cat", classOf[InMemoryRowLevelOperationTableCatalog].getName)
     .set(SQLConf.ASSIGNMENT_TARGETS_ENABLED.key, "true")
 
-  private def checkUnsupportedTarget(statement: String, target: String): Unit = {
+  private def checkUnsupportedTarget(
+      statement: String,
+      target: String,
+      args: Map[String, Any] = Map.empty): Unit = {
     withClue(s"$statement: ") {
-      val e = intercept[AnalysisException](sql(statement))
+      val e = intercept[AnalysisException](spark.sql(statement, args))
       assert(e.getCondition === "UNSUPPORTED_FEATURE.ASSIGNMENT_TARGET")
       assert(e.getMessageParameters.get("target") === target)
     }
@@ -46,6 +49,9 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
           checkUnsupportedTarget("SET VAR arr[0] = 5", "`arr`[0]")
           checkUnsupportedTarget("SET VAR (m['a']) = (SELECT 5)", "`m`['a']")
           checkUnsupportedTarget("SET VAR m.a = UNSET", "`m`.`a`")
+          checkUnsupportedTarget("SET VAR m = UNSET", "`m`")
+          // Parameter markers are replaced before the statement is parsed.
+          checkUnsupportedTarget("SET VAR arr[:i] = 5", "`arr`[0]", Map("i" -> 0))
           checkUnsupportedTarget("BEGIN SET m['a'] = UNSET; END", "`m`['a']")
         }
       }
@@ -57,16 +63,14 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     withSessionVariable("s", "arr") {
       sql("DECLARE VARIABLE s STRUCT<a: INT> DEFAULT named_struct('a', 1)")
       sql("DECLARE VARIABLE arr ARRAY<INT> DEFAULT array(1, 2)")
-      // Both set a config, or fail if the statement looks like one that was meant to have VAR.
-      Seq("s.a", "arr[0]").foreach { key =>
-        try {
-          sql(s"SET $key = 5")
-        } catch {
-          case _: AnalysisException =>
-        } finally {
-          spark.conf.unset(key)
-        }
+      try {
+        sql("SET s.a = 5")
+        assert(spark.conf.get("s.a") === "5")
+      } finally {
+        spark.conf.unset("s.a")
       }
+      val e = intercept[AnalysisException](sql("SET arr[0] = 5"))
+      assert(e.getCondition === "INVALID_SET_SYNTAX")
       checkAnswer(sql("SELECT s, arr"), Row(Row(1), Seq(1, 2)))
     }
   }
@@ -80,9 +84,13 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
         s"MERGE INTO cat.t AS t USING (SELECT 1 AS id, 5 AS v) AS u ON t.id = u.id " +
           s"WHEN MATCHED THEN UPDATE SET $assignment"
       checkUnsupportedTarget("UPDATE cat.t AS x SET x.arr[n] = 5", "`x`.`arr`[n]")
+      checkUnsupportedTarget("UPDATE cat.t SET arr[0].f = 5", "`arr`[0].`f`")
       checkUnsupportedTarget("UPDATE cat.t SET m.a = UNSET", "`m`.`a`")
       checkUnsupportedTarget(merge("t.arr[u.v] = u.v"), "`t`.`arr`[u.v]")
       checkUnsupportedTarget(merge("m['a'] = UNSET"), "`m`['a']")
+      checkUnsupportedTarget(
+        merge("t.arr[0] = u.v").replace("MERGE INTO", "MERGE WITH SCHEMA EVOLUTION INTO"),
+        "`t`.`arr`[0]")
 
       sql("UPDATE cat.t SET s.a = 2")
       checkAnswer(sql("SELECT * FROM cat.t"), Row(1, 0, Seq(1, 2), Map("a" -> 1), Row(2)))

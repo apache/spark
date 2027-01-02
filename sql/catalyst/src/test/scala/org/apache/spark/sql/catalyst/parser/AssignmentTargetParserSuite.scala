@@ -178,12 +178,27 @@ class AssignmentTargetParserSuite extends AnalysisTest {
       "SELECT UNSET AS u",
       "(SELECT UNSET)",
       "SELECT 1 UNION ALL SELECT UNSET",
-      "WITH q AS (SELECT 1) SELECT UNSET FROM q").foreach { query =>
+      "WITH q AS (SELECT 1) SELECT UNSET FROM q",
+      "FROM t SELECT UNSET",
+      "VALUES (UNSET)",
+      "VALUES (1, 2), (3, UNSET)",
+      "TABLE t |> SELECT UNSET",
+      "SELECT UNSET |> LIMIT 1",
+      "SELECT 1 |> UNION ALL (SELECT UNSET)").foreach { query =>
       checkUnsetPlacementError(s"SET VAR (m['k']) = ($query)")
     }
     // The source of the query can have a column of that name.
     parsePlan("SET VAR (m['k']) = (SELECT `unset` FROM (SELECT unset FROM t))")
+    parsePlan("SET VAR (m['k']) = (SELECT unset FROM t |> SELECT 1)")
+    parsePlan("SET VAR (m['k']) = (SELECT unset FROM t |> AGGREGATE count(*))")
     parsePlan("SET VAR m['k'] = (SELECT max(unset) FROM t)")
+  }
+
+  testEnabled("unset is a name in a lambda function that has a parameter of that name") {
+    parsePlan("SET VAR a = transform(arr, unset -> unset + 1)")
+    parsePlan("SET VAR a = transform(arr, (x, UNSET) -> x + unset)")
+    checkUnsetPlacementError("SET VAR a = transform(arr, x -> UNSET)")
+    checkUnsetPlacementError("SET VAR a = transform(UNSET, unset -> unset + 1)")
   }
 
   testEnabled("other statements do not take parts of values as targets") {

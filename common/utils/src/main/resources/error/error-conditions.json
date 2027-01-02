@@ -10524,7 +10524,7 @@
   },
   "UNSET_PLACEMENT_INVALID" : {
     "message" : [
-      "The UNSET keyword in a MERGE, UPDATE, or SET VARIABLE command must be the whole value that is assigned to a target. It cannot be a part of an expression or an item in the select list of a query.",
+      "The UNSET keyword in a MERGE, UPDATE, or SET VARIABLE command must be the whole value that is assigned to a target. It cannot be a part of an expression or an item in the select list or the VALUES clause of a query.",
       "For example: `UPDATE t SET m['a'] = UNSET` is allowed, but `UPDATE t SET m['a'] = coalesce(UNSET, 1)` is not allowed."
     ],
     "sqlState" : "42608"
@@ -10878,7 +10878,7 @@
       },
       "ASSIGNMENT_TARGET" : {
         "message" : [
-          "Assigning a value to <target>, which names a part of a column or variable, or removing it with UNSET. Assign a new value to the whole column or variable instead."
+          "The assignment to <target>, because it changes a part of a column or variable or uses UNSET. Assign a new value to the whole column or variable instead."
         ]
       },
       "BIN_BY" : {
