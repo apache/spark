@@ -23,11 +23,12 @@ import scala.collection.immutable.BitSet
 
 import org.apache.spark.{SparkFunSuite, SparkIllegalArgumentException}
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryCatalog}
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
 import org.apache.spark.sql.connector.expressions.{Expression => V2Expression, Literal => _, _}
-import org.apache.spark.sql.connector.expressions.filter.{Predicate => V2Predicate}
+import org.apache.spark.sql.connector.expressions.filter.{Not => V2Not, PartitionPredicate, Predicate => V2Predicate}
 import org.apache.spark.sql.connector.util.V2ExpressionSQLBuilder
 import org.apache.spark.sql.types.{BooleanType, DataType, DateType, Decimal, DecimalType, IntegerType, LongType, StringType, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -138,6 +139,17 @@ class V2ExpressionUtilsSuite extends SparkFunSuite {
       },
       condition = "_LEGACY_ERROR_TEMP_3054",
       parameters = Map("expr" -> "DATE_TRUNC('MONTH', a)"))
+  }
+
+  test("SPARK-60075: toString of a PartitionPredicate that overrides neither toString " +
+      "nor describe") {
+    val predicate = new PartitionPredicate {
+      override def references(): Array[NamedReference] = Array(FieldReference("p"))
+      override def eval(partitionKey: InternalRow): Boolean = true
+    }
+    assert(predicate.toString === "PARTITION_PREDICATE(p)")
+    assert(predicate.describe() === "PARTITION_PREDICATE(p)")
+    assert(new V2Not(predicate).toString === "NOT (PARTITION_PREDICATE(p))")
   }
 
   test("SPARK-50593: a transform argument may be any NamedReference") {
