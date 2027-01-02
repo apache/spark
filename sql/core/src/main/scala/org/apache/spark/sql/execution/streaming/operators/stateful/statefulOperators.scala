@@ -41,6 +41,7 @@ import org.apache.spark.sql.catalyst.streaming.InternalOutputModes._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution._
+import org.apache.spark.sql.execution.aggregate.BaseAggregateExec
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.execution.python.PythonSQLMetrics
 import org.apache.spark.sql.execution.streaming.state._
@@ -865,8 +866,10 @@ case class StateStoreRestoreExec(
 
   private val stateKeySchema: StructType =
     WidenStatefulOpNullability.widenStateSchema(keyExpressions.toStructType)
-  private val stateValueSchema: StructType =
-    WidenStatefulOpNullability.widenStateSchema(stateManager.getStateValueSchema)
+  private val stateValueSchema: StructType = AggregationStateColumns.withAggregates(
+    WidenStatefulOpNullability.widenStateSchema(stateManager.getStateValueSchema),
+    if (stateFormatVersion == 1) child.output else child.output.diff(keyExpressions),
+    child.collectFirst { case a: BaseAggregateExec => a.aggregateExpressions }.getOrElse(Nil))
 
   override def validateAndMaybeEvolveStateSchema(
       hadoopConf: Configuration, batchId: Long, stateSchemaVersion: Int):
@@ -874,7 +877,8 @@ case class StateStoreRestoreExec(
     val newStateSchema = List(StateStoreColFamilySchema(StateStore.DEFAULT_COL_FAMILY_NAME,
       0, stateKeySchema, 0, stateValueSchema))
     List(StateSchemaCompatibilityChecker.validateAndMaybeEvolveStateSchema(getStateInfo,
-      hadoopConf, newStateSchema, session.sessionState, stateSchemaVersion))
+      hadoopConf, newStateSchema, session.sessionState, stateSchemaVersion,
+      valueSchemaValidator = Some(AggregationStateColumns.checkSameOrder _)))
   }
 
   override protected def doExecute(): RDD[InternalRow] = {
@@ -942,8 +946,10 @@ case class StateStoreSaveExec(
 
   private val stateKeySchema: StructType =
     WidenStatefulOpNullability.widenStateSchema(keyExpressions.toStructType)
-  private val stateValueSchema: StructType =
-    WidenStatefulOpNullability.widenStateSchema(stateManager.getStateValueSchema)
+  private val stateValueSchema: StructType = AggregationStateColumns.withAggregates(
+    WidenStatefulOpNullability.widenStateSchema(stateManager.getStateValueSchema),
+    if (stateFormatVersion == 1) child.output else child.output.diff(keyExpressions),
+    child.collectFirst { case a: BaseAggregateExec => a.aggregateExpressions }.getOrElse(Nil))
 
   override def validateAndMaybeEvolveStateSchema(
       hadoopConf: Configuration,
@@ -953,7 +959,8 @@ case class StateStoreSaveExec(
       keySchemaId = 0, stateKeySchema, valueSchemaId = 0,
       stateValueSchema))
     List(StateSchemaCompatibilityChecker.validateAndMaybeEvolveStateSchema(getStateInfo,
-      hadoopConf, newStateSchema, session.sessionState, stateSchemaVersion))
+      hadoopConf, newStateSchema, session.sessionState, stateSchemaVersion,
+      valueSchemaValidator = Some(AggregationStateColumns.checkSameOrder _)))
   }
 
   override protected def doExecute(): RDD[InternalRow] = {
