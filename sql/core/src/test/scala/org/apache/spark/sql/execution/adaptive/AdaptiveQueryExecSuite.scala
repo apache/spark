@@ -3633,15 +3633,67 @@ class AdaptiveQueryExecSuite
     }
   }
 
-  test("SPARK-33551: Do not use AQE shuffle read for repartition") {
-    def hasRepartitionShuffle(plan: SparkPlan): Boolean = {
-      find(plan) {
-        case s: ShuffleExchangeLike =>
-          s.shuffleOrigin == REPARTITION_BY_COL || s.shuffleOrigin == REPARTITION_BY_NUM
-        case _ => false
-      }.isDefined
-    }
+  private def hasRepartitionShuffle(plan: SparkPlan): Boolean = {
+    find(plan) {
+      case s: ShuffleExchangeLike =>
+        s.shuffleOrigin == REPARTITION_BY_COL || s.shuffleOrigin == REPARTITION_BY_NUM
+      case _ => false
+    }.isDefined
+  }
 
+  test("SPARK-62490: respect an elided repartition below mapPartitions over a union") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.LOCAL_SHUFFLE_READER_ENABLED.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_APPLY_FINAL_STAGE_SHUFFLE_OPTIMIZATIONS.key -> "true",
+        SQLConf.COALESCE_PARTITIONS_ENABLED.key -> "true",
+        SQLConf.COALESCE_PARTITIONS_PARALLELISM_FIRST.key -> "false",
+        SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES.key -> "1MB",
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.ADAPTIVE_AUTO_BROADCASTJOIN_THRESHOLD.key -> "1MB",
+        SQLConf.PUSH_DOWN_SHUFFLE_THROUGH_UNION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_SPREAD_NULL_JOIN_KEYS_ENABLED.key -> "false",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "5") {
+      val source = spark.sparkContext.parallelize(Seq((0, 1), (5, 1), (5, 2)), 2)
+        .toDF("g", "k")
+      val counts = source.groupBy("k").count()
+      val branch = source.join(counts, Seq("k"), "left")
+        .where($"g" =!= coalesce($"count", lit(0))).select("k")
+      val union = branch.union(branch)
+      // Emit one row per partition, including empty ones. A local read on the probe side
+      // of the broadcast joins can split a key across partitions.
+      def summarize(
+          input: DataFrame,
+          repartitioned: Boolean): Dataset[(Boolean, Seq[(Int, Int)])] = {
+        input.as[Int].mapPartitions { rows =>
+          val sizes = rows.toList.groupBy(identity).toSeq.map { case (k, vs) => (k, vs.size) }
+          Iterator.single((repartitioned, sizes))
+        }
+      }
+
+      def check(input: DataFrame, expectedPartitions: Int): Unit = {
+        val result = summarize(input, repartitioned = true)
+          .union(summarize(union, repartitioned = false))
+        val (grouped, other) = result.collect().partition(_._1)
+        assert(grouped.flatMap(_._2).sorted.toSeq == Seq((1, 4), (2, 2)))
+        assert(grouped.length == expectedPartitions)
+        assert(other.flatMap(_._2).map(_._2).sum == 6)
+        val plan = result.queryExecution.executedPlan
+        assert(!hasRepartitionShuffle(plan))
+        // The sibling without a repartition can still use local reads in the same stage.
+        assert(find(plan) {
+          case read: AQEShuffleReadExec => read.isLocalRead
+          case _ => false
+        }.isDefined)
+      }
+
+      check(union.repartition($"k"), expectedPartitions = 1)
+      check(union.repartition(5, $"k"), expectedPartitions = 5)
+    }
+  }
+
+  test("SPARK-33551: Do not use AQE shuffle read for repartition") {
     def checkBHJ(
         df: Dataset[Row],
         optimizeOutRepartition: Boolean,

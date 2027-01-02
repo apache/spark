@@ -1532,6 +1532,10 @@ case class EnsureRequirements(
           if optimizeOutRepartition &&
             (shuffleOrigin == REPARTITION_BY_COL || shuffleOrigin == REPARTITION_BY_NUM) =>
         if (PartitioningOrigin.matchesHashLayout(child.outputPartitioning, upper)) {
+          // AQE's root distribution cannot protect a repartition below mapPartitions.
+          if (requiredDistribution.isDefined) {
+            PartitioningOrigin.recordForShuffleReads(child, upper, shuffleOrigin)
+          }
           if (pushDownShuffleThroughUnionEnabled) {
             PartitioningOrigin.record(child, upper, shuffleOrigin)
           }

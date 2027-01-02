@@ -20,7 +20,7 @@ package org.apache.spark.sql.execution.adaptive
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans.physical.SinglePartition
 import org.apache.spark.sql.execution._
-import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, REBALANCE_PARTITIONS_BY_NONE, ShuffleExchangeLike, ShuffleOrigin}
+import org.apache.spark.sql.execution.exchange.{ENSURE_REQUIREMENTS, PartitioningOrigin, REBALANCE_PARTITIONS_BY_NONE, ShuffleExchangeLike, ShuffleOrigin}
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.internal.SQLConf
 
@@ -45,13 +45,16 @@ object OptimizeShuffleWithLocalRead extends AQEShuffleReadRule {
   // The build side is a broadcast query stage which should have been optimized using local read
   // already. So we only need to deal with probe side here.
   private def createProbeSideLocalRead(plan: SparkPlan): SparkPlan = {
-    plan.transformDown {
-      case join @ BroadcastJoinWithShuffleLeft(shuffleStage, BuildRight) =>
-        val localRead = createLocalRead(shuffleStage)
-        join.asInstanceOf[BroadcastHashJoinExec].copy(left = localRead)
-      case join @ BroadcastJoinWithShuffleRight(shuffleStage, BuildLeft) =>
-        val localRead = createLocalRead(shuffleStage)
-        join.asInstanceOf[BroadcastHashJoinExec].copy(right = localRead)
+    plan.transformUpWithBeforeAndAfterRuleOnChildren(_ => true) {
+      case (original, updated) =>
+        val result = updated match {
+          case join @ BroadcastJoinWithShuffleLeft(shuffleStage, BuildRight) =>
+            join.asInstanceOf[BroadcastHashJoinExec].copy(left = createLocalRead(shuffleStage))
+          case join @ BroadcastJoinWithShuffleRight(shuffleStage, BuildLeft) =>
+            join.asInstanceOf[BroadcastHashJoinExec].copy(right = createLocalRead(shuffleStage))
+          case other => other
+        }
+        PartitioningOrigin.preserveForShuffleReads(original, result)
     }
   }
 

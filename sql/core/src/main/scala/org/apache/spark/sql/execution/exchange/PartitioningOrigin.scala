@@ -40,6 +40,27 @@ private[execution] case class PartitioningOrigin(
 private[execution] object PartitioningOrigin {
   private val ORIGIN = TreeNodeTag[PartitioningOrigin]("outputPartitioningOrigin")
 
+  // Shuffle reads must respect elided repartitions even when union push-down is disabled.
+  private val SHUFFLE_READ_ORIGIN = TreeNodeTag[PartitioningOrigin]("shuffleReadOrigin")
+
+  def recordForShuffleReads(
+      plan: SparkPlan,
+      partitioning: HashPartitioning,
+      shuffleOrigin: ShuffleOrigin): Unit = {
+    plan.setTagValue(SHUFFLE_READ_ORIGIN, PartitioningOrigin(partitioning, shuffleOrigin))
+  }
+
+  // Roll back only the subtree whose layout was lost. Other branches of the same stage
+  // can still use local or coalesced reads.
+  def preserveForShuffleReads(original: SparkPlan, rewritten: SparkPlan): SparkPlan = {
+    if ((original ne rewritten) &&
+        !original.getTagValue(SHUFFLE_READ_ORIGIN).forall(matchesOrigin(rewritten, _))) {
+      original
+    } else {
+      rewritten
+    }
+  }
+
   /**
    * Record the user layout that justified removing an exchange. EnsureRequirements visits
    * bottom-up, so an outer repartition replaces the origin already recorded at this node.
@@ -76,17 +97,19 @@ private[execution] object PartitioningOrigin {
    * in order without requiring the original reducer count; explicit output counts still hold.
    */
   def validateNode(plan: SparkPlan): Boolean = {
-    plan.getTagValue(ORIGIN).forall { origin =>
-      PartitioningCollection.flatten(plan.outputPartitioning).exists {
-        case hash: HashPartitioning => matchesHashLayout(hash, origin.partitioning)
-        case hash: CoalescedHashPartitioning =>
-          hash.expressions.length == origin.partitioning.expressions.length &&
-            hash.expressions.zip(origin.partitioning.expressions).forall {
-              case (actual, required) => actual.semanticEquals(required)
-            } && (origin.shuffleOrigin != REPARTITION_BY_NUM ||
-              hash.numPartitions == origin.partitioning.numPartitions)
-        case _ => false
-      }
+    plan.getTagValue(ORIGIN).forall(matchesOrigin(plan, _))
+  }
+
+  private def matchesOrigin(plan: SparkPlan, origin: PartitioningOrigin): Boolean = {
+    PartitioningCollection.flatten(plan.outputPartitioning).exists {
+      case hash: HashPartitioning => matchesHashLayout(hash, origin.partitioning)
+      case hash: CoalescedHashPartitioning =>
+        hash.expressions.length == origin.partitioning.expressions.length &&
+          hash.expressions.zip(origin.partitioning.expressions).forall {
+            case (actual, required) => actual.semanticEquals(required)
+          } && (origin.shuffleOrigin != REPARTITION_BY_NUM ||
+            hash.numPartitions == origin.partitioning.numPartitions)
+      case _ => false
     }
   }
 }
