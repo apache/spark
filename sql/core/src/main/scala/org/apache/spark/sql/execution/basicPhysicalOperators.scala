@@ -1946,14 +1946,12 @@ case class UnionExec(children: Seq[SparkPlan]) extends SparkPlan with CodegenSup
     val partitioning = outputPartitioning
     val rdds = children.map(executeChild)
     partitioning match {
-      case _: UnknownPartitioning | _: KeyedPartitioning =>
-        // An `UnknownPartitioning` union simply concatenates its children. A
-        // `KeyedPartitioning` union does the same: its merged partition keys describe the
-        // concatenated layout (one key per physical partition), and a downstream
-        // `GroupPartitionsExec` regroups partitions that share a key. This differs from an
-        // index-co-locatable partitioning (e.g. `HashPartitioning`), where a partitioning-aware
-        // union RDD interleaves same-index partitions across children.
+      case _: UnknownPartitioning =>
         sparkContext.union(rdds)
+      case _: KeyedPartitioning =>
+        // The partition keys describe the concatenation of the children's partitions.
+        // SparkContext.union can instead co-locate partitions when a shuffle is reused.
+        new UnionRDD(sparkContext, rdds.filterNot(_.partitions.isEmpty))
       case _ =>
         // This union has a known, index-co-locatable partitioning, i.e., its children have the
         // same partitioning in semantics so this union can choose not to change the partitioning

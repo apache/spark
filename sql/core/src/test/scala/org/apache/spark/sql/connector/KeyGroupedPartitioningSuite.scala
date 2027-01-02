@@ -3873,6 +3873,36 @@ class KeyGroupedPartitioningSuite
     }
   }
 
+  test("SPARK-63488: a keyed union concatenates partitions even when AQE reuses the shuffle") {
+    withSQLConf(
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "true",
+        SQLConf.EXCHANGE_REUSE_ENABLED.key -> "true",
+        SQLConf.UNION_OUTPUT_PARTITIONING.key -> "true",
+        SQLConf.V2_BUCKETING_SHUFFLE_ENABLED.key -> "true",
+        SQLConf.V2_BUCKETING_PARTIALLY_CLUSTERED_DISTRIBUTION_ENABLED.key -> "false") {
+      createTable(items, Array(Column.create("id", LongType)), Array(identity("id")))
+      sql(s"INSERT INTO testcat.ns.$items VALUES (0), (1)")
+
+      // Both anti joins shuffle ids onto the table's keys. AQE finds both filtered ranges
+      // empty and removes the joins, leaving the same keyed shuffle on both union legs.
+      val ids = spark.range(2)
+      val keyed = spark.table(s"testcat.ns.$items")
+      val lower = ids.join(keyed.join(ids.where("id < 0"), "id"), "id", "left_anti")
+      val upper = ids.join(keyed.join(ids.where("id >= 2"), "id"), "id", "left_anti")
+      val df = lower.union(upper).groupBy("id").count()
+      checkAnswer(df, Seq(Row(0L, 2L), Row(1L, 2L)))
+
+      val plan = df.queryExecution.executedPlan
+      val unions = collect(plan) { case u: UnionExec => u }
+      assert(unions.size == 1, plan.toString)
+      val union = unions.head
+      assert(union.outputPartitioning.isInstanceOf[physical.KeyedPartitioning], plan.toString)
+      assert(union.children.forall(_.isInstanceOf[ShuffleQueryStageExec]), plan.toString)
+      assert(collect(union) { case r: ReusedExchangeExec => r }.nonEmpty, plan.toString)
+      assert(union.execute().getNumPartitions == union.outputPartitioning.numPartitions)
+    }
+  }
+
   test("SPARK-59121: a union does not merge an already reduced partitioning") {
     createBucketedIdTables(12, 8)
 
