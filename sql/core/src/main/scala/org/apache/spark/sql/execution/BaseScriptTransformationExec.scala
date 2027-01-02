@@ -20,6 +20,7 @@ package org.apache.spark.sql.execution
 import java.io.{BufferedReader, File, InputStream, InputStreamReader, OutputStream}
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
+import java.util.regex.Pattern
 
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
@@ -140,10 +141,20 @@ trait BaseScriptTransformationExec extends UnaryExecNode {
       val reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8))
 
       val outputRowFormat = ioschema.outputRowFormatMap("TOK_TABLEROWFORMATFIELD")
+      // The writer joins fields with the delimiter literally, so split on it literally too:
+      // String.split reads it as a regex. A delimiter without regex metacharacters splits alike.
+      val splitOutputRow: String => Array[String] =
+        if (outputRowFormat.exists(c => ".$|()[]{}^?*+\\".indexOf(c) >= 0) &&
+            !conf.getConf(SQLConf.LEGACY_SCRIPT_TRANSFORMATION_REGEX_FIELD_DELIMITER)) {
+          val fieldDelimiter = Pattern.compile(outputRowFormat, Pattern.LITERAL)
+          line => fieldDelimiter.split(line, -1)
+        } else {
+          line => line.split(outputRowFormat, -1)
+        }
       val processRowWithoutSerde = if (!ioschema.schemaLess) {
         prevLine: String =>
           new GenericInternalRow(
-            prevLine.split(outputRowFormat, -1).padTo(outputFieldWriters.size, null)
+            splitOutputRow(prevLine).padTo(outputFieldWriters.size, null)
               .zip(outputFieldWriters)
               .map { case (data, writer) => writer(data) })
       } else {
@@ -154,7 +165,7 @@ trait BaseScriptTransformationExec extends UnaryExecNode {
         val kvWriter = CatalystTypeConverters.createToCatalystConverter(StringType)
         prevLine: String =>
           new GenericInternalRow(
-            prevLine.split(outputRowFormat, -1).slice(0, 2).padTo(2, null)
+            splitOutputRow(prevLine).slice(0, 2).padTo(2, null)
               .map(kvWriter))
       }
 
