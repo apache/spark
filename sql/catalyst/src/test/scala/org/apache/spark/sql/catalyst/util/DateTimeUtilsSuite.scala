@@ -915,13 +915,33 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     // 2018-11-04 was the last Brazilian DST start; the offset jumped from -3
     // to -2 at exactly midnight local. The local times 00:00-00:59 on this
     // date did not exist, so DAY truncation must resolve the gap forward to
-    // 01:00 BRST. Exercises the fast path's DST-fallback for midnight gaps.
+    // 01:00 BRST.
     val zone = getZoneId("America/Sao_Paulo")
     val ts = DateTimeUtils.stringToTimestamp(
       UTF8String.fromString("2018-11-04T12:00:00-02:00"), zone).get
     val expected = DateTimeUtils.stringToTimestamp(
       UTF8String.fromString("2018-11-04T01:00:00-02:00"), zone).get
     assert(DateTimeUtils.truncTimestamp(ts, DateTimeUtils.TRUNC_TO_DAY, zone) === expected)
+  }
+
+  test("SPARK-63368: truncating to DAY uses the first midnight in an overlap") {
+    val zone = getZoneId("America/Havana")
+    def atUtc(time: String): Long = instantToMicros(Instant.parse(s"2020-11-01T${time}:00Z"))
+
+    // Both 04:30 and 05:30 UTC are 00:30 local time on opposite sides of the rollback.
+    Seq("04:30", "05:30", "06:30").foreach { time =>
+      assert(truncTimestamp(atUtc(time), TRUNC_TO_DAY, zone) === atUtc("04:00"))
+    }
+    assert(truncTimestamp(atUtc("05:30"), TRUNC_TO_HOUR, zone) === atUtc("05:00"))
+  }
+
+  test("SPARK-63368: truncating to DAY uses the first valid time after a gap spanning midnight") {
+    // The clock jumped from 23:30 to 00:30. Shifting midnight by the full gap would
+    // produce 01:00, later than the input at 00:45.
+    val zone = getZoneId("America/Toronto")
+    val ts = instantToMicros(Instant.parse("1919-03-31T04:45:00Z"))
+    val expected = instantToMicros(Instant.parse("1919-03-31T04:30:00Z"))
+    assert(truncTimestamp(ts, TRUNC_TO_DAY, zone) === expected)
   }
 
   test("truncTimestamp date-level units across DST boundaries") {
@@ -951,7 +971,7 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     // Pacific/Apia jumped from UTC-11 to UTC+13 on 2011-12-30, skipping the
     // local date Dec 30 entirely. Verify that DAY truncation at a clean,
     // post-transition, no-DST instant (June 2012, austral winter, +13)
-    // resolves to local midnight via the fast path.
+    // resolves to local midnight.
     val zone = getZoneId("Pacific/Apia")
     val ts = DateTimeUtils.stringToTimestamp(
       UTF8String.fromString("2012-06-15T13:00:00+13:00"), zone).get
