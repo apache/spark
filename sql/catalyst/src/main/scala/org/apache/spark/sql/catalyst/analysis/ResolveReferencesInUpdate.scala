@@ -18,7 +18,6 @@
 package org.apache.spark.sql.catalyst.analysis
 
 import org.apache.spark.sql.catalyst.SQLConfHelper
-import org.apache.spark.sql.catalyst.expressions.{Expression, LambdaFunction}
 import org.apache.spark.sql.catalyst.plans.logical.{Assignment, UpdateTable}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.resolveColumnDefaultInAssignmentValue
 import org.apache.spark.sql.connector.catalog.CatalogManager
@@ -51,7 +50,7 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
 
     val newAssignments = assignments.map { assign =>
       val resolvedKey = assign.key match {
-        case c if !c.resolved =>
+        case c if !c.resolved && !checkTargets =>
           resolveExprInAssignment(c, u)
         case o => o
       }
@@ -81,8 +80,7 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
       resolved
     }
 
-    // `CheckAnalysis` reports a name in a value that is not resolved.
-    if (checkValues && !newAssignments.exists(a => hasUnresolvedName(a.value))) {
+    if (checkValues) {
       AssignmentTargetResolution.checkOverlappingKeys(newAssignments)
     }
 
@@ -102,17 +100,8 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
     val resolved = AssignmentTargetResolution.resolveKey(assign)(resolveExprInAssignment(_, u))
     resolved.key match {
       case _: UnresolvedAttribute if u.skipSchemaResolution =>
-      case key if !key.resolved =>
-        AssignmentTargetResolution.failColumnNotFound(key, u.table.output)
-      case _ =>
+      case key => AssignmentTargetResolution.checkColumnFound(key, u.table.output)
     }
     resolved
-  }
-
-  // The names in a lambda function are resolved by another rule.
-  private def hasUnresolvedName(value: Expression): Boolean = value match {
-    case _: UnresolvedAttribute => true
-    case _: LambdaFunction => false
-    case other => other.children.exists(hasUnresolvedName)
   }
 }

@@ -2296,9 +2296,8 @@ class Analyzer(
             assignment, mergeInto.withSchemaEvolution) {
             resolveMergeExpr(_, Project(Nil, mergeInto.targetTable), throws)
           }
-          if (throws && !withKey.key.resolved) {
-            AssignmentTargetResolution.failColumnNotFound(
-              withKey.key, mergeInto.targetTable.output)
+          if (throws) {
+            AssignmentTargetResolution.checkColumnFound(withKey.key, mergeInto.targetTable.output)
           }
           withKey
         }

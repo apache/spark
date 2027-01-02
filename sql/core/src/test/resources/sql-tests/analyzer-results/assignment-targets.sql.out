@@ -329,7 +329,14 @@ org.apache.spark.sql.AnalysisException
   "messageParameters" : {
     "fieldName" : "`nosuch`",
     "fields" : "`a`, `b`, `c`"
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 9,
+    "stopIndex" : 16,
+    "fragment" : "s.nosuch"
+  } ]
 }
 
 
@@ -343,7 +350,14 @@ org.apache.spark.sql.AnalysisException
   "messageParameters" : {
     "base" : "\"variablereference(system.session.i=CAST(NULL AS INT))\"",
     "other" : "\"INT\""
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 9,
+    "stopIndex" : 11,
+    "fragment" : "i.a"
+  } ]
 }
 
 
@@ -356,7 +370,14 @@ org.apache.spark.sql.AnalysisException
   "sqlState" : "42000",
   "messageParameters" : {
     "extraction" : "\"0\""
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 9,
+    "stopIndex" : 12,
+    "fragment" : "s[0]"
+  } ]
 }
 
 
@@ -370,7 +391,14 @@ org.apache.spark.sql.AnalysisException
   "messageParameters" : {
     "expr" : "\"variablereference(system.session.arr=ARRAY(NAMED_STRUCT('f', 1)))\"",
     "field" : "`f`"
-  }
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 9,
+    "stopIndex" : 13,
+    "fragment" : "arr.f"
+  } ]
 }
 
 

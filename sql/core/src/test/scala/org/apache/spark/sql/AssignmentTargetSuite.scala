@@ -43,6 +43,14 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  /** Checks the text that the error points to. */
+  private def checkContext(statement: String, condition: String, fragment: String): Unit =
+    withClue(s"$statement: ") {
+      val e = intercept[AnalysisException](spark.sql(statement))
+      assert(e.getCondition === condition)
+      assert(e.getQueryContext.map(_.fragment()).toSeq === Seq(fragment))
+    }
+
   private def checkCondition(statement: String, condition: String): Unit =
     checkTargetError(statement, condition, Map.empty)
 
@@ -303,6 +311,9 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     checkCondition("SET VAR sa.f = 5", "INVALID_EXTRACT_FIELD")
     checkCondition("SET VAR sa['f'] = 5", "INVALID_EXTRACT_FIELD")
     checkCondition("SET VAR sa.z = 5", "FIELD_NOT_FOUND")
+    checkContext("SET VAR i = 1, s.z = 1", "FIELD_NOT_FOUND", "s.z")
+    checkContext("SET VAR s['c'].z = 1", "FIELD_NOT_FOUND", "s['c'].z")
+    checkContext("SET VAR sa.f = 1", "INVALID_EXTRACT_FIELD", "sa.f")
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
       checkCondition("SET VAR s.A = 7", "FIELD_NOT_FOUND")
     }
@@ -382,6 +393,10 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     checkInvalidDefault("SET VAR i = 1, i = 2, s.a = DEFAULT", "`s`.`a`")
     checkInvalidDefault("SET VAR s.a = DEFAULT, s.b = UNSET", "`s`.`a`")
     checkInvalidUnset("SET VAR s.b = UNSET, s.a = DEFAULT", "`s`.`b`")
+    checkCondition("SET VAR s.a = DEFAULT + 1, i = UNSET", "DEFAULT_PLACEMENT_INVALID")
+    checkInvalidUnset("SET VAR i = UNSET, s.a = DEFAULT + 1", "`i`")
+    // The name of the first value is `default`.
+    checkCondition("SET VAR s = DEFAULT, i = default.a", "UNRESOLVED_COLUMN.WITHOUT_SUGGESTION")
     checkCondition("SET VAR s.a = DEFAULT, s.z = 1", "FIELD_NOT_FOUND")
 
     sql("SET VAR s.a = 9, i = 3")
@@ -497,6 +512,8 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
         checkCondition(statement("sa.f = 1"), "INVALID_EXTRACT_FIELD")
         checkCondition(statement("sa['f'] = 1"), "INVALID_EXTRACT_FIELD")
         checkCondition(statement("sa.z = 1"), "FIELD_NOT_FOUND")
+        checkContext(statement("n = 1, s['z'] = 1"), "FIELD_NOT_FOUND", "s['z']")
+        checkContext(statement("t.sa.f = 1"), "INVALID_EXTRACT_FIELD", "t.sa.f = 1")
         checkCondition(statement("arr.f = 1"), "INVALID_EXTRACT_FIELD")
 
         checkUnsupportedTarget(statement("t.arr[t.n] = 5"), "`t`.`arr`[t.n]")
@@ -509,11 +526,47 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("MERGE with the DataFrame API assigns to struct fields") {
+    import testImplicits._
+    def mergeUpdate(keys: String*)(configure: MergeIntoWriter[Row] => MergeIntoWriter[Row]): Unit =
+      configure(Seq((1, 5)).toDF("k", "v").mergeInto("cat.t", $"cat.t.id" === $"k"))
+        .whenMatched().update(keys.map(_ -> functions.lit(77)).toMap).merge()
+    def check(condition: String, keys: String*): Unit =
+      Seq[MergeIntoWriter[Row] => MergeIntoWriter[Row]](identity, _.withSchemaEvolution())
+        .foreach { configure =>
+          val e = intercept[AnalysisException](mergeUpdate(keys: _*)(configure))
+          assert(e.getCondition === condition, keys)
+        }
+    withTargetTable {
+      mergeUpdate("s['a']", "s['c'].x")(identity)
+      checkTable(Row(77, "one", Row(77, 20)), null)
+      mergeUpdate("s['c']['y']", "s.b")(_.withSchemaEvolution())
+      checkTable(Row(77, "77", Row(77, 77)), null)
+      check("UNRESOLVED_COLUMN.WITH_SUGGESTION", "nosuch['a']")
+      check("FIELD_NOT_FOUND", "s['z']")
+      check("DUPLICATE_ASSIGNMENTS", "s.a", "s['a']")
+      check("OVERLAPPING_ASSIGNMENTS", "s.c", "s['c'].x")
+      intercept[AnalysisException](mergeUpdate("upper(s.b)")(identity))
+    }
+  }
+
+  test("UPDATE and MERGE with a field of a VOID column") {
+    withTable("cat.t") {
+      sql("CREATE TABLE cat.t (id INT, v VOID)")
+      Seq[String => String](update, merge, a => withEvolution(merge(a))).foreach { statement =>
+        checkCondition(statement("v.x = 1"), "INVALID_EXTRACT_BASE_FIELD_TYPE")
+        checkCondition(statement("t.v.x.y = 1"), "INVALID_EXTRACT_BASE_FIELD_TYPE")
+      }
+    }
+  }
+
   test("UPDATE of a table that accepts any schema") {
     withTable("cat.t") {
       sql("CREATE TABLE cat.t (id INT, s STRUCT<a: INT>) " +
         "TBLPROPERTIES ('accept-any-schema' = 'true')")
       // The table can have its own rules for a new column, but not for a part of one.
+      checkCondition("UPDATE cat.t SET nosuch = 1", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+      checkCondition("UPDATE cat.t SET user = 'x'", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
       checkCondition("UPDATE cat.t SET nosuch[0] = 1", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
       checkCondition("UPDATE cat.t SET nosuch = UNSET", "UNRESOLVED_COLUMN.WITH_SUGGESTION")
       checkDuplicate("UPDATE cat.t SET s.a = 1, s['a'] = 2", "`s`.`a`, `s`['a']")
@@ -552,6 +605,8 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
       checkUnsupported("t.m.a = u.v", "`t`.`m`.`a`")
       checkUnsupported("t.n = UNSET", "`t`.`n`")
       checkDuplicate(withEvolution(merge("t.s.a = 1, s.a = 2")), "`t`.`s`.`a`, `s`.`a`")
+      checkCondition(
+        withEvolution(merge("t.s.a = nosuch, s.a = 2")), "UNRESOLVED_COLUMN.WITH_SUGGESTION")
       checkInvalidDefault(withEvolution(merge("t.s.a = DEFAULT")), "`t`.`s`.`a`")
 
       sql(withEvolution(merge("t.s.a = u.v")))

@@ -147,7 +147,11 @@ class ResolveColumnDefaultInCommandInputQuery(val catalogManager: CatalogManager
           p.projectList.length <= defaultValues.length =>
         val newProjectList = p.projectList.zipWithIndex.map {
           case (u: UnresolvedAttribute, i) if isExplicitDefaultColumn(u) =>
-            Alias(defaultValues(i)(u.origin), u.name)()
+            val alias = Alias(defaultValues(i)(u.origin), u.name)()
+            if (AssignmentTargetResolution.isAssignedValue(u)) {
+              AssignmentTargetResolution.markAssignedValue(alias)
+            }
+            alias
           case (other, _) if containsExplicitDefaultColumn(other) =>
             throw QueryCompilationErrors
               .defaultReferencesNotAllowedInComplexExpressionsInInsertValuesList()
