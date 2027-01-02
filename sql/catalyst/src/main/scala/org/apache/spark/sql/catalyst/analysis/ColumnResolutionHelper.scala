@@ -463,17 +463,15 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
     if (literalFunctionsFirst) {
       return resolved
     }
-    // A grouping key that is not resolved yet is an `UnresolvedAttribute`, so it is matched by
-    // name.
-    def isGrouped(column: Expression): Boolean = agg.groupingExpressions.exists(_.exists {
-      case a: Attribute => a.semanticEquals(column) ||
-        column.isInstanceOf[Attribute] &&
-          conf.resolver(a.name, column.asInstanceOf[Attribute].name)
-      case other => other.semanticEquals(column)
-    })
+    // As in `buildAggExprList`, a part of `expr` that is a whole grouping expression keeps its
+    // columns, so `current_date + 1` for `GROUP BY current_date + 1` is grouped, and a column
+    // inside it alone is not.
     def toLiteralFunctions(expr: Expression): Expression = expr match {
+      case _ if !expr.containsPattern(TEMP_RESOLVED_COLUMN) => expr
       case _: AggregateExpression | _: UnresolvedFunction => expr
-      case t: TempResolvedColumn if !t.hasTried && !isGrouped(t.child) =>
+      case grouping if grouping.resolved &&
+          agg.groupingExpressions.exists(grouping.semanticEquals) => grouping
+      case t: TempResolvedColumn if !t.hasTried =>
         LiteralFunctionResolution.resolve(t.nameParts).map {
           case Alias(child, _) => child
           case other => other
