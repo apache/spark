@@ -78,8 +78,8 @@ private[deploy] class ExecutorRunner(
     workerThread = new Thread("ExecutorRunner for " + fullId) {
       override def run(): Unit = { fetchAndRunExecutor() }
     }
-    workerThread.start()
-    // Shutdown hook that kills actors on shutdown.
+    // Shutdown hook that kills actors on shutdown. Register it before starting the thread, which
+    // removes it once the executor process has exited.
     shutdownHook = ShutdownHookManager.addShutdownHook { () =>
       // It's possible that we arrive here before calling `fetchAndRunExecutor`, then `state` will
       // be `ExecutorState.LAUNCHING`. In this case, we should set `state` to `FAILED`.
@@ -87,6 +87,7 @@ private[deploy] class ExecutorRunner(
         state = ExecutorState.FAILED
       }
       killProcess("Worker shutting down") }
+    workerThread.start()
   }
 
   /**
@@ -209,6 +210,9 @@ private[deploy] class ExecutorRunner(
         logError("Error running executor", e)
         state = ExecutorState.FAILED
         killProcess(s"Error running executor: $e")
+    } finally {
+      // Otherwise the hook keeps a reference to this runner until the worker shuts down.
+      ShutdownHookManager.removeShutdownHook(shutdownHook)
     }
   }
 }
