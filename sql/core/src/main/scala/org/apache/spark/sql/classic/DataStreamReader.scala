@@ -123,7 +123,7 @@ final class DataStreamReader private[sql](sparkSession: SparkSession)
     val identifier = sparkSession.sessionState.sqlParser.parseMultipartIdentifier(tableName)
     val options = new CaseInsensitiveStringMap(extraOptions.toMap.asJava)
     val changelogContext = ChangelogContextUtils.fromOptions(
-      options, sparkSession.sessionState.conf.sessionLocalTimeZone)
+      options, sparkSession.sessionState.conf.sessionLocalTimeZone, isStreaming = true)
     val unresolved = UnresolvedRelation(identifier, options, isStreaming = true)
     val changes = RelationChanges(unresolved, changelogContext)
     val plan = NamedStreamingRelation.withUserProvidedName(changes, userProvidedSourceName)

@@ -46,10 +46,13 @@ object ChangelogContextUtils {
   /**
    * Build a [[ChangelogContext]] from the options specified via `.option()` calls on
    * `DataFrameReader` or `DataStreamReader`.
+   *
+   * @param isStreaming whether the options come from a streaming read
    */
   def fromOptions(
       options: CaseInsensitiveStringMap,
-      sessionLocalTimeZone: String): ChangelogContext = {
+      sessionLocalTimeZone: String,
+      isStreaming: Boolean): ChangelogContext = {
     val startVersion = Option(options.get(STARTING_VERSION))
     val endVersion = Option(options.get(ENDING_VERSION))
     val startTimestamp = Option(options.get(STARTING_TIMESTAMP))
@@ -92,7 +95,7 @@ object ChangelogContextUtils {
       new UnboundedRange()
     }
 
-    new ChangelogContext(range, deduplicationMode, computeUpdates)
+    new ChangelogContext(range, deduplicationMode, computeUpdates, isStreaming)
   }
 
   def parseDeduplicationMode(options: CaseInsensitiveStringMap): DeduplicationMode = {

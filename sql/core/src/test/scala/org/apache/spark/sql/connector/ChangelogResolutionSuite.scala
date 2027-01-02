@@ -19,9 +19,10 @@ package org.apache.spark.sql.connector
 
 import java.util.Collections
 
+import org.apache.spark.SparkException
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.ResolveChangelogTable
+import org.apache.spark.sql.catalyst.analysis.{RelationChanges, ResolveChangelogTable, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Window}
 import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.classic.Dataset
@@ -378,6 +379,7 @@ class ChangelogResolutionSuite extends SharedSparkSession {
         case r: StreamingRelationV2 => r.extraOptions
       }.get
       assert(cat.loadChangelogCalls.size == 1)
+      assert(cat.lastChangelogContext.get.isStreaming == streaming)
       assert(cat.lastOptions.get.size() == 1)
       assert(cat.lastOptions.get.get("branch") == "Main")
       assert(options.get("branch") == "Main")
@@ -458,6 +460,42 @@ class ChangelogResolutionSuite extends SharedSparkSession {
     assert(refreshedChanges.head.changelog eq refreshedChanges(1).changelog)
     assert(refreshedChanges.map(_.changelogContext) == changelogs.map(_.changelogContext))
     assert(refreshedChanges.forall(_.resolved))
+  }
+
+  test("CDC metadata loads isolate batch and streaming reads") {
+    val cat = cdcCatalog
+    cat.resetLoadChangelogCalls()
+    val tableName = s"$cdcCatalogName.test_table"
+    val analyzed = sql(s"SELECT id FROM STREAM $tableName CHANGES FROM VERSION 1 UNION ALL " +
+      s"SELECT id FROM $tableName CHANGES FROM VERSION 1").queryExecution.analyzed
+    val streaming = analyzed.collectFirst {
+      case r: StreamingRelationV2 => r.table.asInstanceOf[ChangelogTable]
+    }.get
+    val batch = analyzed.collectFirst {
+      case r: DataSourceV2Relation => r.table.asInstanceOf[ChangelogTable]
+    }.get
+    assert(streaming.changelogContext.isStreaming)
+    assert(!batch.changelogContext.isStreaming)
+    assert(streaming.changelog ne batch.changelog)
+    assert(cat.loadChangelogCalls.map(_._1.isStreaming).sorted == Seq(false, true))
+  }
+
+  test("CDC resolution rejects a context whose read mode differs from its relation") {
+    val relation = UnresolvedRelation(
+      Seq(cdcCatalogName, "test_table"), CaseInsensitiveStringMap.empty(), isStreaming = true)
+    val context = new ChangelogContext(
+      new ChangelogRange.UnboundedRange(),
+      ChangelogContext.DeduplicationMode.NONE,
+      false,
+      false)
+    checkError(
+      intercept[SparkException] {
+        Dataset.ofRows(spark, RelationChanges(relation, context))
+      },
+      condition = "INTERNAL_ERROR",
+      sqlState = Some("XX000"),
+      parameters = Map("message" -> (s"The changelog context of $cdcCatalogName.test_table " +
+        "has isStreaming = false, but its relation has isStreaming = true.")))
   }
 
   test("ordinary and CDC metadata caches remain separate") {

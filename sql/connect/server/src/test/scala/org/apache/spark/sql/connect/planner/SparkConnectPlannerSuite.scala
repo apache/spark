@@ -34,7 +34,7 @@ import org.apache.spark.connect.proto.Expression.{Alias, ExpressionString, Unres
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationChanges, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoders, ExpressionEncoder}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.logical
@@ -172,6 +172,20 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val res = transform(proto.Relation.newBuilder.setRead(readWithTable).build())
     assert(res !== null)
     assert(res.nodeName == "UnresolvedRelation")
+  }
+
+  test("changelog context preserves batch and streaming query modes") {
+    for (isStreaming <- Seq(false, true)) {
+      val changes = proto.RelationChanges
+        .newBuilder()
+        .setUnparsedIdentifier("db.orders")
+        .setIsStreaming(isStreaming)
+        .putOptions("startingVersion", "1")
+      val plan = transform(proto.Relation.newBuilder().setRelationChanges(changes).build())
+        .asInstanceOf[RelationChanges]
+      assert(plan.relation.asInstanceOf[UnresolvedRelation].isStreaming == isStreaming)
+      assert(plan.changelogContext.isStreaming == isStreaming)
+    }
   }
 
   test("streaming table source name") {

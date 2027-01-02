@@ -36,7 +36,9 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
 
   test("version range with both start and end") {
     val info = ChangelogContextUtils.fromOptions(
-      makeOptions("startingVersion" -> "1", "endingVersion" -> "5"), testTimeZone)
+      makeOptions("startingVersion" -> "1", "endingVersion" -> "5"),
+      testTimeZone,
+      isStreaming = false)
     val range = info.range().asInstanceOf[ChangelogRange.VersionRange]
     assert(range.startingVersion() == "1")
     assert(range.endingVersion().get() == "5")
@@ -46,7 +48,7 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
 
   test("version range with only start") {
     val info = ChangelogContextUtils.fromOptions(
-      makeOptions("startingVersion" -> "10"), testTimeZone)
+      makeOptions("startingVersion" -> "10"), testTimeZone, isStreaming = false)
     val range = info.range().asInstanceOf[ChangelogRange.VersionRange]
     assert(range.startingVersion() == "10")
     assert(!range.endingVersion().isPresent)
@@ -56,15 +58,16 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
     checkError(
       intercept[AnalysisException] {
         ChangelogContextUtils.fromOptions(
-          makeOptions("endingVersion" -> "5"), testTimeZone)
+          makeOptions("endingVersion" -> "5"), testTimeZone, isStreaming = false)
       },
-      condition = "INVALID_CDC_OPTION.MISSING_STARTING_VERSION")
+      condition = "INVALID_CDC_OPTION.MISSING_STARTING_VERSION",
+      sqlState = Some("42K03"))
   }
 
   test("timestamp range with both start and end") {
     val info = ChangelogContextUtils.fromOptions(
       makeOptions("startingTimestamp" -> "2026-01-01", "endingTimestamp" -> "2026-02-01"),
-      testTimeZone)
+      testTimeZone, isStreaming = false)
     val range = info.range().asInstanceOf[ChangelogRange.TimestampRange]
     assert(range.endingTimestamp().isPresent)
     assert(range.startingBoundInclusive())
@@ -73,7 +76,7 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
 
   test("timestamp range with only start") {
     val info = ChangelogContextUtils.fromOptions(
-      makeOptions("startingTimestamp" -> "2026-01-01"), testTimeZone)
+      makeOptions("startingTimestamp" -> "2026-01-01"), testTimeZone, isStreaming = false)
     val range = info.range().asInstanceOf[ChangelogRange.TimestampRange]
     assert(!range.endingTimestamp().isPresent)
   }
@@ -82,9 +85,10 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
     checkError(
       intercept[AnalysisException] {
         ChangelogContextUtils.fromOptions(
-          makeOptions("endingTimestamp" -> "2026-02-01"), testTimeZone)
+          makeOptions("endingTimestamp" -> "2026-02-01"), testTimeZone, isStreaming = false)
       },
-      condition = "INVALID_CDC_OPTION.MISSING_STARTING_TIMESTAMP")
+      condition = "INVALID_CDC_OPTION.MISSING_STARTING_TIMESTAMP",
+      sqlState = Some("42K03"))
   }
 
   test("cannot mix version and timestamp range") {
@@ -92,36 +96,37 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
       intercept[AnalysisException] {
         ChangelogContextUtils.fromOptions(
           makeOptions("startingVersion" -> "1", "startingTimestamp" -> "2026-01-01"),
-          testTimeZone)
+          testTimeZone, isStreaming = false)
       },
-      condition = "INVALID_CDC_OPTION.CONFLICTING_RANGE_TYPES")
+      condition = "INVALID_CDC_OPTION.CONFLICTING_RANGE_TYPES",
+      sqlState = Some("42K03"))
   }
 
   test("unbounded range when no version or timestamp specified") {
-    val info = ChangelogContextUtils.fromOptions(makeOptions(), testTimeZone)
+    val info = ChangelogContextUtils.fromOptions(makeOptions(), testTimeZone, isStreaming = false)
     assert(info.range().isInstanceOf[ChangelogRange.UnboundedRange])
   }
 
   test("deduplication mode - none") {
     val info = ChangelogContextUtils.fromOptions(
-      makeOptions("deduplicationMode" -> "none"), testTimeZone)
+      makeOptions("deduplicationMode" -> "none"), testTimeZone, isStreaming = false)
     assert(info.deduplicationMode() == ChangelogContext.DeduplicationMode.NONE)
   }
 
   test("deduplication mode - dropCarryovers (default)") {
-    val info = ChangelogContextUtils.fromOptions(makeOptions(), testTimeZone)
+    val info = ChangelogContextUtils.fromOptions(makeOptions(), testTimeZone, isStreaming = false)
     assert(info.deduplicationMode() == ChangelogContext.DeduplicationMode.DROP_CARRYOVERS)
   }
 
   test("deduplication mode - netChanges") {
     val info = ChangelogContextUtils.fromOptions(
-      makeOptions("deduplicationMode" -> "netChanges"), testTimeZone)
+      makeOptions("deduplicationMode" -> "netChanges"), testTimeZone, isStreaming = false)
     assert(info.deduplicationMode() == ChangelogContext.DeduplicationMode.NET_CHANGES)
   }
 
   test("deduplication mode - case insensitive") {
     val info = ChangelogContextUtils.fromOptions(
-      makeOptions("deduplicationMode" -> "DROPCARRYOVERS"), testTimeZone)
+      makeOptions("deduplicationMode" -> "DROPCARRYOVERS"), testTimeZone, isStreaming = false)
     assert(info.deduplicationMode() == ChangelogContext.DeduplicationMode.DROP_CARRYOVERS)
   }
 
@@ -129,20 +134,21 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
     checkError(
       intercept[AnalysisException] {
         ChangelogContextUtils.fromOptions(
-          makeOptions("deduplicationMode" -> "invalid"), testTimeZone)
+          makeOptions("deduplicationMode" -> "invalid"), testTimeZone, isStreaming = false)
       },
       condition = "INVALID_CDC_OPTION.INVALID_DEDUPLICATION_MODE",
+      sqlState = Some("42K03"),
       parameters = Map("mode" -> "invalid"))
   }
 
   test("computeUpdates option") {
     val info = ChangelogContextUtils.fromOptions(
-      makeOptions("computeUpdates" -> "true"), testTimeZone)
+      makeOptions("computeUpdates" -> "true"), testTimeZone, isStreaming = false)
     assert(info.computeUpdates())
   }
 
   test("computeUpdates defaults to false") {
-    val info = ChangelogContextUtils.fromOptions(makeOptions(), testTimeZone)
+    val info = ChangelogContextUtils.fromOptions(makeOptions(), testTimeZone, isStreaming = false)
     assert(!info.computeUpdates())
   }
 
@@ -153,7 +159,7 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
         "endingVersion" -> "5",
         "startingBoundInclusive" -> "false",
         "endingBoundInclusive" -> "false"),
-      testTimeZone)
+      testTimeZone, isStreaming = false)
     val range = info.range().asInstanceOf[ChangelogRange.VersionRange]
     assert(!range.startingBoundInclusive())
     assert(!range.endingBoundInclusive())
@@ -163,9 +169,10 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
     checkError(
       intercept[AnalysisException] {
         ChangelogContextUtils.fromOptions(
-          makeOptions("startingTimestamp" -> "not-a-timestamp"), testTimeZone)
+          makeOptions("startingTimestamp" -> "not-a-timestamp"), testTimeZone, isStreaming = false)
       },
       condition = "INVALID_CDC_OPTION.INVALID_TIMESTAMP",
+      sqlState = Some("42K03"),
       parameters = Map("timestamp" -> "not-a-timestamp"))
   }
 
@@ -178,7 +185,7 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
     val expectedPstMicros = 1767254400000000L
 
     val utcInfo = ChangelogContextUtils.fromOptions(
-      makeOptions("startingTimestamp" -> tsStr), "UTC")
+      makeOptions("startingTimestamp" -> tsStr), "UTC", isStreaming = false)
     val utcRange =
       utcInfo.range().asInstanceOf[ChangelogRange.TimestampRange]
     assert(utcRange.startingTimestamp() === expectedUtcMicros)
@@ -187,11 +194,18 @@ class ChangelogContextUtilsSuite extends SparkFunSuite with SQLHelper {
         SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
       val laInfo = ChangelogContextUtils.fromOptions(
         makeOptions("startingTimestamp" -> tsStr),
-        SQLConf.get.sessionLocalTimeZone)
+        SQLConf.get.sessionLocalTimeZone, isStreaming = false)
       val laRange =
         laInfo.range().asInstanceOf[ChangelogRange.TimestampRange]
       assert(laRange.startingTimestamp() === expectedPstMicros)
     }
   }
 
+  test("read mode is carried by the context") {
+    Seq(false, true).foreach { isStreaming =>
+      val info = ChangelogContextUtils.fromOptions(
+        makeOptions("startingVersion" -> "1"), testTimeZone, isStreaming)
+      assert(info.isStreaming() == isStreaming)
+    }
+  }
 }

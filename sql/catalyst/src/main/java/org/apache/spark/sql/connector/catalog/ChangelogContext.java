@@ -58,14 +58,35 @@ public class ChangelogContext {
   private final ChangelogRange range;
   private final DeduplicationMode deduplicationMode;
   private final boolean computeUpdates;
+  private final boolean isStreaming;
 
+  /** Creates the context of a batch CDC query. */
   public ChangelogContext(
       ChangelogRange range,
       DeduplicationMode deduplicationMode,
       boolean computeUpdates) {
+    this(range, deduplicationMode, computeUpdates, false);
+  }
+
+  /**
+   * Creates the context of a batch or streaming CDC query.
+   *
+   * @param range the version or timestamp range to read; not null
+   * @param deduplicationMode how Spark post-processes the raw changes; not null
+   * @param computeUpdates whether to derive update_preimage/update_postimage from insert/delete
+   *                       pairs
+   * @param isStreaming whether the query reads a stream of changes
+   * @since 4.5.0
+   */
+  public ChangelogContext(
+      ChangelogRange range,
+      DeduplicationMode deduplicationMode,
+      boolean computeUpdates,
+      boolean isStreaming) {
     this.range = range;
     this.deduplicationMode = deduplicationMode;
     this.computeUpdates = computeUpdates;
+    this.isStreaming = isStreaming;
   }
 
   /** Returns the version/timestamp range for this CDC query. */
@@ -77,24 +98,36 @@ public class ChangelogContext {
   /** Whether to derive update_preimage/update_postimage from insert/delete pairs. */
   public boolean computeUpdates() { return computeUpdates; }
 
+  /**
+   * Whether this CDC query reads a stream of changes. A changelog loaded for a streaming query
+   * must report schema and post-processing properties that hold for all of its output, including
+   * commits not yet present when it is loaded. The mode describes this query, not the operations
+   * supported by the underlying table.
+   *
+   * @since 4.5.0
+   */
+  public boolean isStreaming() { return isStreaming; }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) return true;
     if (!(o instanceof ChangelogContext that)) return false;
     return computeUpdates == that.computeUpdates
+        && isStreaming == that.isStreaming
         && Objects.equals(range, that.range)
         && deduplicationMode == that.deduplicationMode;
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(range, deduplicationMode, computeUpdates);
+    return Objects.hash(range, deduplicationMode, computeUpdates, isStreaming);
   }
 
   @Override
   public String toString() {
     return "ChangelogContext{range=" + range +
         ", deduplicationMode=" + deduplicationMode +
-        ", computeUpdates=" + computeUpdates + "}";
+        ", computeUpdates=" + computeUpdates +
+        ", isStreaming=" + isStreaming + "}";
   }
 }

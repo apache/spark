@@ -599,6 +599,7 @@ class StreamRelationParserSuite extends AnalysisTest {
     assert(relationChanges.head.changelogContext.deduplicationMode() ==
       ChangelogContext.DeduplicationMode.DROP_CARRYOVERS)
     assert(!relationChanges.head.changelogContext.computeUpdates())
+    assert(relationChanges.head.changelogContext.isStreaming())
   }
 
   test("SPARK-60557: STREAM(t) CHANGES is an unbounded change feed, not an alias") {
