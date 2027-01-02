@@ -130,7 +130,8 @@ private[spark] class PythonWorkerFactory(
   @GuardedBy("self")
   private var daemonPort: Int = 0
   @GuardedBy("self")
-  private val daemonWorkers = new mutable.WeakHashMap[PythonWorker, PythonWorkerHandle]()
+  // Visible for testing
+  private[spark] val daemonWorkers = new mutable.WeakHashMap[PythonWorker, PythonWorkerHandle]()
   @GuardedBy("self")
   private var daemonSockPath: String = _
   @GuardedBy("self")
@@ -203,7 +204,10 @@ private[spark] class PythonWorkerFactory(
         while (idleWorkers.nonEmpty) {
           val worker = idleWorkers.dequeue()
           daemonWorkers.get(worker).foreach { workerHandle =>
-            if (workerHandle.isAlive()) {
+            // The channel of an idle worker can be closed while its process is still alive,
+            // e.g. by an interrupt of a thread that was writing to it. Such a worker is
+            // discarded like a dead one instead of failing the task that would reuse it.
+            if (workerHandle.isAlive() && worker.channel.isOpen) {
               try {
                 // A daemon worker is always handed out in non-blocking mode (see
                 // createWorker below). The pipelined Python UDF path temporarily switches
@@ -212,12 +216,12 @@ private[spark] class PythonWorkerFactory(
                 // task on the selector path would NPE on worker.selector (SPARK-57931).
                 return (worker.refreshNonBlocking(), Some(workerHandle))
               } catch {
-                case _: CancelledKeyException => /* pass */
+                case _: CancelledKeyException | _: ClosedChannelException => /* pass */
               }
             }
           }
           logWarning(log"Worker ${MDC(WORKER, worker)} " +
-            log"process from idle queue is dead, discarding.")
+            log"process from idle queue is dead or its channel is closed, discarding.")
           stopWorker(worker)
         }
       }

@@ -477,6 +477,39 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
     assert(!writerThread.isAlive)
   }
 
+  test("waiting for the pipelined writer to exit does not interrupt it") {
+    val interrupted = new AtomicBoolean(false)
+    val release = new CountDownLatch(1)
+    val writerTask = new BasePythonRunner.PipelinedWriterTask(() => {
+      try {
+        release.await()
+      } catch {
+        case _: InterruptedException => interrupted.set(true)
+      }
+    }, TaskContext.empty(), "test task")
+    // Before the pool has started the writer, it has not exited.
+    assert(!writerTask.awaitExitWithoutInterrupt(0))
+    val writerThread = startThread(writerTask.run())
+    eventually(timeout(1.minute)) {
+      assert(writerThread.getState == Thread.State.WAITING)
+    }
+    assert(!writerTask.awaitExitWithoutInterrupt(100))
+    release.countDown()
+    assert(writerTask.awaitExitWithoutInterrupt(TimeUnit.MINUTES.toMillis(1)))
+    assert(!interrupted.get)
+    // Stopping a writer that has exited does not interrupt its thread, which may still be
+    // returning from the last write to the worker.
+    writerTask.stopAndAwaitExit()
+    writerThread.join(TimeUnit.MINUTES.toMillis(1))
+    assert(!interrupted.get)
+
+    // A writer that was stopped before it started has exited as well.
+    val neverStarted =
+      new BasePythonRunner.PipelinedWriterTask(() => (), TaskContext.empty(), "test task")
+    neverStarted.stopAndAwaitExit()
+    assert(neverStarted.awaitExitWithoutInterrupt(0))
+  }
+
   test("SPARK-60113: an interrupt that arrives while stopping the writer is not passed on") {
     val writerTask =
       new BasePythonRunner.PipelinedWriterTask(() => (), TaskContext.empty(), "test task")
@@ -1877,6 +1910,111 @@ class BasePythonRunnerSuite extends SparkFunSuite with SharedSparkContext {
     // So does a writer that failed to produce the input, also after the kill.
     val inputFailure = new IOException("failed to read the input")
     assert(read(killed = true, inputFailure, whileWritingToWorker = false) eq inputFailure)
+  }
+
+  /**
+   * Runs `f` with a reader that is about to read the end of the output of a worker that can be
+   * reused, and with the flag that the reader sets when it releases the worker. `setUpWriter`
+   * is called with the worker and the writer first.
+   */
+  private def withReaderAtEndOfData(
+      setUpWriter: (PythonWorker, BasePythonRunner[Array[Byte], Array[Byte]]#Writer) => Unit)(
+      f: (() => Unit, AtomicBoolean) => Unit): Unit = {
+    // No accumulator updates, and the worker has read all its input.
+    val bytes = new ByteArrayOutputStream()
+    val out = new DataOutputStream(bytes)
+    out.writeInt(0)
+    out.writeInt(SpecialLengths.END_OF_STREAM)
+    out.flush()
+    withIdleWorker(blocking = true) { (worker, _) =>
+      val context = TaskContext.empty()
+      withRunnerAndWriter(worker, context) { (runner, anyWriter) =>
+        val writer = anyWriter.asInstanceOf[runner.Writer]
+        setUpWriter(worker, writer)
+        val releasedOrClosed = new AtomicBoolean(false)
+        class TestReaderIterator extends runner.ReaderIterator(
+            new DataInputStream(new ByteArrayInputStream(bytes.toByteArray)), writer, 0L,
+            SparkEnv.get, worker, None, releasedOrClosed, context, None) {
+          override protected def read(): Array[Byte] = null
+          def readEndOfData(): Unit = handleEndOfDataSection()
+        }
+        val reader = new TestReaderIterator()
+        f(() => reader.readEndOfData(), releasedOrClosed)
+      }
+    }
+  }
+
+  test("a worker is released for reuse only after its pipelined writer has exited") {
+    // Without a pipelined writer, the worker is released right away.
+    withReaderAtEndOfData((_, _) => ()) { (readEndOfData, released) =>
+      readEndOfData()
+      assert(released.get)
+    }
+
+    // The thread of the writer has not returned from its last write yet. Task completion would
+    // interrupt it, which closes the channel of the worker, so the worker must not be in the
+    // idle pool before the writer has exited.
+    val writer = new UninterruptibleWriter
+    val writerTask =
+      new BasePythonRunner.PipelinedWriterTask(writer, TaskContext.empty(), "test task")
+    val writerThread = startThread(writerTask.run())
+    try {
+      assert(writer.started.await(1, TimeUnit.MINUTES))
+      withReaderAtEndOfData((_, w) => w.pipelinedWriterTask = Some(writerTask)) {
+        (readEndOfData, released) =>
+          val reader = startThread(readEndOfData())
+          reader.join(500)
+          assert(reader.isAlive)
+          assert(!released.get)
+          writer.release.countDown()
+          reader.join(TimeUnit.MINUTES.toMillis(1))
+          assert(!reader.isAlive)
+          assert(released.get)
+      }
+    } finally {
+      writer.release.countDown()
+      writerThread.join(TimeUnit.MINUTES.toMillis(1))
+    }
+  }
+
+  test("a worker whose channel the pipelined writer left closed is not released for reuse") {
+    val writerTask =
+      new BasePythonRunner.PipelinedWriterTask(() => (), TaskContext.empty(), "test task")
+    writerTask.run()
+    // As after an interrupt of the writer during a write to the channel.
+    withReaderAtEndOfData { (worker, w) =>
+      w.pipelinedWriterTask = Some(writerTask)
+      worker.channel.close()
+    } { (readEndOfData, released) =>
+      readEndOfData()
+      assert(!released.get)
+    }
+
+    // The reader is interrupted while it waits for the writer: the worker is not released, and
+    // the interrupt is kept.
+    val running = new UninterruptibleWriter
+    val runningTask =
+      new BasePythonRunner.PipelinedWriterTask(running, TaskContext.empty(), "test task")
+    val writerThread = startThread(runningTask.run())
+    try {
+      assert(running.started.await(1, TimeUnit.MINUTES))
+      withReaderAtEndOfData((_, w) => w.pipelinedWriterTask = Some(runningTask)) {
+        (readEndOfData, released) =>
+          val stillInterrupted = new AtomicBoolean(false)
+          val reader = startThread {
+            Thread.currentThread().interrupt()
+            readEndOfData()
+            stillInterrupted.set(Thread.currentThread().isInterrupted)
+          }
+          reader.join(TimeUnit.MINUTES.toMillis(1))
+          assert(!reader.isAlive)
+          assert(!released.get)
+          assert(stillInterrupted.get)
+      }
+    } finally {
+      running.release.countDown()
+      writerThread.join(TimeUnit.MINUTES.toMillis(1))
+    }
   }
 
   test("the pipelined writer records whether it failed writing to the worker") {
