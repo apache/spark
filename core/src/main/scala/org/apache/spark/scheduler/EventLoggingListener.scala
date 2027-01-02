@@ -22,6 +22,7 @@ import java.util.Properties
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
 
@@ -80,8 +81,14 @@ private[spark] class EventLoggingListener(
    * Creates the log file in the configured log directory.
    */
   def start(): Unit = {
-    logWriter.start()
-    initEventLog()
+    try {
+      logWriter.start()
+      initEventLog()
+    } catch {
+      case NonFatal(e) =>
+        logWriter.abort()
+        throw e
+    }
   }
 
   private def initEventLog(): Unit = {

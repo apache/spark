@@ -147,6 +147,17 @@ abstract class EventLogFileWriter(
     }
   }
 
+  /**
+   * Releases the open streams without finalizing the log, for when the writer cannot be used
+   * after the log file has been opened. Unlike `stop()`, it does not rename the in-progress file.
+   */
+  private[spark] def abort(): Unit = {
+    writer.foreach(w => Utils.tryLogNonFatalError(w.close()))
+    hadoopDataStream.foreach(s => Utils.tryLogNonFatalError(s.close()))
+    writer = None
+    hadoopDataStream = None
+  }
+
   protected def renameFile(src: Path, dest: Path, overwrite: Boolean): Unit = {
     if (fileSystem.exists(dest)) {
       if (overwrite) {
