@@ -23,9 +23,9 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
-import org.apache.spark.sql.classic.{DataFrame, SparkSession}
-import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.catalyst.plans.logical.LocalRelation
+import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.classic.{DataFrame, Dataset => SparkDataset, SparkSession}
 import org.apache.spark.sql.pipelines.common.DatasetType
 import org.apache.spark.sql.pipelines.util.SchemaInferenceUtils
 import org.apache.spark.sql.types.StructType
@@ -199,8 +199,9 @@ case class VirtualTableInput(
     // representation of a streaming or non-streaming table. Return the [empty] dataframe with the
     // deduced schema.
     if (asStreaming) {
-      MemoryStream[Row](ExpressionEncoder(deducedSchema, lenient = false), spark)
-        .toDF()
+      // Use the schema directly: a MemoryStream rebuilds it from an encoder and loses collations.
+      val relation = LocalRelation(toAttributes(deducedSchema), isStreaming = true)
+      SparkDataset.ofRows(spark, relation)
     } else {
       spark.createDataFrame(new util.ArrayList[Row](), deducedSchema)
     }
