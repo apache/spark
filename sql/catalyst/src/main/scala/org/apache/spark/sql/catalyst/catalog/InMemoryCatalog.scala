@@ -311,7 +311,14 @@ class InMemoryCatalog(
       val newPartitions = oldDesc.partitions.map { case (spec, partition) =>
         val storage = partition.storage
         val newLocationUri = storage.locationUri.map { uri =>
-          new Path(uri.toString.replace(oldDir.toString, newDir.toString)).toUri
+          // Compare paths, not URI strings: a URI string is encoded, and `file:/dir` and
+          // `file:///dir` are the same directory. A partition outside of the table directory stays.
+          val location = new Path(uri).toString
+          if (s"$location/".startsWith(s"$oldDir/")) {
+            new Path(s"$newDir${location.stripPrefix(oldDir.toString)}").toUri
+          } else {
+            uri
+          }
         }
         val newPartition = partition.copy(storage = storage.copy(locationUri = newLocationUri))
         (spec, newPartition)
