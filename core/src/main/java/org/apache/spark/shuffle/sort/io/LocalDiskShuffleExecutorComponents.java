@@ -27,6 +27,8 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.spark.SparkConf;
 import org.apache.spark.SparkEnv;
+import org.apache.spark.internal.SparkLogger;
+import org.apache.spark.internal.SparkLoggerFactory;
 import org.apache.spark.shuffle.IndexShuffleBlockResolver;
 import org.apache.spark.shuffle.ShuffleBlockResolver;
 import org.apache.spark.shuffle.api.ShuffleExecutorComponents;
@@ -35,6 +37,9 @@ import org.apache.spark.shuffle.api.SingleSpillShuffleMapOutputWriter;
 import org.apache.spark.storage.BlockManager;
 
 public class LocalDiskShuffleExecutorComponents implements ShuffleExecutorComponents {
+
+  private static final SparkLogger log =
+    SparkLoggerFactory.getLogger(LocalDiskShuffleExecutorComponents.class);
 
   private final SparkConf sparkConf;
   private BlockManager blockManager;
@@ -76,6 +81,9 @@ public class LocalDiskShuffleExecutorComponents implements ShuffleExecutorCompon
         (resolver._blockManager() == null || resolver._blockManager() == bm)) {
       return resolver;
     }
+    log.warn("Creating a separate IndexShuffleBlockResolver because SparkEnv does not expose " +
+      "a compatible IndexShuffleBlockResolver; shuffle commit and removal/migration locks will " +
+      "not be shared.");
     return new IndexShuffleBlockResolver(
       sparkConf, bm, new ConcurrentHashMap<>() /* Shouldn't be accessed */
     );

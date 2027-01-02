@@ -300,19 +300,61 @@ class IndexShuffleBlockResolverSuite extends SparkFunSuite {
     assert(resolver.getChecksums(unopenableChecksumFile, 10) === null)
   }
 
+  private def isBlockedOnLock(state: Thread.State): Boolean = {
+    state == Thread.State.WAITING || state == Thread.State.BLOCKED
+  }
+
   private def waitUntilBlockedOnLock(
       thread: Thread,
       overlapDetected: () => Boolean): Unit = {
     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-    while (thread.getState != Thread.State.WAITING &&
+    while (!isBlockedOnLock(thread.getState) &&
       thread.isAlive &&
       !overlapDetected() &&
       System.nanoTime() < deadline) {
       Thread.sleep(1)
     }
     assert(!overlapDetected(), "Detected concurrent entry into the same map lock")
-    assert(thread.getState == Thread.State.WAITING,
+    assert(isBlockedOnLock(thread.getState),
       s"Expected peer thread to block on lock, but state was ${thread.getState}")
+  }
+
+  private def runSerialized(
+      t1: Thread,
+      err1: AtomicReference[Throwable],
+      firstInLock: CountDownLatch,
+      t2: Thread,
+      err2: AtomicReference[Throwable],
+      secondGate: CountDownLatch): Unit = {
+    var t2Started = false
+    var entered = false
+    try {
+      t1.start()
+      entered = firstInLock.await(10, TimeUnit.SECONDS)
+      if (!entered) {
+        secondGate.countDown()
+        t1.interrupt()
+        fail("First worker thread did not enter lock in time")
+      }
+      if (err1.get() == null) {
+        t2.start()
+        t2Started = true
+      }
+    } finally {
+      secondGate.countDown()
+      if (t2Started) {
+        joinAndCheck(t1, err1, t2, err2)
+      } else {
+        t1.join(5000)
+        if (t1.isAlive) {
+          t1.interrupt()
+          t1.join(5000)
+        }
+        if (entered) {
+          Option(err1.get()).foreach(throw _)
+        }
+      }
+    }
   }
 
   private def joinAndCheck(
@@ -429,10 +471,7 @@ class IndexShuffleBlockResolverSuite extends SparkFunSuite {
     }
     t2Ref.set(t2)
 
-    t1.start()
-    assert(firstInLock.await(10, TimeUnit.SECONDS))
-    t2.start()
-    joinAndCheck(t1, err1, t2, err2)
+    runSerialized(t1, err1, firstInLock, t2, err2, secondBeforeLock)
 
     assert(maxConcurrent.get() === 1)
     assert(lengths2.toSeq === lengths1.toSeq)
@@ -602,10 +641,7 @@ class IndexShuffleBlockResolverSuite extends SparkFunSuite {
         }
         t2Ref.set(t2)
 
-        t1.start()
-        assert(firstInLock.await(10, TimeUnit.SECONDS))
-        t2.start()
-        joinAndCheck(t1, err1, t2, err2)
+        runSerialized(t1, err1, firstInLock, t2, err2, secondBeforeLock)
       } finally {
         if (!cb1Done.get()) cb1.onFailure("stream1", new RuntimeException("cleanup"))
         if (!cb2Done.get()) cb2.onFailure("stream2", new RuntimeException("cleanup"))
@@ -765,10 +801,7 @@ class IndexShuffleBlockResolverSuite extends SparkFunSuite {
     }
     t2Ref.set(t2)
 
-    t1.start()
-    assert(commitInLock.await(10, TimeUnit.SECONDS))
-    t2.start()
-    joinAndCheck(t1, err1, t2, err2)
+    runSerialized(t1, err1, commitInLock, t2, err2, removeStarted)
 
     assert(!sawOverlap.get())
     assert(!new File(tempDir, ShuffleDataBlockId(shuffleId, mapId, 0).toString).exists())
@@ -1022,10 +1055,7 @@ class IndexShuffleBlockResolverSuite extends SparkFunSuite {
       }
       t2Ref.set(t2)
 
-      t1.start()
-      assert(commitInLock.await(10, TimeUnit.SECONDS))
-      t2.start()
-      joinAndCheck(t1, err1, t2, err2)
+      runSerialized(t1, err1, commitInLock, t2, err2, removeStarted)
 
       assert(!sawOverlap.get())
       assert(!new File(tempDir, ShuffleDataBlockId(shuffleId, mapId, 0).toString).exists())
