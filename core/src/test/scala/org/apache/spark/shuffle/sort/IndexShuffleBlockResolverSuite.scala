@@ -36,6 +36,7 @@ import org.apache.spark.shuffle.{IndexShuffleBlockResolver, ShuffleBlockInfo}
 import org.apache.spark.shuffle.sort.io.LocalDiskShuffleExecutorComponents
 import org.apache.spark.storage._
 import org.apache.spark.util.{SslTestUtils, Utils}
+import org.apache.spark.util.collection.OpenHashSet
 
 class IndexShuffleBlockResolverSuite extends SparkFunSuite {
 
@@ -327,10 +328,10 @@ class IndexShuffleBlockResolverSuite extends SparkFunSuite {
       err2: AtomicReference[Throwable],
       secondGate: CountDownLatch): Unit = {
     var t2Started = false
-    var entered = false
+    var t1Failed = false
     try {
       t1.start()
-      entered = firstInLock.await(10, TimeUnit.SECONDS)
+      val entered = firstInLock.await(10, TimeUnit.SECONDS)
       if (!entered) {
         secondGate.countDown()
         t1.interrupt()
@@ -339,18 +340,20 @@ class IndexShuffleBlockResolverSuite extends SparkFunSuite {
       if (err1.get() == null) {
         t2.start()
         t2Started = true
+      } else {
+        t1Failed = true
       }
     } finally {
-      secondGate.countDown()
       if (t2Started) {
         joinAndCheck(t1, err1, t2, err2)
       } else {
+        secondGate.countDown()
         t1.join(5000)
         if (t1.isAlive) {
           t1.interrupt()
           t1.join(5000)
         }
-        if (entered) {
+        if (t1Failed) {
           Option(err1.get()).foreach(throw _)
         }
       }
@@ -1083,6 +1086,197 @@ class IndexShuffleBlockResolverSuite extends SparkFunSuite {
     } finally {
       SparkEnv.set(prevEnv)
     }
+  }
+
+  test("putShuffleBlockAsStream onComplete is serialized with writeMetadataFileAndCommit") {
+    val shuffleId = 1
+    Seq(
+      (ShuffleDataBlockId(shuffleId, 2L, 0), 2L),
+      (ShuffleIndexBlockId(shuffleId, 3L, 0), 3L)
+    ).foreach { case (blockId, mapId) =>
+      val inCommitCritical = new AtomicBoolean(false)
+      val sawOverlap = new AtomicBoolean(false)
+      val commitInLock = new CountDownLatch(1)
+      val migrateBeforeLock = new CountDownLatch(1)
+      val indexEntered = new AtomicBoolean(false)
+      val wrapNextTempFile = new AtomicBoolean(true)
+      val t2Ref = new AtomicReference[Thread]()
+
+      doAnswer { (invocation: InvocationOnMock) =>
+        invocation.getArguments.head match {
+          case id @ ShuffleIndexBlockId(`shuffleId`, `mapId`, _) =>
+            new File(tempDir, id.toString) {
+              override def length(): Long = {
+                if (indexEntered.compareAndSet(false, true)) {
+                  inCommitCritical.set(true)
+                  try {
+                    commitInLock.countDown()
+                    assert(migrateBeforeLock.await(10, TimeUnit.SECONDS))
+                    waitUntilBlockedOnLock(t2Ref.get(), () => sawOverlap.get())
+                    super.length()
+                  } finally {
+                    inCommitCritical.set(false)
+                  }
+                } else {
+                  super.length()
+                }
+              }
+            }
+          case id =>
+            new File(tempDir, id.toString)
+        }
+      }.when(diskBlockManager).getFile(any[BlockId])
+
+      doAnswer { (invocationOnMock: InvocationOnMock) =>
+        val file = invocationOnMock.getArguments()(0).asInstanceOf[File]
+        val tmp = Utils.tempFileWith(file)
+        if (wrapNextTempFile.compareAndSet(true, false)) {
+          new File(tmp.getPath) {
+            override def length(): Long = {
+              migrateBeforeLock.countDown()
+              super.length()
+            }
+
+            override def renameTo(dest: File): Boolean = {
+              if (inCommitCritical.get()) {
+                sawOverlap.set(true)
+              }
+              super.renameTo(dest)
+            }
+          }
+        } else {
+          tmp
+        }
+      }.when(diskBlockManager).createTempFileWith(any(classOf[File]))
+
+      val resolver = new IndexShuffleBlockResolver(conf, blockManager)
+      val dataTmp = File.createTempFile(s"shuffle-${blockId.name}", null, tempDir)
+      Utils.tryWithResource(new FileOutputStream(dataTmp)) { out =>
+        out.write(new Array[Byte](30))
+      }
+      val cb = resolver.putShuffleBlockAsStream(blockId, null)
+      val cbDone = new AtomicBoolean(false)
+      val err1 = new AtomicReference[Throwable]()
+      val err2 = new AtomicReference[Throwable]()
+
+      try {
+        cb.onData("stream1", ByteBuffer.wrap(Array.fill[Byte](32)(3)))
+        val t1 = new Thread(s"commit-vs-migrate-1-${blockId.name}") {
+          override def run(): Unit = {
+            try {
+              resolver.writeMetadataFileAndCommit(
+                shuffleId, mapId, Array[Long](10, 20), Array.empty, dataTmp)
+            } catch {
+              case t: Throwable => err1.set(t)
+            } finally {
+              commitInLock.countDown()
+            }
+          }
+        }
+        val t2 = new Thread(s"commit-vs-migrate-2-${blockId.name}") {
+          override def run(): Unit = {
+            try {
+              cb.onComplete("stream1")
+              cbDone.set(true)
+            } catch {
+              case t: Throwable => err2.set(t)
+            } finally {
+              migrateBeforeLock.countDown()
+            }
+          }
+        }
+        t2Ref.set(t2)
+
+        runSerialized(t1, err1, commitInLock, t2, err2, migrateBeforeLock)
+      } finally {
+        if (!cbDone.get()) cb.onFailure("stream1", new RuntimeException("cleanup"))
+      }
+
+      assert(!sawOverlap.get())
+      assert(new File(tempDir, blockId.toString).length() === 32L)
+    }
+  }
+
+  test("putShuffleBlockAsStream onComplete releases map lock before acquiring mapTaskIds") {
+    val shuffleId = 1
+    val mapId = 5L
+    val blockId = ShuffleDataBlockId(shuffleId, mapId, 0)
+    val renamed = new CountDownLatch(1)
+    val holdingMapTaskIds = new CountDownLatch(1)
+    val readyForRemove = new CountDownLatch(1)
+
+    doAnswer { (invocationOnMock: InvocationOnMock) =>
+      val file = invocationOnMock.getArguments()(0).asInstanceOf[File]
+      val tmp = Utils.tempFileWith(file)
+      new File(tmp.getPath) {
+        override def renameTo(dest: File): Boolean = {
+          val ok = super.renameTo(dest)
+          renamed.countDown()
+          ok
+        }
+      }
+    }.when(diskBlockManager).createTempFileWith(any(classOf[File]))
+
+    val resolver = new IndexShuffleBlockResolver(conf, blockManager)
+    val mapTaskIds = resolver.taskIdMapsForShuffle.computeIfAbsent(
+      shuffleId, _ => new OpenHashSet[Long](8))
+    val cb = resolver.putShuffleBlockAsStream(blockId, null)
+    val cbDone = new AtomicBoolean(false)
+    val holdErr = new AtomicReference[Throwable]()
+    val migrateErr = new AtomicReference[Throwable]()
+
+    val tHold = new Thread("hold-mapTaskIds-and-remove") {
+      override def run(): Unit = {
+        try {
+          mapTaskIds.synchronized {
+            holdingMapTaskIds.countDown()
+            assert(readyForRemove.await(10, TimeUnit.SECONDS))
+            resolver.removeDataByMap(shuffleId, mapId)
+          }
+        } catch {
+          case t: Throwable => holdErr.set(t)
+        } finally {
+          holdingMapTaskIds.countDown()
+        }
+      }
+    }
+    val tMigrate = new Thread("migrate-onComplete-lock-order") {
+      override def run(): Unit = {
+        try {
+          cb.onComplete("stream1")
+          cbDone.set(true)
+        } catch {
+          case t: Throwable => migrateErr.set(t)
+        } finally {
+          renamed.countDown()
+        }
+      }
+    }
+
+    try {
+      cb.onData("stream1", ByteBuffer.wrap(Array.fill[Byte](16)(4)))
+      tHold.start()
+      assert(holdingMapTaskIds.await(10, TimeUnit.SECONDS))
+      Option(holdErr.get()).foreach(throw _)
+
+      tMigrate.start()
+      assert(renamed.await(10, TimeUnit.SECONDS))
+      Option(migrateErr.get()).foreach(throw _)
+      // Wait until onComplete blocks on mapTaskIds.synchronized, then trigger removeDataByMap
+      // while mapTaskIds is still held (matching SortShuffleManager.unregisterShuffle).
+      waitUntilBlockedOnLock(tMigrate, () => false)
+      readyForRemove.countDown()
+    } finally {
+      readyForRemove.countDown()
+      try {
+        joinAndCheck(tHold, holdErr, tMigrate, migrateErr)
+      } finally {
+        if (!cbDone.get()) cb.onFailure("stream1", new RuntimeException("cleanup"))
+      }
+    }
+
+    assert(!new File(tempDir, blockId.toString).exists())
+    assert(mapTaskIds.contains(mapId))
   }
 }
 
