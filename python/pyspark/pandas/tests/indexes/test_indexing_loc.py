@@ -164,6 +164,34 @@ class IndexingLocMixin:
         )
         self.assert_eq(psdf.a.loc[psdf.copy().a % 2 == 0], pdf.a.loc[pdf.copy().a % 2 == 0])
 
+    def test_loc_callable(self):
+        psdf = self.psdf
+        pdf = self.pdf
+
+        # The callable gets the DataFrame and may return any key that .loc accepts.
+        self.assert_eq(psdf.loc[lambda df: df.a % 2 == 0], pdf.loc[lambda df: df.a % 2 == 0])
+        self.assert_eq(psdf.loc[lambda df: [3, 5]], pdf.loc[lambda df: [3, 5]])
+        self.assert_eq(psdf.loc[lambda df: slice(3, 8)], pdf.loc[lambda df: slice(3, 8)])
+        self.assert_eq(psdf.loc[lambda df: 3], pdf.loc[lambda df: 3])
+
+        # In a (rows, columns) key, each item may be a callable.
+        self.assert_eq(
+            psdf.loc[lambda df: df.a % 2 == 0, "a"], pdf.loc[lambda df: df.a % 2 == 0, "a"]
+        )
+        self.assert_eq(
+            psdf.loc[lambda df: df.a % 2 == 0, lambda df: ["b"]],
+            pdf.loc[lambda df: df.a % 2 == 0, lambda df: ["b"]],
+        )
+        self.assert_eq(psdf.loc[:, lambda df: ["b"]], pdf.loc[:, lambda df: ["b"]])
+        self.assert_eq(
+            psdf.loc[lambda df: 3, lambda df: "b"], pdf.loc[lambda df: 3, lambda df: "b"]
+        )
+
+        # On a Series, the callable gets the Series.
+        self.assert_eq(psdf.a.loc[lambda s: s % 2 == 0], pdf.a.loc[lambda s: s % 2 == 0])
+        self.assert_eq(psdf.a.loc[lambda s: [3, 5]], pdf.a.loc[lambda s: [3, 5]])
+        self.assert_eq(psdf.a.loc[lambda s: 3], pdf.a.loc[lambda s: 3])
+
     def test_loc_noindex(self):
         psdf = self.psdf
         psdf = psdf.reset_index()
@@ -283,8 +311,17 @@ class IndexingLocMixin:
         def op6(df):
             df.loc[:, "min_speed"] = 0
 
+        def op7(df):
+            df.loc[lambda df: df.max_speed < 5] = 0
+
+        def op8(df):
+            df.loc[lambda df: df.max_speed < 5, "shield"] = -df.shield
+
+        def op9(df):
+            df.loc[lambda df: df.max_speed > 2, lambda df: ["max_speed"]] = 50
+
         for check_ser in [True, False]:
-            for op in [op0, op1, op2, op3, op4, op5, (op6, True)]:
+            for op in [op0, op1, op2, op3, op4, op5, (op6, True), op7, op8, op9]:
                 if isinstance(op, tuple):
                     op, almost = op
                 else:
@@ -385,6 +422,7 @@ class IndexingLocMixin:
             (slice(None), 10),
             (slice(None, "viper"), 20),
             (slice("viper", None), 30),
+            (lambda s: s > 25, 40),
         ]:
             with self.subTest(key=key, value=value):
                 pser.loc[key] = value
