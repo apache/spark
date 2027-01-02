@@ -20,8 +20,6 @@ package org.apache.spark.sql.streaming.util
 import java.util
 import java.util.concurrent.CountDownLatch
 
-import org.apache.zookeeper.KeeperException.UnimplementedException
-
 import org.apache.spark.sql.{Row, SparkSession, SQLContext}
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
 import org.apache.spark.sql.classic.DataFrame
@@ -130,6 +128,7 @@ class BlockOnStopContinuousStream(latch: CountDownLatch) extends ContinuousStrea
   override def initialOffset(): Offset = LongOffset(0)
   override def commit(end: streaming.Offset): Unit = {}
   override def createContinuousReaderFactory(): ContinuousPartitionReaderFactory = {
-    throw new UnimplementedException
+    // Planning can ask for a factory even though there are no input partitions.
+    _ => throw new UnsupportedOperationException("The blocking source has no input partitions")
   }
 }
