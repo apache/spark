@@ -5166,6 +5166,27 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val STREAMING_JOIN_INLINE_COMMON_EXPR =
+    buildConf("spark.sql.streaming.join.inlineCommonExpr")
+      .internal()
+      .doc("When true, a common expression of a stream-stream join condition, such as the " +
+        "operand of BETWEEN, that depends only on the columns of the input row and evaluates " +
+        "to the same value in every copy, is inlined at its references. The join then reads " +
+        "the watermarked input columns that the condition bounds, so that it can derive the " +
+        "state cutoffs of its inputs from them. Any other common expression, such as one " +
+        "with a user-defined function or aes_encrypt without an IV, is still computed once in " +
+        "a projection below the join. As that decides the schema of the join state, a change " +
+        "to which expressions count as such has to keep existing checkpoints in mind. When " +
+        "false, every one is computed there, and its " +
+        "column has no watermark, so that a condition written with BETWEEN over an expression " +
+        "of an input's event time loses the state cutoff of the other input. The checkpoint " +
+        "pins the value across restarts, as it changes the schema of the join state. " +
+        "Checkpoints written without this setting restore false.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.SESSION)
+      .booleanConf
+      .createWithDefault(true)
+
   val STREAMING_JOIN_STATE_FORMAT_VERSION =
     buildConf("spark.sql.streaming.join.stateFormatVersion")
       .internal()
