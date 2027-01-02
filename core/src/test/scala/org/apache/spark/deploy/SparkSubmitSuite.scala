@@ -598,6 +598,37 @@ class SparkSubmitSuite
     Files.delete(Paths.get(testJarName))
   }
 
+  test("k8s client mode downloads remote jars only once when driver runs inside a POD") {
+    val hadoopConf = new Configuration()
+    updateConfWithFakeS3Fs(hadoopConf)
+    withTempDir { tmpDir =>
+      val remoteJar = File.createTempFile("remote", ".jar", tmpDir)
+      val remoteJarFile = s"s3a://${remoteJar.getAbsolutePath}"
+      val remoteJarName = remoteJar.getName
+      TestFileSystem.openCount.set(0)
+
+      val clArgs = Seq(
+        "--deploy-mode", "client",
+        "--proxy-user", "test.user",
+        "--master", "k8s://host:port",
+        "--class", "org.SomeClass",
+        "--conf", "spark.kubernetes.submitInDriver=true",
+        "--conf", "spark.hadoop.fs.s3a.impl=org.apache.spark.deploy.TestFileSystem",
+        "--conf", "spark.hadoop.fs.s3a.impl.disable.cache=true",
+        "--jars", remoteJarFile,
+        "/home/jarToIgnore.jar",
+        "arg1")
+      val appArgs = new SparkSubmitArguments(clArgs)
+      val (_, _, conf, _) = submit.prepareSubmitEnvironment(appArgs, Some(hadoopConf))
+      conf.get("spark.jars").contains(remoteJarName) shouldBe true
+      // The remote jar was already downloaded in client mode and must not be downloaded again
+      // in the isKubernetesClusterModeDriver branch.
+      TestFileSystem.openCount.get should be (1)
+      Files.exists(Paths.get(remoteJarName)) should be (true)
+      Files.delete(Paths.get(remoteJarName))
+    }
+  }
+
   test("SPARK-47475: Avoid jars download if scheme matches " +
     "spark.kubernetes.jars.avoidDownloadSchemes " +
     "in k8s client mode & driver runs inside a POD") {
@@ -2086,6 +2117,10 @@ object UserClasspathFirstTest {
   }
 }
 
+object TestFileSystem {
+  val openCount = new java.util.concurrent.atomic.AtomicInteger(0)
+}
+
 class TestFileSystem extends org.apache.hadoop.fs.LocalFileSystem {
   private def local(path: Path): Path = {
     // Ignore the scheme for testing.
@@ -2113,7 +2148,10 @@ class TestFileSystem extends org.apache.hadoop.fs.LocalFileSystem {
     super.copyToLocalFile(local(src), dst)
   }
 
-  override def open(path: Path): FSDataInputStream = super.open(local(path))
+  override def open(path: Path): FSDataInputStream = {
+    TestFileSystem.openCount.incrementAndGet()
+    super.open(local(path))
+  }
 }
 
 class TestSparkApplication extends SparkApplication with Matchers {
