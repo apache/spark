@@ -99,6 +99,18 @@ private[spark] trait SchedulerBackend {
   def maxNumConcurrentTasks(rp: ResourceProfile): Int
 
   /**
+   * Total task slots usable by a pipelined group, before accounting for other work.
+   * Pass `refreshExclusions = false` only when admission has already refreshed exclusions and
+   * is holding the task scheduler lock across the capacity and outstanding-work reads.
+   */
+  private[spark] def maxNumConcurrentTasksForPipelinedGroup(
+      rp: ResourceProfile,
+      refreshExclusions: Boolean = true): Int = maxNumConcurrentTasks(rp)
+
+  /** Whether pipelined capacity omits executors and hosts excluded on failure. */
+  private[spark] def pipelinedCapacityExcludesFailedExecutors: Boolean = false
+
+  /**
    * Get the list of host locations for push based shuffle
    *
    * Currently push based shuffle is disabled for both stage retry and stage reuse cases

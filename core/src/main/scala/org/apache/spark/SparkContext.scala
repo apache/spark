@@ -2002,6 +2002,11 @@ class SparkContext(config: SparkConf) extends Logging {
     schedulerBackend.maxNumConcurrentTasks(rp)
   }
 
+  /** A planning snapshot of usable pipelined slots, without accounting for other work. */
+  private[spark] def maxNumConcurrentTasksForPipelinedGroup(rp: ResourceProfile): Int = {
+    schedulerBackend.maxNumConcurrentTasksForPipelinedGroup(rp)
+  }
+
   /**
    * Update the cluster manager on our scheduling needs. Three bits of information are included
    * to help it make decisions. This applies to the default ResourceProfile.

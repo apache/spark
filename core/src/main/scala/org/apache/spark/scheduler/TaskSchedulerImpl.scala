@@ -40,7 +40,6 @@ import org.apache.spark.resource.ResourceProfile
 import org.apache.spark.rpc.RpcEndpoint
 import org.apache.spark.scheduler.SchedulingMode.SchedulingMode
 import org.apache.spark.scheduler.TaskLocality.TaskLocality
-import org.apache.spark.scheduler.cluster.CoarseGrainedSchedulerBackend
 import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.{AccumulatorV2, Clock, SystemClock, ThreadUtils, Utils}
 
@@ -207,10 +206,9 @@ private[spark] class TaskSchedulerImpl(
    * excluded members and executor eligibility are read together).
    *
    * A task running on a decommissioning executor, or on an executor excluded by the application
-   * (for a coarse-grained backend), is not counted. The backend leaves those slots out of the
-   * capacity for pipelined admission, so the task holds none of the counted slots. The task is
-   * counted again if its executor becomes eligible or its work still has to be done after the
-   * task fails, is killed, or its executor is lost. When its stage is
+   * (if the backend filters exclusions from pipelined capacity), is not counted. The task holds
+   * none of the counted slots. It is counted again if its executor becomes eligible or its work
+   * still has to be done after it fails, is killed, or loses its executor. When its stage is
    * retried, its work is counted again as a task of the new attempt. The work then needs a slot
    * on another executor, and a pipelined group that was admitted while the task was left out
    * competes with it for that slot; this is accepted. A task that finishes there is also counted
@@ -221,7 +219,7 @@ private[spark] class TaskSchedulerImpl(
    */
   private[scheduler] def outstandingTasksForOtherWorkInProfile(
       resourceProfileId: Int, excludeStageIds: Set[Int]): Int = synchronized {
-    val checkExclusions = backend.isInstanceOf[CoarseGrainedSchedulerBackend]
+    val checkExclusions = backend.pipelinedCapacityExcludesFailedExecutors
     val unavailable = executorIdToRunningTaskIds.keysIterator.filter { execId =>
       !isExecutorAlive(execId) || (checkExclusions && executorIdToHost.get(execId).exists { host =>
         isExecutorExcludedForApplication(execId, host)

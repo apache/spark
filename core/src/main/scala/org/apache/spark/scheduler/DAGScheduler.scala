@@ -50,7 +50,6 @@ import org.apache.spark.resource.{CpuAmount, ResourceProfile, TaskResourceProfil
 import org.apache.spark.resource.ResourceProfile.{CPUS, DEFAULT_RESOURCE_PROFILE_ID, EXECUTOR_CORES_LOCAL_PROPERTY, MAX_TASKS_PER_EXECUTOR_LOCAL_PROPERTY, PYSPARK_MEMORY_LOCAL_PROPERTY}
 import org.apache.spark.rpc.RpcTimeout
 import org.apache.spark.rpc.RpcTimeoutException
-import org.apache.spark.scheduler.cluster.CoarseGrainedSchedulerBackend
 import org.apache.spark.storage._
 import org.apache.spark.storage.BlockManagerMessages.BlockManagerHeartbeat
 import org.apache.spark.util._
@@ -2471,16 +2470,12 @@ private[spark] class DAGScheduler(
 
   /**
    * The cluster's total concurrent-task capacity for the given resource profile. Extracted as a
-   * seam so tests can control it without changing the cluster's core count. The coarse-grained
-   * backend leaves application-excluded executors out of pipelined admission only.
+   * seam so tests can control it without changing the cluster's core count. Admission has
+   * already refreshed any exclusions before reading outstanding work.
    */
   protected def maxConcurrentTasksForProfile(rpId: Int): Int = {
     val rp = sc.resourceProfileManager.resourceProfileFromId(rpId)
-    sc.schedulerBackend match {
-      case backend: CoarseGrainedSchedulerBackend =>
-        backend.maxNumConcurrentTasksForPipelinedGroup(rp)
-      case _ => sc.maxNumConcurrentTasks(rp)
-    }
+    sc.schedulerBackend.maxNumConcurrentTasksForPipelinedGroup(rp, refreshExclusions = false)
   }
 
   /**
@@ -2503,9 +2498,9 @@ private[spark] class DAGScheduler(
    * The slots of the given resource profile that are free for a pipelined group: the total
    * capacity minus the outstanding tasks of work other than the stages in `excludeStageIds`.
    *
-   * For a coarse-grained backend, expire application exclusions once, then hold the task
-   * scheduler lock across both reads. An exclusion can both appear and expire, so the two
-   * counts must see the same exclusion state. The backend takes its lock after this lock.
+   * If capacity omits application-excluded executors, expire exclusions once under the task
+   * scheduler lock and hold it across both reads. The counts must see the same exclusion state
+   * even if an exclusion could appear or expire between them. The backend takes its lock second.
    * Read outstanding work first, so any capacity loss visible only to the second read is
    * conservative.
    */
@@ -2516,7 +2511,7 @@ private[spark] class DAGScheduler(
     }
 
     taskScheduler match {
-      case impl: TaskSchedulerImpl if impl.backend.isInstanceOf[CoarseGrainedSchedulerBackend] =>
+      case impl: TaskSchedulerImpl if impl.backend.pipelinedCapacityExcludesFailedExecutors =>
         impl.synchronized {
           impl.healthTrackerOpt.foreach(_.applyExcludeOnFailureTimeout())
           countFreeSlots()

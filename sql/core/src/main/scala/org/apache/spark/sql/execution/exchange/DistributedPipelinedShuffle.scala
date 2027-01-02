@@ -149,6 +149,10 @@ private[sql] case class DistributedPipelinedShuffle(inTransaction: Boolean = fal
       logSkip("source stage partition count cannot be determined statically")
       return plan
     }
+    // Usable capacity leaves out executors excluded on failure, matching DAGScheduler admission, so
+    // a group that admission would reject keeps the regular plan instead of a failed attempt per
+    // action. This is a planning snapshot: a Dataset planned while an executor is excluded keeps
+    // the regular plan even after the exclusion expires. Admission stays the binding check.
     PipelinedShuffleEligibility.capacityRejectionReason(plan, width +: readers).foreach { r =>
       logSkip(r)
       return plan
