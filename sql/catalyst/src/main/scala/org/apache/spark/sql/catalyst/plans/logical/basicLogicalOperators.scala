@@ -2193,7 +2193,7 @@ case class BinBy(
     AttributeMap(distributeColumns.zip(scaledDistributeColumns))
 
   override def output: Seq[Attribute] =
-    child.output.map(a => distributeReplacements.getOrElse(a, a)) ++ appendedAttributes
+    BinBy.computeOutput(child.output, distributeReplacements, appendedAttributes)
 
   override def producedAttributes: AttributeSet =
     AttributeSet(scaledDistributeColumns ++ appendedAttributes)
@@ -2217,6 +2217,17 @@ case class BinBy(
 }
 
 object BinBy {
+
+  private[sql] def computeOutput(
+      childOutput: Seq[Attribute],
+      distributeReplacements: AttributeMap[Attribute],
+      appendedAttributes: Seq[Attribute]): Seq[Attribute] = {
+    // Copies of a column can share an ExprId but differ in case. Keep each input name
+    // while replacing every copy with the same scaled attribute.
+    childOutput.map { attr =>
+      distributeReplacements.getOrElse(attr, attr).withName(attr.name)
+    } ++ appendedAttributes
+  }
 
   // Builds the `stringArgs` for EXPLAIN. LTZ formats `alignTo` in the captured zone and appends
   // `zone=`, NTZ formats in UTC and omits it.
