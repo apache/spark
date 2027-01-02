@@ -106,6 +106,23 @@ private[sql] object QueryParsingErrors extends DataTypeErrorsBase {
     SparkException.internalError("MERGE INTO has neither a source table nor a source query.")
   }
 
+  def assignmentTargetsNotEnabledError(configKey: String, ctx: ParserRuleContext): Throwable = {
+    new ParseException(
+      errorClass = "FEATURE_NOT_ENABLED",
+      messageParameters = Map(
+        "featureName" -> "ASSIGNMENT_TARGETS",
+        "configKey" -> configKey,
+        "configValue" -> "true"),
+      ctx)
+  }
+
+  def unsetPlacementInvalidError(ctx: ParserRuleContext): Throwable = {
+    new ParseException(
+      errorClass = "UNSET_PLACEMENT_INVALID",
+      messageParameters = Map.empty[String, String],
+      ctx)
+  }
+
   def insertedValueNumberNotMatchColumnNumberError(
       expectedCount: Int,
       actualCount: Int,

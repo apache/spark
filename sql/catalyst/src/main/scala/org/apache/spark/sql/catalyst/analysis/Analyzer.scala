@@ -2277,6 +2277,10 @@ class Analyzer(
         throws: Boolean): Seq[Assignment] = {
       assignments.map { assign =>
         val resolvedKey = assign.key match {
+          // Fail here, because a subscript can use columns of the source table, which the key is
+          // not resolved against.
+          case target: UnresolvedAssignmentTarget =>
+            throw QueryCompilationErrors.unsupportedAssignmentTargetError(target)
           case c if !c.resolved =>
             resolveMergeExpr(c, Project(Nil, mergeInto.targetTable), throws)
           case o => o
