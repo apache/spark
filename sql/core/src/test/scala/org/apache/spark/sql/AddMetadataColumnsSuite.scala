@@ -75,7 +75,10 @@ class AddMetadataColumnsSuite extends SharedSparkSession {
         val analyzed = join.select(left("k")).queryExecution.analyzed
         analyzed match {
           case Project(_, Project(innerProjectList: Seq[NamedExpression], _)) =>
-            assert(Seq("k", "v1", "v2", "k", "k") == innerProjectList.map(_.name))
+            // The legacy mode adds all hidden columns of the join. Besides the join keys, they
+            // include the `_metadata` column of each of the two tables (SPARK-59999).
+            assert(Seq("k", "v1", "v2", "k", "k", "_metadata", "_metadata") ==
+              innerProjectList.map(_.name))
             assert(innerProjectList.map(_.exprId).contains(rightKeyExprId))
         }
       }
@@ -155,7 +158,9 @@ class AddMetadataColumnsSuite extends SharedSparkSession {
               _,
               Project(_, Filter(_, Project(innerProjectList: Seq[NamedExpression], _)))
               ) =>
-            assert(Seq("k", "v1", "v2", "k", "k", "k") == innerProjectList.map(_.name))
+            // Besides the keys, the `_metadata` column of each table is added too (SPARK-59999).
+            assert(Seq("k", "v1", "v2", "k", "k", "k", "_metadata", "_metadata") ==
+              innerProjectList.map(_.name))
             assert(innerProjectList.map(_.exprId).count(_ == rightKeyExprId) == 1)
             assert(innerProjectList.map(_.exprId).count(_ == leftKeyExprId) == 2)
         }
