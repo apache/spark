@@ -20,8 +20,8 @@ package org.apache.spark.sql.execution.analysis
 import scala.collection.mutable
 
 import org.apache.spark.SparkException
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSet, Cast, Equality, Expression, ExprId}
-import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, Equality, Expression, ExprId}
+import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, Join, LateralJoin, LogicalPlan, NearestByJoin}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -164,6 +164,84 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
     }
 
     stripColumnReferenceMetadataInPlan(plan)
+  }
+
+  /**
+   * Returns the output column of `plan` that the Dataset column reference `a` stands for, or None
+   * if `plan` does not output that column any more. Returns `a` itself if `plan` cannot tell: `a`
+   * is not a reference to an output column of a Dataset, or `plan` does not contain that Dataset,
+   * or `plan` is not analyzed yet because it refers to an outer query.
+   *
+   * The expression ID of `a` is not enough to find the column. In `df.join(df2).drop(df2("id"))`,
+   * where `df2` is made from `df`, the analyzer gives new IDs to the columns of `df2`, and the old
+   * ID of `df2("id")` is that of the column of `df`.
+   *
+   * @throws org.apache.spark.sql.AnalysisException if several columns match, none has the
+   *                                                expression ID of `a`, and `plan` outputs one.
+   */
+  private[sql] def resolveColumnReference(
+      a: AttributeReference,
+      plan: LogicalPlan): Option[Attribute] = {
+    // The position is -1 for a column that is not in the output, such as a metadata column.
+    if (!plan.resolved || !isColumnReference(a) || toColumnReference(a).colPos < 0) return Some(a)
+
+    val ref = toColumnReference(a)
+    val found = findColumns(ref, plan)
+    val columns = found.flatten
+    // A column that `plan` does not output any more still counts as a match. Otherwise, dropping a
+    // column twice would drop another one.
+    columns match {
+      case _ if found.isEmpty => Some(a)
+      // For example `df.join(df).drop(df("id"))`, which refers to the left side.
+      case _ if columns.exists(_.exprId == a.exprId) => Some(a)
+      case Seq(column) => Some(column).filter(plan.outputSet.contains)
+      case _ if !columns.exists(plan.outputSet.contains) => None
+      case _ => throw QueryCompilationErrors.ambiguousAttributesInSelfJoinError(Seq(a))
+    }
+  }
+
+  /**
+   * Returns the column that `ref` stands for in each node of `plan` that is the plan of its
+   * Dataset, or None for a node below an input that has no column in the output, such as the right
+   * side of a semi join. If an input that `plan` outputs is that Dataset, the other inputs are left
+   * out, as they can only be made from it.
+   */
+  private def findColumns(ref: ColumnReference, plan: LogicalPlan): Seq[Option[Attribute]] = {
+    def isDataset(p: LogicalPlan): Boolean =
+      p.getTagValue(Dataset.DATASET_ID_TAG).exists(_.contains(ref.datasetId))
+
+    def joinSides(p: LogicalPlan): Seq[LogicalPlan] = p match {
+      case _: Join | _: AsOfJoin | _: NearestByJoin => p.children
+      // The right side is a subquery and not a child.
+      case j: LateralJoin => Seq(j.left, j.right.plan)
+      case _ => Nil
+    }
+
+    // The sides of `p` and of the joins directly below it, such as 3 for `a.join(b).join(c)`.
+    def joinInputs(p: LogicalPlan): Seq[LogicalPlan] = joinSides(p) match {
+      case sides if sides.nonEmpty && !isDataset(p) => sides.flatMap(joinInputs)
+      case _ => Seq(p)
+    }
+
+    // False for the right side of a semi join, and for all but the first input of a union.
+    def isOutput(input: LogicalPlan): Boolean = input.outputSet.exists(plan.outputSet.contains)
+
+    if (isDataset(plan)) {
+      Seq(plan.output.lift(ref.colPos))
+    } else {
+      val inputs = if (joinSides(plan).nonEmpty) {
+        joinInputs(plan)
+      } else if (plan.children.length > 1) {
+        plan.children.filter(isOutput)
+      } else {
+        plan.children
+      }
+      val exact = inputs.filter(p => isDataset(p) && isOutput(p))
+      (if (exact.nonEmpty) exact else inputs).flatMap { input =>
+        val columns = findColumns(ref, input)
+        if (isOutput(input)) columns else columns.map(_ => None)
+      }
+    }
   }
 
   private def stripColumnReferenceMetadataInPlan(plan: LogicalPlan): LogicalPlan = {
