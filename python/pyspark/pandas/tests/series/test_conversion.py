@@ -59,6 +59,11 @@ class SeriesConversionMixin:
 
         self.assert_eq(pser.to_frame(name="a"), psser.to_frame(name="a"))
 
+        # SPARK-63289: Clearing the Series name should restore the default column label.
+        pdf = pd.DataFrame({"c0": [1]})
+        psdf = ps.from_pandas(pdf)
+        self.assert_eq(psdf["c0"].rename().to_frame(), pdf["c0"].rename().to_frame())
+
         # for MultiIndex
         midx = pd.MultiIndex.from_tuples([("a", "x"), ("b", "y"), ("c", "z")])
         pser = pd.Series(["a", "b", "c"], index=midx)
