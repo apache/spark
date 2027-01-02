@@ -857,9 +857,28 @@ object DataSourceStrategy
     }
   }
 
+  // A data source filter holds a string value as a java.lang.String, which replaces bytes that
+  // are not valid UTF-8 with U+FFFD. The pushed filter would then compare against a different
+  // value than the predicate does, and could skip matching rows.
+  private def hasInvalidUTF8StringLiteral(predicate: Expression): Boolean = {
+    def isInvalid(value: Any): Boolean = value match {
+      case s: UTF8String => !s.isValid
+      case _ => false
+    }
+    predicate match {
+      case expressions.InSet(_, set) => set.exists(isInvalid)
+      case _ => predicate.children.exists {
+        case Literal(v, _) => isInvalid(v)
+        case _ => false
+      }
+    }
+  }
+
   private def translateLeafNodeFilter(
       predicate: Expression,
       pushableColumn: PushableColumnBase): Option[Filter] = predicate match {
+    case _ if hasInvalidUTF8StringLiteral(predicate) => None
+
     case expressions.EqualTo(e @ pushableColumn(name), Literal(v, t)) =>
       Some(collationAwareFilter(sources.EqualTo(name, convertToScala(v, t)), e.dataType))
     case expressions.EqualTo(Literal(v, t), e @ pushableColumn(name)) =>
