@@ -26,8 +26,8 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
-import org.apache.spark.sql.catalyst.util.{DateTimeUtils, IntervalUtils}
-import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
+import org.apache.spark.sql.catalyst.util.DateTimeConstants.{MICROS_PER_SECOND, NANOS_PER_MICROS}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
 import org.apache.spark.sql.protobuf.utils.ProtobufUtils
 import org.apache.spark.sql.protobuf.utils.ProtobufUtils.{toFieldStr, ProtoMatchedField}
@@ -156,11 +156,11 @@ private[sql] class ProtobufSerializer(
 
       case (TimestampType, MESSAGE) =>
         (getter, ordinal) =>
-          val millis = DateTimeUtils.microsToMillis(getter.getLong(ordinal))
+          val instant = DateTimeUtils.microsToInstant(getter.getLong(ordinal))
           Timestamp
             .newBuilder()
-            .setSeconds((millis / 1000))
-            .setNanos(((millis % 1000) * 1000000).toInt)
+            .setSeconds(instant.getEpochSecond)
+            .setNanos(instant.getNano)
             .build()
 
       case (ArrayType(et, containsNull), _) =>
@@ -293,27 +293,15 @@ private[sql] class ProtobufSerializer(
           }
           list
 
-      case (DayTimeIntervalType(startField, endField), MESSAGE) =>
+      case (_: DayTimeIntervalType, MESSAGE) =>
         (getter, ordinal) =>
-          val dayTimeIntervalString =
-            IntervalUtils.toDayTimeIntervalString(getter.getLong(ordinal)
-              , ANSI_STYLE, startField, endField)
-          val calendarInterval = IntervalUtils.fromIntervalString(dayTimeIntervalString)
-
-          val millis = DateTimeUtils.microsToMillis(calendarInterval.microseconds)
-          val duration = Duration
+          // Unlike Timestamp, Duration uses a signed fractional part for negative values.
+          val micros = getter.getLong(ordinal)
+          Duration
             .newBuilder()
-            .setSeconds((millis / 1000))
-            .setNanos(((millis % 1000) * 1000000).toInt)
-
-          if (duration.getSeconds < 0 && duration.getNanos > 0) {
-            duration.setSeconds(duration.getSeconds + 1)
-            duration.setNanos(duration.getNanos - 1000000000)
-          } else if (duration.getSeconds > 0 && duration.getNanos < 0) {
-            duration.setSeconds(duration.getSeconds - 1)
-            duration.setNanos(duration.getNanos + 1000000000)
-          }
-          duration.build()
+            .setSeconds(micros / MICROS_PER_SECOND)
+            .setNanos(((micros % MICROS_PER_SECOND) * NANOS_PER_MICROS).toInt)
+            .build()
 
       case _ =>
         throw QueryCompilationErrors.cannotConvertCatalystTypeToProtobufTypeError(
