@@ -425,7 +425,7 @@ case class GapFillRows(
   override def initQueryContext(): Option[QueryContext] = Some(origin.context)
 
   // `eval` keeps the rows of the last input row in one iterator. A task can compute a partition
-  // more than once, for example for a cartesian product of a DataFrame with itself, so each
+  // more than once, for example for a cartesian product or a zip of an RDD with itself, so each
   // computation needs its own copy of this generator.
   override def stateful: Boolean = true
 
