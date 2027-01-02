@@ -22,8 +22,10 @@ import scala.collection.mutable.ArrayBuffer
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.SubExprUtils._
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.OUTER_REFERENCE
 import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
@@ -406,6 +408,30 @@ object DecorrelateInnerQuery extends PredicateHelper {
   }
 
   /**
+   * Set on an [[Aggregate]] whose aggregate expressions must not be pruned or collapsed away.
+   */
+  private[optimizer] val KEEP_AGGREGATE_EXPRESSIONS =
+    TreeNodeTag[Unit]("keepAggregateExpressions")
+
+  /**
+   * The outer plan is evaluated twice: once as the left side of the join and once to build the
+   * domain, and the two are joined back on equality of the outer values. A DISTINCT aggregate
+   * function changes how the other functions of the same Aggregate are computed, which can
+   * change an order-sensitive result such as a floating-point sum. Removing it from only the
+   * domain copy would then lose the match, so keep such Aggregates as they are.
+   */
+  private def keepAggregateExpressions(outerPlan: LogicalPlan): Unit = outerPlan.foreach {
+    case a: Aggregate =>
+      val functions = a.aggregateExpressions.flatMap(_.collect {
+        case ae: AggregateExpression => ae
+      })
+      if (functions.exists(_.isDistinct) && functions.exists(!_.isDistinct)) {
+        a.setTagValue(KEEP_AGGREGATE_EXPRESSIONS, ())
+      }
+    case _ =>
+  }
+
+  /**
    * Rewrite all [[DomainJoin]]s in the inner query to actual joins with the outer query.
    */
   def rewriteDomainJoins(
@@ -453,6 +479,7 @@ object DecorrelateInnerQuery extends PredicateHelper {
         // Construct a domain with the outer query plan.
         // DomainJoin [a', b']  =>  Aggregate [a, b] [a AS a', b AS b']
         //                          +- Relation [a, b]
+        keepAggregateExpressions(outerPlan)
         val domain = Aggregate(groupingExprs, aggregateExprs, outerPlan)
         newChild match {
           // A special optimization for OneRowRelation.

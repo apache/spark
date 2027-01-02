@@ -1702,7 +1702,8 @@ object ColumnPruning extends Rule[LogicalPlan] {
     // Prunes the unused columns from project list of Project/Aggregate/Expand
     case p @ Project(_, p2: Project) if !p2.outputSet.subsetOf(p.references) =>
       p.copy(child = p2.copy(projectList = p2.projectList.filter(p.references.contains)))
-    case p @ Project(_, a: Aggregate) if !a.outputSet.subsetOf(p.references) =>
+    case p @ Project(_, a: Aggregate) if !a.outputSet.subsetOf(p.references) &&
+        a.getTagValue(DecorrelateInnerQuery.KEEP_AGGREGATE_EXPRESSIONS).isEmpty =>
       p.copy(
         child = a.copy(aggregateExpressions = a.aggregateExpressions.filter(p.references.contains)))
     case a @ Project(_, e @ Expand(_, _, grandChild)) if !e.outputSet.subsetOf(a.references) =>
@@ -1985,7 +1986,9 @@ object CollapseProject extends Rule[LogicalPlan] with AliasHelper {
             alwaysInline,
             newPythonUDFEvalTypesInUpperProjects,
             pythonUDFArrowFallbackOnUDT)
-            && canCollapseAggregate(p, agg) =>
+            && canCollapseAggregate(p, agg)
+            && (agg.getTagValue(DecorrelateInnerQuery.KEEP_AGGREGATE_EXPRESSIONS).isEmpty
+              || agg.outputSet.subsetOf(p.references)) =>
         agg.copy(aggregateExpressions = buildCleanedProjectList(
           p.projectList, agg.aggregateExpressions))
       case Project(l1, g @ GlobalLimit(_, limit @ LocalLimit(_, p2 @ Project(l2, _))))
