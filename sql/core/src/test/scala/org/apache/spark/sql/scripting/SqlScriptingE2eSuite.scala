@@ -466,6 +466,14 @@ class SqlScriptingE2eSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-61944: script results keep a DATE in the Julian-Gregorian gap") {
+    withSQLConf(SQLConf.DATETIME_JAVA8API_ENABLED.key -> "false") {
+      checkAnswer(
+        spark.sql("BEGIN SELECT DATE'1582-10-10' AS d; END").selectExpr("CAST(d AS STRING)"),
+        Row("1582-10-10"))
+    }
+  }
+
   test("empty script") {
     val sqlScript =
       """

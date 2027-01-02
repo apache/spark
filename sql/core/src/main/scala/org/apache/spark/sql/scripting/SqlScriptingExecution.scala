@@ -20,8 +20,7 @@ package org.apache.spark.sql.scripting
 import scala.util.control.NonFatal
 
 import org.apache.spark.{SparkException, SparkThrowable}
-import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.{FunctionIdentifier, SqlScriptingContextManager}
+import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow, SqlScriptingContextManager}
 import org.apache.spark.sql.catalyst.catalog.{SQLStoredProcedureVariableDefinition, VariableDefinitionBase}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, VariableReference}
 import org.apache.spark.sql.catalyst.plans.logical.{CommandResult, CompoundBody, ExceptionHandlerType, LocalRelation, LogicalPlan, OneRowRelation, Project, SetVariable}
@@ -417,7 +416,7 @@ object SqlScriptingExecution {
 
   private def execute(sse: SqlScriptingExecution): LogicalPlan = {
     sse.withContextManager {
-      var result: Option[Seq[Row]] = None
+      var result: Option[Seq[InternalRow]] = None
 
       // We must execute returned df before calling sse.getNextResult again because sse.hasNext
       // advances the script execution and executes all statements until the next result. We must
@@ -428,7 +427,7 @@ object SqlScriptingExecution {
       while (df.isDefined) {
         sse.withErrorHandling {
           // Collect results from the current DataFrame.
-          result = Some(df.get.collect().toSeq)
+          result = Some(df.get.collectInternalRows().toSeq)
           resultSchema = Some(df.get.schema)
         }
         df = sse.getNextResult
@@ -442,7 +441,7 @@ object SqlScriptingExecution {
         assert(resultSchema.isDefined)
 
         val attributes = DataTypeUtils.toAttributes(resultSchema.get)
-        LocalRelation.fromExternalRows(attributes, result.get)
+        LocalRelation(attributes, result.get)
       }
     }
   }
