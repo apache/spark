@@ -72,7 +72,7 @@ abstract class BenchmarkQueryTest
     WholeStageCodegenExec.resetCodeGenTime()
   }
 
-  protected def checkGeneratedCode(plan: SparkPlan, checkMethodCodeSize: Boolean = true): Unit = {
+  protected def checkGeneratedCode(plan: SparkPlan): Unit = {
     def failOnAdaptivePlan(plan: SparkPlan): Unit = plan foreach {
       case a: AdaptiveSparkPlanExec =>
         fail("the plan to check has an AdaptiveSparkPlanExec, whose whole-stage codegen " +
@@ -101,8 +101,7 @@ abstract class BenchmarkQueryTest
           throw new Exception(msg, e)
       }
 
-      assert(!checkMethodCodeSize ||
-          maxMethodCodeSize <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT,
+      assert(maxMethodCodeSize <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT,
         s"too long generated codes found in the WholeStageCodegenExec subtree (id=${subtree.id}) " +
           s"and JIT optimization might not work:\n${subtree.treeString}")
     }

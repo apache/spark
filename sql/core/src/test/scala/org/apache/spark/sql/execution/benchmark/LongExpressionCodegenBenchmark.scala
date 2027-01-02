@@ -40,6 +40,11 @@ import org.apache.spark.sql.internal.SQLConf
  * the split made always, and whole stage codegen off. Each rung prints the largest method of its
  * stages under the default, split always, and not split.
  *
+ * Where the default splits a stage, every execution generates its code twice, in one piece and
+ * split, while split always generates it once. On 1M rows that is most of the difference between
+ * the two, whose code is the same there; it does not grow with the rows. The first case of the
+ * first rung also pays for the warm-up of the JVM, so its "again" case is the one to read.
+ *
  * The shapes: a filter of an OR of 8 to 300 predicates, which the SQL parser builds as a balanced
  * tree, where the small rungs price a call per method against code kept in the stage's method,
  * and the large one the stage's method staying under the 8000 bytes HotSpot compiles against one

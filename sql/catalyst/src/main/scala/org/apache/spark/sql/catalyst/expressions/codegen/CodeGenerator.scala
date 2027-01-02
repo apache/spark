@@ -1607,7 +1607,8 @@ class CodegenContext extends Logging {
    * code reads it or passes it on ([[wholeStageSplitArguments]]); and the code moves only where
    * `wholeStageSplit` splits this expression, and is marked instead where it records. Code that
    * reads a local no method could take, or more than a method's parameters can hold, stays where
-   * it is.
+   * it is. So does the code of a generator: its value is its rows, a Scala collection, not the
+   * `ArrayData` its data type says, so a method returning it would not compile.
    *
    * Every expression whose code is generated here takes a key, whatever the length of its code:
    * in a generation that splits, the code of an expression is shorter where the code of its
@@ -1619,7 +1620,7 @@ class CodegenContext extends Logging {
    * that threshold comes out as it does with the split off.
    */
   private[sql] def reduceWholeStageCodeSize(expr: Expression, eval: ExprCode): Unit = {
-    if (wholeStageSplit != WholeStageSplit.Off) {
+    if (wholeStageSplit != WholeStageSplit.Off && !expr.isInstanceOf[Generator]) {
       val key = nextWholeStageSplitKeyOf(Seq(Seq(expr)))
       lazy val arguments = {
         val code = eval.code.toString

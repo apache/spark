@@ -4299,6 +4299,22 @@ class WholeStageCodegenSuite extends SharedSparkSession
     }
   }
 
+  test("SPARK-60047: the code of a generator stays in place") {
+    // The value of a generator such as `stack` is its rows, a Scala collection, not the
+    // `ArrayData` its data type says, so a method returning it would not compile, and then the
+    // CASE WHEN of the stage would stay in one piece too.
+    withTempView("t") {
+      spark.range(1000).selectExpr("id % 300 AS v", "id AS a").createOrReplaceTempView("t")
+      val stack = (0 until 20).map(i => s"$i, a * $i").mkString("stack(20, ", ", ", ")")
+      def df: DataFrame =
+        sql(s"SELECT ${caseWhenOverV(300, 0)} AS c, x, y FROM t LATERAL VIEW $stack s AS x, y")
+      assert(splitsCaseWhen(df))
+      assert(maxStageMethodSize(df) <= CodeGenerator.DEFAULT_JVM_HUGE_METHOD_LIMIT)
+      checkAnswer(df, withoutWholeStage(df))
+      withSplitAlways(checkAnswer(df, withoutWholeStage(df)))
+    }
+  }
+
   test("SPARK-60047: a left-deep OR and a left-deep sum move into methods") {
     // The SQL parser builds a balanced tree of a long OR; a DataFrame's `reduce` builds a
     // left-deep one, as long arithmetic does, whose every level holds the code of all below it.
