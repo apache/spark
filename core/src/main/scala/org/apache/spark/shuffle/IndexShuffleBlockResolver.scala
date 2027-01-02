@@ -22,10 +22,12 @@ import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.nio.file.Files
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentMap}
+import java.util.concurrent.locks.Lock
 
 import scala.collection.mutable.ArrayBuffer
 
 import com.google.common.cache.CacheBuilder
+import com.google.common.util.concurrent.Striped
 
 import org.apache.spark.{SecurityManager, SparkConf, SparkEnv, SparkException}
 import org.apache.spark.errors.SparkCoreErrors
@@ -87,6 +89,16 @@ private[spark] class IndexShuffleBlockResolver(
 
   private val checksumEnabled = conf.get(config.SHUFFLE_CHECKSUM_ENABLED)
   private lazy val algorithm = conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM)
+
+  // Striped locks partitioned by (shuffleId, mapId) to serialize concurrent file operations
+  // (commit, migration, removal) for the same shuffle map output without contending across
+  // unrelated map tasks on the same executor.
+  private[this] val mapLocks = Striped.lock(IndexShuffleBlockResolver.NUM_LOCK_STRIPES)
+
+  private def getMapLock(shuffleId: Int, mapId: Long): Lock = {
+    val hash = java.lang.Long.hashCode(mapId) ^ (shuffleId * 0x9e3779b9)
+    mapLocks.getAt(java.lang.Integer.remainderUnsigned(hash, mapLocks.size()))
+  }
 
   def getDataFile(shuffleId: Int, mapId: Long): File = getDataFile(shuffleId, mapId, None)
 
@@ -188,21 +200,27 @@ private[spark] class IndexShuffleBlockResolver(
    * Remove data file and index file that contain the output data from one map.
    */
   def removeDataByMap(shuffleId: Int, mapId: Long): Unit = {
-    var file = getDataFile(shuffleId, mapId)
-    if (file.exists() && !file.delete()) {
-      logWarning(log"Error deleting data ${MDC(PATH, file.getPath())}")
-    }
-
-    file = getIndexFile(shuffleId, mapId)
-    if (file.exists() && !file.delete()) {
-      logWarning(log"Error deleting index ${MDC(PATH, file.getPath())}")
-    }
-
-    if (checksumEnabled) {
-      file = getChecksumFile(shuffleId, mapId, algorithm)
+    val lock = getMapLock(shuffleId, mapId)
+    lock.lock()
+    try {
+      var file = getDataFile(shuffleId, mapId)
       if (file.exists() && !file.delete()) {
-        logWarning(log"Error deleting checksum ${MDC(PATH, file.getPath())}")
+        logWarning(log"Error deleting data ${MDC(PATH, file.getPath())}")
       }
+
+      file = getIndexFile(shuffleId, mapId)
+      if (file.exists() && !file.delete()) {
+        logWarning(log"Error deleting index ${MDC(PATH, file.getPath())}")
+      }
+
+      if (checksumEnabled) {
+        file = getChecksumFile(shuffleId, mapId, algorithm)
+        if (file.exists() && !file.delete()) {
+          logWarning(log"Error deleting checksum ${MDC(PATH, file.getPath())}")
+        }
+      }
+    } finally {
+      lock.unlock()
     }
   }
 
@@ -267,11 +285,11 @@ private[spark] class IndexShuffleBlockResolver(
           s"Not storing remote shuffles $bytesUsed exceeds $maxBytes", category = "SHUFFLE")
       }
     }
-    val file = blockId match {
+    val (shuffleId, mapId, file) = blockId match {
       case ShuffleIndexBlockId(shuffleId, mapId, _) =>
-        getIndexFile(shuffleId, mapId)
+        (shuffleId, mapId, getIndexFile(shuffleId, mapId))
       case ShuffleDataBlockId(shuffleId, mapId, _) =>
-        getDataFile(shuffleId, mapId)
+        (shuffleId, mapId, getDataFile(shuffleId, mapId))
       case _ =>
         throw SparkException.internalError(s"Unexpected shuffle block transfer $blockId as " +
           s"${blockId.getClass().getSimpleName()}", category = "SHUFFLE")
@@ -297,29 +315,25 @@ private[spark] class IndexShuffleBlockResolver(
         logTrace(s"Done receiving shuffle block $blockId, now storing on local disk.")
         channel.close()
         val diskSize = fileTmp.length()
-        this.synchronized {
+        val lock = getMapLock(shuffleId, mapId)
+        lock.lock()
+        try {
           if (file.exists()) {
             file.delete()
           }
           if (!fileTmp.renameTo(file)) {
             throw SparkCoreErrors.failedRenameTempFileError(fileTmp, file)
           }
+        } finally {
+          lock.unlock()
         }
-        blockId match {
-          case ShuffleIndexBlockId(shuffleId, mapId, _) =>
-            val mapTaskIds = taskIdMapsForShuffle.computeIfAbsent(
-              shuffleId, _ => new OpenHashSet[Long](8)
-            )
-            mapTaskIds.synchronized { mapTaskIds.add(mapId) }
-
-          case ShuffleDataBlockId(shuffleId, mapId, _) =>
-            val mapTaskIds = taskIdMapsForShuffle.computeIfAbsent(
-              shuffleId, _ => new OpenHashSet[Long](8)
-            )
-            mapTaskIds.synchronized { mapTaskIds.add(mapId) }
-
-          case _ => // Unreachable
-        }
+        // Keep mapTaskIds.synchronized outside mapLocks to avoid an AB-BA deadlock with
+        // SortShuffleManager.unregisterShuffle, which holds mapTaskIds while calling
+        // removeDataByMap (acquiring mapLocks).
+        val mapTaskIds = taskIdMapsForShuffle.computeIfAbsent(
+          shuffleId, _ => new OpenHashSet[Long](8)
+        )
+        mapTaskIds.synchronized { mapTaskIds.add(mapId) }
         blockManager.reportBlockStatus(blockId, BlockStatus(StorageLevel.DISK_ONLY, 0, diskSize))
       }
 
@@ -409,9 +423,11 @@ private[spark] class IndexShuffleBlockResolver(
 
     try {
       val dataFile = getDataFile(shuffleId, mapId)
-      // There is only one IndexShuffleBlockResolver per executor, this synchronization make sure
-      // the following check and rename are atomic.
-      this.synchronized {
+      // Serialize concurrent mutations for the same (shuffleId, mapId) so the check and
+      // rename are atomic without blocking commits for other map outputs on this executor.
+      val lock = getMapLock(shuffleId, mapId)
+      lock.lock()
+      try {
         val existingLengths = checkIndexAndDataFile(indexFile, dataFile, lengths.length)
         if (existingLengths != null) {
           // Another attempt for the same task has already written our map outputs successfully,
@@ -459,6 +475,8 @@ private[spark] class IndexShuffleBlockResolver(
             }
           }
         }
+      } finally {
+        lock.unlock()
       }
     } finally {
       logDebug(s"Shuffle index for mapId $mapId: ${lengths.mkString("[", ",", "]")}")
@@ -673,4 +691,7 @@ private[spark] object IndexShuffleBlockResolver {
   // The disk store currently expects puts to relate to a (map, reduce) pair, but in the sort
   // shuffle outputs for several reduces are glommed into a single file.
   val NOOP_REDUCE_ID = 0
+
+  // Number of lock stripes used to serialize concurrent file mutations per (shuffleId, mapId).
+  private final val NUM_LOCK_STRIPES = 1024
 }
