@@ -1430,6 +1430,21 @@ class UnionCodegenSuite extends SharedSparkSession with AdaptiveSparkPlanHelper 
     assertFlagParity(() => a.union(b).orderBy("id"))
   }
 
+  Seq(true, false).foreach { withReplacement =>
+    test("SPARK-63536: sample above a fused union uses the partition index of the union " +
+      s"(withReplacement = $withReplacement)") {
+      def input: DataFrame = rangeDF(0, 1000, 1, 2)
+      def sampled(df: DataFrame): DataFrame = df.sample(withReplacement, 0.3, 1L)
+
+      val df = sampled(input.union(input))
+      df.collect()
+      assert(codegenUnions(df).nonEmpty, "Union below a sample should fuse into WSCG")
+      assertFlagParity(() => sampled(input.union(input)).orderBy("id"))
+      // A sample below the union still has to use the index of its own child.
+      assertFlagParity(() => sampled(sampled(input).union(sampled(input))).orderBy("id"))
+    }
+  }
+
   test("SPARK-57196: concurrent codegen of a shared UnionExec stage is thread-safe") {
     // A single `UnionExec` instance can have its whole-stage codegen driven by
     // more than one thread at a time: a reused exchange/subquery is generated
