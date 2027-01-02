@@ -194,13 +194,12 @@ abstract class PropagateEmptyRelationBase extends Rule[LogicalPlan] {
       // If the aggregate is over streaming data, we may need to update the state store even if no
       // new rows are processed, so we can't eliminate the node.
       //
-      // If the grouping expressions are empty, however, then the aggregate will always produce a
-      // single output row and thus we cannot propagate the EmptyRelation.
+      // Global aggregates and mandatory grouping sets still emit rows on empty input.
       //
       // Aggregation on empty LocalRelation generated from a streaming source is not eliminated
       // as stateful streaming aggregation need to perform other state management operations other
       // than just processing the input data.
-      case Aggregate(ge, _, _, _) if ge.nonEmpty && !p.isStreaming => empty(p)
+      case a: Aggregate if !a.producesRowsOnEmptyInput && !a.isStreaming => empty(p)
       // Generators like Hive-style UDTF may return their records within `close`.
       case Generate(_: Explode, _, _, _, _, _) => empty(p)
       case Expand(_, _, _) => empty(p)

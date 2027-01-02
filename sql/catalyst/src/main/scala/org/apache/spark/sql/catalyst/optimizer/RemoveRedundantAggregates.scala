@@ -59,7 +59,7 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
     // non-aggregate expressions is different with global aggregation in semantics.
     // E.g., if the input relation is empty, a project might be optimized to an empty
     // relation, while a global aggregation will return a single row.
-    lazy val lowerIsGlobalAgg = lower.groupingExpressions.isEmpty
+    lazy val lowerProducesRowsOnEmptyInput = lower.producesRowsOnEmptyInput
 
     // The lower aggregation outputs its float/double grouping keys normalized, so it is not
     // redundant if the upper aggregation would read them raw without it: through an output computed
@@ -82,7 +82,8 @@ object RemoveRedundantAggregates extends Rule[LogicalPlan] with AliasHelper {
           }))
     }
 
-    upperHasNoDuplicateSensitiveAgg && upperRefsOnlyDeterministicNonAgg && !lowerIsGlobalAgg &&
+    upperHasNoDuplicateSensitiveAgg && upperRefsOnlyDeterministicNonAgg &&
+      !lowerProducesRowsOnEmptyInput &&
       !upperReadsNormalizedKeys
   }
 

@@ -493,7 +493,12 @@ object RewriteDistinctAggregates extends Rule[LogicalPlan] {
               .getOrElse(transformations.getOrElse(e, e))
         }.asInstanceOf[NamedExpression]
       }
-      Aggregate(groupByAttrs, patchedAggExpressions, firstAggregate)
+      // Only the outer aggregate emits mandatory groups. Seeding the inner one would
+      // introduce a distinct input value that was never present in the source.
+      a.copy(
+        groupingExpressions = groupByAttrs,
+        aggregateExpressions = patchedAggExpressions,
+        child = firstAggregate)
     } else {
       a
     }

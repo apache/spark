@@ -68,6 +68,36 @@ object AggUtils {
       child = child)
   }
 
+  // Merge initialized buffers only after deduplication, immediately before the final
+  // aggregation. This keeps the empty group out of DISTINCT's input and uses the same
+  // buffer ordering as the final merge, including mixed distinct and regular functions.
+  private def withMandatoryGroups(
+      child: SparkPlan,
+      keys: Seq[Attribute],
+      functions: Seq[AggregateExpression],
+      groups: Seq[Seq[Expression]]): SparkPlan = {
+    import org.apache.spark.sql.execution.{LocalTableScanExec, ProjectExec, UnionExec}
+
+    if (groups.isEmpty) return child
+
+    val partial = functions.map(_.copy(mode = Partial, filter = None, isDistinct = false))
+    val attributes = partial.flatMap(_.aggregateFunction.aggBufferAttributes)
+    val buffers = partial.flatMap(_.aggregateFunction.inputAggBufferAttributes)
+    // The global partial aggregate needs one empty partition to initialize its buffers.
+    val inputs = AttributeSet(partial.flatMap(_.references)).toSeq
+    val empty = LocalTableScanExec(inputs, Nil, None, useSingleTask = true)
+    val seeds = groups.map { values =>
+      val literals = values.zip(keys).map { case (value, key) => Alias(value, key.name)() }
+      val initial = createAggregate(
+        aggregateExpressions = partial,
+        aggregateAttributes = attributes,
+        resultExpressions = buffers,
+        child = empty)
+      ProjectExec(literals ++ buffers, initial)
+    }
+    UnionExec(child +: seeds)
+  }
+
   private def createAggregate(
       requiredChildDistributionExpressions: Option[Seq[Expression]] = None,
       isStreaming: Boolean = false,
@@ -132,7 +162,16 @@ object AggUtils {
       groupingExpressions: Seq[NamedExpression],
       aggregateExpressions: Seq[AggregateExpression],
       resultExpressions: Seq[NamedExpression],
-      child: SparkPlan): Seq[SparkPlan] = {
+      child: SparkPlan): Seq[SparkPlan] =
+    planAggregateWithoutDistinct(groupingExpressions, aggregateExpressions,
+      resultExpressions, child, Nil)
+
+  def planAggregateWithoutDistinct(
+      groupingExpressions: Seq[NamedExpression],
+      aggregateExpressions: Seq[AggregateExpression],
+      resultExpressions: Seq[NamedExpression],
+      child: SparkPlan,
+      mandatoryGroups: Seq[Seq[Expression]]): Seq[SparkPlan] = {
     // Check if we can use HashAggregate.
 
     // When partial aggregation is bypassed, skip the pre-shuffle partial aggregation and run a
@@ -151,7 +190,9 @@ object AggUtils {
     // when a session_window grouping key is present so that the normal Partial+Merge+Final path
     // runs and MergingSessionsExec is correctly inserted.
     val hasSessionWindow = groupingExpressions.exists(_.metadata.contains(SessionWindow.marker))
-    if (child.conf.bypassPartialAggregation && hasGroupingKeys && !hasSessionWindow) {
+    // Mandatory groups need partial buffers even when the session allows bypassing them.
+    if (child.conf.bypassPartialAggregation && hasGroupingKeys && !hasSessionWindow &&
+        mandatoryGroups.isEmpty) {
       val completeAggregateExpressions = aggregateExpressions.map(_.copy(mode = Complete))
       val completeAggregateAttributes = completeAggregateExpressions.map(_.resultAttribute)
       val completeAggregate = createAggregate(
@@ -202,7 +243,8 @@ object AggUtils {
         aggregateAttributes = finalAggregateAttributes,
         initialInputBufferOffset = groupingExpressions.length,
         resultExpressions = resultExpressions,
-        child = interExec)
+        child = withMandatoryGroups(
+          interExec, groupingAttributes, finalAggregateExpressions, mandatoryGroups))
 
     finalAggregate :: Nil
   }
@@ -214,7 +256,20 @@ object AggUtils {
       distinctExpressions: Seq[Expression],
       normalizedNamedDistinctExpressions: Seq[NamedExpression],
       resultExpressions: Seq[NamedExpression],
-      child: SparkPlan): Seq[SparkPlan] = {
+      child: SparkPlan): Seq[SparkPlan] =
+    planAggregateWithOneDistinct(groupingExpressions, functionsWithDistinct,
+      functionsWithoutDistinct, distinctExpressions, normalizedNamedDistinctExpressions,
+      resultExpressions, child, Nil)
+
+  def planAggregateWithOneDistinct(
+      groupingExpressions: Seq[NamedExpression],
+      functionsWithDistinct: Seq[AggregateExpression],
+      functionsWithoutDistinct: Seq[AggregateExpression],
+      distinctExpressions: Seq[Expression],
+      normalizedNamedDistinctExpressions: Seq[NamedExpression],
+      resultExpressions: Seq[NamedExpression],
+      child: SparkPlan,
+      mandatoryGroups: Seq[Seq[Expression]]): Seq[SparkPlan] = {
 
     // If we have session window expression in aggregation, we add UpdatingSessionsExec to
     // calculate sessions for input rows and update rows' session column, so that further
@@ -331,7 +386,9 @@ object AggUtils {
         aggregateAttributes = finalAggregateAttributes ++ distinctAggregateAttributes,
         initialInputBufferOffset = groupingAttributes.length,
         resultExpressions = resultExpressions,
-        child = partialDistinctAggregate)
+        child = withMandatoryGroups(
+          partialDistinctAggregate, groupingAttributes,
+          finalAggregateExpressions ++ distinctAggregateExpressions, mandatoryGroups))
     }
 
     finalAndCompleteAggregate :: Nil
