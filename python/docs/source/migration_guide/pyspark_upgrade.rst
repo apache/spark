@@ -22,6 +22,7 @@ Upgrading PySpark
 Upgrading from PySpark 4.4 to 4.5
 ---------------------------------
 * In Spark 4.5, pandas API on Spark raises ``PySparkTypeError`` with the error condition ``CANNOT_INFER_TYPE_FOR_MIXED_VALUES``, instead of PyArrow's ``ArrowInvalid`` or ``ArrowTypeError``, when PyArrow fails with one of those errors to infer the type of an object column or index whose non-null values have more than one Python type, such as ``bool`` and ``int``. Code that catches ``ValueError`` or the PyArrow exceptions for such data should catch ``TypeError`` or ``PySparkTypeError`` instead.
+* In Spark 4.5, ``DataFrame.toPandas`` with Arrow optimization, pandas UDFs, and pandas function APIs always represent an array of ``Row`` objects, ML vectors, or nested arrays of structs, maps, timestamps, or user-defined types as a one-dimensional NumPy array of ``object`` dtype. Previously, the result was a multi-dimensional array when all the elements had the same length, and the conversion failed otherwise. To get a multi-dimensional array from elements of the same length, use, for example, ``numpy.stack``.
 
 Upgrading from PySpark 4.2 to 4.3
 ---------------------------------

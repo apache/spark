@@ -1308,9 +1308,12 @@ def _create_converter_to_pandas(
                 def convert_array_ndarray_as_ndarray(value: Any) -> Any:
                     if isinstance(value, np.ndarray):
                         # `pyarrow.Table.to_pandas` uses `np.ndarray`.
-                        return np.array(
-                            [_element_conv(v) if v is not None else None for v in value]
-                        )
+                        # Fill an object array one by one because `np.array` would also unpack
+                        # the elements that are sequences, such as arrays, rows, or vectors.
+                        result = np.empty(len(value), dtype=object)
+                        for i, v in enumerate(value):
+                            result[i] = _element_conv(v) if v is not None else None
+                        return result
                     else:
                         # otherwise, `list` should be used.
                         return [_element_conv(v) if v is not None else None for v in value]
