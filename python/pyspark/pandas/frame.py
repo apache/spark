@@ -6791,7 +6791,13 @@ defaultdict(<class 'list'>, {'col..., 'col...})]
             sdf = self._internal.resolved_copy.spark_frame
             if get_option("compute.ordered_head"):
                 sdf = sdf.orderBy(NATURAL_ORDER_COLUMN_NAME)
-            return DataFrame(self._internal.with_new_sdf(sdf.limit(n)))
+            if n < 2**31 or not isinstance(n, (int, np.integer)):
+                sdf = sdf.limit(n)
+            elif n < 2**63:
+                # Spark's limit takes an Int. Filter by zero-based Long positions
+                # instead of truncating n. Larger bounds already include every position.
+                sdf = sdf.filter(SF.distributed_sequence_id() < int(n))
+            return DataFrame(self._internal.with_new_sdf(sdf))
 
     def last(self, offset: Union[str, DateOffset]) -> "DataFrame":
         """
