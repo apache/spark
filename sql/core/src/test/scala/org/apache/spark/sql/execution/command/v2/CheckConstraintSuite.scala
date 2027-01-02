@@ -2424,7 +2424,10 @@ class CheckConstraintSuite extends QueryTest with CommandSuiteBase with DDLComma
     // This condition does not parse under the default configs.
     withNamespaceAndTable("ns", "tbl", nonPartitionCatalog) { t =>
       sql(s"CREATE TABLE $t (id INT, s STRUCT<f INT>) $defaultUsing")
-      withSQLConf(SQLConf.DOUBLE_QUOTED_IDENTIFIERS.key -> "true") {
+      // Double-quoted identifiers need ANSI mode.
+      withSQLConf(
+          SQLConf.ANSI_ENABLED.key -> "true",
+          SQLConf.DOUBLE_QUOTED_IDENTIFIERS.key -> "true") {
         val condition = "\"s\".\"f\" > 0"
         checkRejected(s"ALTER TABLE $t ADD CONSTRAINT c1 CHECK ($condition)", condition,
           ExpectedContext(fragment = condition))
