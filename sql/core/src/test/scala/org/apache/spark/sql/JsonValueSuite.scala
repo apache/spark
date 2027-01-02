@@ -497,6 +497,34 @@ class JsonValueSuite extends QueryTest with SharedSparkSession {
     checkAnswer(sql(s"SELECT json_value('$doc', '$$[\\'name\\']')"), Row("Ada"))
   }
 
+  test("SPARK-62749: quoted member name in the path") {
+    // A quoted member name is a JSON string literal: the quotes are not part of the name, and the
+    // name may hold any character and JSON escapes.
+    checkAnswer(sql("""SELECT json_value('{"first name":"Ada"}', '$."first name"')"""), Row("Ada"))
+    checkAnswer(sql("""SELECT json_value('{"id":7}', '$."id"')"""), Row("7"))
+    checkAnswer(sql("""SELECT json_value('{"a.b":1,"a":{"b":2}}', '$."a.b"')"""), Row("1"))
+    checkAnswer(sql("""SELECT json_value('{"a[0]":1}', '$."a[0]"')"""), Row("1"))
+    checkAnswer(sql("""SELECT json_value('{"":1}', '$.""')"""), Row("1"))
+    checkAnswer(sql("""SELECT json_value('{"a":{"b c":[1,2]}}', '$."a"."b c"[1]')"""), Row("2"))
+    checkAnswer(sql("""SELECT json_value('{"a\\"b":1}', '$."a\\"b"')"""), Row("1"))
+    checkAnswer(sql("""SELECT json_value('{"A":1}', '$."\\u0041"')"""), Row("1"))
+    checkAnswer(
+      sql("""SELECT json_value('{"a b":5}', '$."a b"' RETURNING INT ERROR ON EMPTY)"""), Row(5))
+    // A member whose name holds the double quotes is named with the bracket syntax.
+    checkAnswer(sql("""SELECT json_value('{"\\"a\\"":1}', '$."a"')"""), Row(null))
+    checkAnswer(sql("""SELECT json_value('{"\\"a\\"":1}', '$[\'"a"\']')"""), Row("1"))
+  }
+
+  test("SPARK-62749: an invalid quoted member name is rejected at analysis") {
+    // An unterminated name, trailing characters after the closing quote, and an invalid escape.
+    Seq("$.\"a", "$.\"a\"b", "$.\"a\\\\q\"").foreach { path =>
+      val e = intercept[AnalysisException] {
+        sql(s"SELECT json_value('{}', '$path')").collect()
+      }
+      assert(e.getCondition == "DATATYPE_MISMATCH.INVALID_JSON_PATH", path)
+    }
+  }
+
   test("sql renders a bracket-quoted path as a valid, re-parseable string literal") {
     // A path containing single quotes (e.g. `$['name']`) must be escaped when rendered back to
     // SQL, or the round-tripped statement is malformed. Extract the JsonValue expression, render

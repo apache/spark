@@ -54,7 +54,8 @@ error_clause
     A SQL/JSON path literal that selects the row source. A path ending in `[*]` (for example
     `'$.items[*]'`) selects each element of the matched array as a separate row. Any other path
     (for example `'$'`) selects a single value as one row. If the path matches nothing, no rows
-    are produced.
+    are produced. A member name that holds a space, a dot or other special characters is
+    written in double quotes, for example `'$."my items"[*]'`, in the row path and in a column path.
 
 * **column_name FOR ORDINALITY**
 
