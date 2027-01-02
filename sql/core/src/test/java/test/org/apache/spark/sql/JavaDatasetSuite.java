@@ -1910,6 +1910,18 @@ public class JavaDatasetSuite implements Serializable {
     Assertions.assertEquals(data, ds.collectAsList());
   }
 
+  @Test
+  public void testCreateDataFrameFromBeansWithEnum() {
+    List<BeanWithEnum> data = Arrays.asList(new BeanWithEnum(MyEnum.A, "mira avenue"),
+            new BeanWithEnum(MyEnum.B, "flower boulevard"));
+    Encoder<BeanWithEnum> encoder = Encoders.bean(BeanWithEnum.class);
+    List<Row> expected = spark.createDataset(data, encoder).toDF().collectAsList();
+
+    Dataset<Row> fromList = spark.createDataFrame(data, BeanWithEnum.class);
+    Assertions.assertEquals(expected, fromList.collectAsList());
+    Assertions.assertEquals(data, fromList.as(encoder).collectAsList());
+  }
+
   public static class EmptyBean implements Serializable {}
 
   @Test
