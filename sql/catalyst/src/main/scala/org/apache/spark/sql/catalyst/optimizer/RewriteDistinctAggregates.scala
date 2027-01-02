@@ -440,13 +440,32 @@ object RewriteDistinctAggregates extends Rule[LogicalPlan] {
         (e, operator, resultWithDefault)
       }
 
+      // The Expand evaluates the arguments of the regular aggregates on every row, before their
+      // FILTERs run, so an argument that can fail, such as an ANSI division, can fail on rows
+      // its FILTER rejects. Wrap such an argument in IF(f1 OR f2 ..., arg, NULL), using the
+      // filters of the aggregates that read it. Skip this if one of those aggregates has no
+      // filter, or if the argument or a filter is non-deterministic or has a subquery.
+      def guardRegularAggChild(child: Expression): Expression = {
+        val aggsWithChild = regularAggExprs.filter(e =>
+          evalChildren(e.aggregateFunction.children).contains(child))
+        val filters = aggsWithChild.flatMap(_.filter)
+        if (aggsWithChild.nonEmpty && aggsWithChild.forall(_.filter.isDefined) &&
+            child.deterministic && !child.containsPattern(PLAN_EXPRESSION) &&
+            !ExprUtils.canEvaluateUnconditionally(child) &&
+            filters.forall(f => f.deterministic && !f.containsPattern(PLAN_EXPRESSION))) {
+          If(filters.distinctBy(_.canonicalized).reduce(Or), child, nullify(child))
+        } else {
+          child
+        }
+      }
+
       // Construct the regular aggregate input projection only if we need one.
       val regularAggProjection = if (regularAggExprs.nonEmpty) {
         Seq(a.groupingExpressions ++
           distinctAggChildren.map(nullify) ++
           Seq(regularGroupId) ++
           distinctAggFilters.map(nullify) ++
-          regularAggChildren)
+          regularAggChildren.map(guardRegularAggChild))
       } else {
         Seq.empty[Seq[Expression]]
       }
