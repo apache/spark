@@ -35,7 +35,7 @@ from pyspark.sql.connect.plan import (
     RelationChanges,
     WriteStreamOperation,
 )
-from pyspark.sql.connect.readwriter import OptionUtils, to_str
+from pyspark.sql.connect.readwriter import OptionUtils, set_option, to_str
 from pyspark.sql.connect.streaming.query import StreamingQuery
 from pyspark.sql.connect.utils import get_python_ver
 from pyspark.sql.streaming.listener import QueryStartedEvent
@@ -94,7 +94,7 @@ class DataStreamReader(OptionUtils):
     def option(self, key: str, value: "OptionalPrimitiveType") -> "DataStreamReader":
         if value is None:
             return self
-        self._options[key] = str(value)
+        set_option(self._options, key, str(value))
         return self
 
     option.__doc__ = PySparkDataStreamReader.option.__doc__
@@ -495,7 +495,7 @@ class DataStreamWriter:
     def option(self, key: str, value: "OptionalPrimitiveType") -> "DataStreamWriter":
         if value is None:
             return self
-        self._write_proto.options[key] = cast(str, to_str(value))
+        set_option(self._write_proto.options, key, cast(str, to_str(value)))
         return self
 
     option.__doc__ = PySparkDataStreamWriter.option.__doc__

@@ -882,6 +882,26 @@ class SparkConnectPlanTests(PlanOnlyTestFixture):
         options = df._plan.to_proto(self.connect).root.read.data_source.options
         self.assertEqual(dict(options), {"HEADER": "true"})
 
+    def test_writer_and_streaming_options_case_insensitive(self):
+        def set_options(target):
+            return target.option("Key", 0).option("other", 1).option("KEY", 2).option("key", 3)
+
+        expected = {"other": "1", "key": "3"}
+        df = self.connect.readTable(table_name=self.tbl_name)
+
+        write = set_options(df.write)._write.command(self.connect).write_operation
+        self.assertEqual(dict(write.options), expected)
+
+        write_v2 = set_options(df.writeTo("t"))._write.command(self.connect).write_operation_v2
+        self.assertEqual(dict(write_v2.options), expected)
+
+        stream = set_options(DataStreamReader(self.connect)).load()
+        data_source = stream._plan.to_proto(self.connect).root.read.data_source
+        self.assertEqual(dict(data_source.options), expected)
+
+        write_stream = set_options(df.writeStream)._write_proto
+        self.assertEqual(dict(write_stream.options), expected)
+
     def test_relation_changes(self):
         reader = DataFrameReader(self.connect)
         df = reader.option("startingVersion", "1").option("endingVersion", "5").changes("myTable")
