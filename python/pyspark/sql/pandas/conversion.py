@@ -794,6 +794,8 @@ class SparkConversionMixin:
                             return convert_struct
 
                         elif isinstance(dt, TimestampType):
+                            # Resolve the system timezone once per nested field, not per value.
+                            local_tz = _get_local_timezone()
 
                             def convert_timestamp(value: Any) -> Any:
                                 if value is None:
@@ -802,7 +804,7 @@ class SparkConversionMixin:
                                     return (
                                         pd.Timestamp(value)
                                         .tz_localize(timezone, ambiguous=False)
-                                        .tz_convert(_get_local_timezone())
+                                        .tz_convert(local_tz)
                                         .tz_localize(None)
                                         .to_pydatetime()
                                     )

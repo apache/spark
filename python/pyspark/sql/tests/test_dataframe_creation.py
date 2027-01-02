@@ -332,6 +332,26 @@ class DataFrameCreationTests(
 ):
     _STATS_CONF = "spark.sql.pyspark.localDataFrameStats.enabled"
 
+    @unittest.skipIf(not have_pandas, pandas_requirement_message)
+    def test_pandas_timestamp_without_tz_env(self):
+        # SPARK-63345: Exercise the system timezone path even when the test runner sets TZ.
+        import pandas as pd
+
+        pdf = pd.DataFrame({"ts": pd.to_datetime(["2024-06-15 12:00:00.123456", None])})
+        conf = {
+            "spark.sql.execution.arrow.pyspark.enabled": "false",
+            "spark.sql.session.timeZone": "Asia/Shanghai",
+        }
+        with self.temp_env({"TZ": None}), self.sql_conf(conf):
+            if hasattr(time, "tzset"):
+                self.addCleanup(time.tzset)
+                time.tzset()
+            df = self.spark.createDataFrame(pdf, "ts TIMESTAMP_LTZ")
+            with self.subTest("createDataFrame"):
+                self.assertEqual(df.select(F.unix_micros("ts")).first()[0], 1718424000123456)
+            with self.subTest("toPandas"):
+                pd.testing.assert_frame_equal(df.toPandas(), pdf)
+
     def _local_frame(self, data, schema, *, report_stats=True):
         with self.sql_conf({self._STATS_CONF: str(report_stats).lower()}):
             return self.spark.createDataFrame(data, schema)

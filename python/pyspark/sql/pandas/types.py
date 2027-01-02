@@ -720,20 +720,22 @@ def from_arrow_schema(
     )
 
 
-def _get_local_timezone() -> str:
-    """Get local timezone using pytz with environment variable, or dateutil.
-
-    If there is a 'TZ' environment variable, pass it to pandas to use pytz and use it as timezone
-    string, otherwise use the special word 'dateutil/:' which means that pandas uses dateutil and
-    it reads system configuration to know the system local timezone.
-
-    See also:
-    - https://github.com/pandas-dev/pandas/blob/0.19.x/pandas/tslib.pyx#L1753
-    - https://github.com/dateutil/dateutil/blob/2.6.1/dateutil/tz/tz.py#L1338
-    """
+def _get_local_timezone() -> Union[str, datetime.tzinfo]:
+    """Use the explicit TZ or the system timezone for pandas timestamp conversions."""
     import os
+    from zoneinfo import ZoneInfo
 
-    return os.environ.get("TZ", "dateutil/:")
+    if "TZ" in os.environ:
+        return os.environ["TZ"]
+
+    # pandas 2 relies on private tzfile attributes that changed in python-dateutil 3.
+    # Read the same system file with zoneinfo to preserve historical and DST offsets.
+    try:
+        with open("/etc/localtime", "rb") as f:
+            return ZoneInfo.from_file(f)
+    except (OSError, ValueError):
+        # Keep pandas' system timezone lookup on platforms without /etc/localtime.
+        return "dateutil/:"
 
 
 def _check_arrow_array_timestamps_localize(
