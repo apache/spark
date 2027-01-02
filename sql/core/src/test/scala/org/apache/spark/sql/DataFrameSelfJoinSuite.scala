@@ -623,6 +623,69 @@ class DataFrameSelfJoinSuite extends SharedSparkSession {
     }
   }
 
+  test("SPARK-63331: drop a column after a self-join that outputs only the left side") {
+    withOrdersAndTotals { (orders, totals) =>
+      val big = orders.where($"amount" > 9)
+      Seq("left_semi", "left_anti").foreach { joinType =>
+        // `big` outputs the column of `orders`, and the join does not output the right side.
+        val derived = big.join(orders, big("id") === orders("id"), joinType)
+        assert(derived.drop(orders("id")).columns === Array("amount"))
+        val joined = orders.join(totals, orders("id") === totals("id"), joinType)
+        assert(joined.drop(orders("id")).columns === Array("amount"))
+        assert(joined.drop(totals("id")).columns === Array("id", "amount"))
+      }
+    }
+  }
+
+  test("SPARK-63331: drop a column after a self-join with USING columns") {
+    withOrdersAndTotals { (orders, totals) =>
+      val joined = orders.join(totals, Seq("id"), "left")
+      assert(joined.drop(orders("id")).columns === Array("amount", "total"))
+      // The join outputs only the key of the left side.
+      assert(joined.drop(totals("id")).columns === Array("id", "amount", "total"))
+    }
+  }
+
+  test("SPARK-63331: drop a column after other operators with two inputs") {
+    withOrdersAndTotals { (orders, totals) =>
+      assert(orders.union(orders).drop(orders("id")).columns === Array("amount"))
+      val big = orders.where($"amount" > 9)
+      assert(big.union(orders).drop(orders("id")).columns === Array("amount"))
+      assert(orders.union(big).drop(big("id")).columns === Array("amount"))
+      assert(big.except(orders).drop(orders("id")).columns === Array("amount"))
+      assert(orders.as("l").crossJoin(orders.as("r")).drop(orders("id")).columns ===
+        Array("amount", "id", "amount"))
+      assert(orders.join(totals.withColumnRenamed("id", "key"), $"id" === $"key", "left")
+        .drop(totals("id")).columns === Array("id", "amount", "key", "total"))
+    }
+  }
+
+  test("SPARK-63331: drop a column after other kinds of self-joins") {
+    withOrdersAndTotals { (orders, totals) =>
+      val joins = Seq[(DataFrame, DataFrame) => DataFrame](
+        (left, right) => left.lateralJoin(right),
+        (left, right) => left.nearestByJoin(right, left("id"), 1, "exact", "distance"),
+        (left, right) => left.asInstanceOf[classic.DataFrame].joinAsOf(
+          right.asInstanceOf[classic.DataFrame], left("id"), right("id"), null: Column, "left",
+          tolerance = null, allowExactMatches = true, direction = "backward"))
+      joins.foreach { join =>
+        val joined = join(orders, totals)
+        assert(joined.drop(totals("id")).columns === Array("id", "amount", "total"))
+        assert(joined.drop(orders("id")).columns === Array("amount", "id", "total"))
+        // Both sides contain `orders`, but only the right side is `orders`.
+        assert(join(totals, orders).drop(orders("id")).columns === Array("id", "total", "amount"))
+      }
+    }
+  }
+
+  test("SPARK-63331: drop a column of a Dataset that refers to an outer query") {
+    val outer = Seq(7).toDF("x")
+    val df = Seq((1, 10)).toDF("id", "amount")
+    // The plan of `inner` is not analyzed before the lateral join.
+    val inner = df.select($"id", $"amount", $"amount" + $"x".outer())
+    checkAnswer(outer.lateralJoin(inner.drop(df("id"))), Row(7, 10, 17))
+  }
+
   test("SPARK-63331: drop a metadata column of a Dataset") {
     withTempPath { path =>
       spark.range(1).write.parquet(path.getCanonicalPath)

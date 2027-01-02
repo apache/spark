@@ -21,7 +21,7 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSet, Cast, Equality, Expression, ExprId}
-import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
+import org.apache.spark.sql.catalyst.plans.logical.{AsOfJoin, Join, LateralJoin, LogicalPlan, NearestByJoin}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -169,7 +169,8 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
   /**
    * Returns the output column of `plan` that the Dataset column reference `a` stands for, or None
    * if `plan` does not output that column any more. Returns `a` itself if `plan` cannot tell: `a`
-   * is not a reference to an output column of a Dataset, or `plan` does not contain that Dataset.
+   * is not a reference to an output column of a Dataset, or `plan` does not contain that Dataset,
+   * or `plan` is not analyzed yet because it refers to an outer query.
    *
    * The expression ID of `a` is not enough to find the column. In `df.join(df2).drop(df2("id"))`,
    * where `df2` is made from `df`, the analyzer gives new IDs to the columns of `df2`, and the old
@@ -182,7 +183,7 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
       a: AttributeReference,
       plan: LogicalPlan): Option[Attribute] = {
     // The position is -1 for a column that is not in the output, such as a metadata column.
-    if (!isColumnReference(a) || toColumnReference(a).colPos < 0) return Some(a)
+    if (!plan.resolved || !isColumnReference(a) || toColumnReference(a).colPos < 0) return Some(a)
 
     val ref = toColumnReference(a)
     val datasetPlans = findDatasetPlans(ref.datasetId, plan)
@@ -198,26 +199,40 @@ object DetectAmbiguousSelfJoin extends Rule[LogicalPlan] {
   }
 
   /**
-   * Returns the nodes of `plan` that are the plan of the given Dataset. If an input of a join is
-   * that Dataset, the other inputs are left out, as they can only be made from it.
+   * Returns the nodes of `plan` that are the plan of the given Dataset. If an input that `plan`
+   * outputs is that Dataset, the other inputs are left out, as they can only be made from it.
    */
   private def findDatasetPlans(datasetId: Long, plan: LogicalPlan): Seq[LogicalPlan] = {
     def isDataset(p: LogicalPlan): Boolean =
       p.getTagValue(Dataset.DATASET_ID_TAG).exists(_.contains(datasetId))
 
-    def joinInputs(p: LogicalPlan): Seq[LogicalPlan] = p match {
-      case j: Join if !isDataset(j) => j.children.flatMap(joinInputs)
+    def joinSides(p: LogicalPlan): Seq[LogicalPlan] = p match {
+      case _: Join | _: AsOfJoin | _: NearestByJoin => p.children
+      // The right side is a subquery and not a child.
+      case j: LateralJoin => Seq(j.left, j.right.plan)
+      case _ => Nil
+    }
+
+    // The sides of `p` and of the joins directly below it, such as 3 for `a.join(b).join(c)`.
+    def joinInputs(p: LogicalPlan): Seq[LogicalPlan] = joinSides(p) match {
+      case sides if sides.nonEmpty && !isDataset(p) => sides.flatMap(joinInputs)
       case _ => Seq(p)
     }
+
+    // False for the right side of a semi join, and for all but the first input of a union.
+    def isOutput(input: LogicalPlan): Boolean = input.outputSet.exists(plan.outputSet.contains)
 
     if (isDataset(plan)) {
       Seq(plan)
     } else {
-      val inputs = plan match {
-        case j: Join => joinInputs(j)
-        case _ => plan.children
+      val inputs = if (joinSides(plan).nonEmpty) {
+        joinInputs(plan)
+      } else if (plan.children.length > 1) {
+        plan.children.filter(isOutput)
+      } else {
+        plan.children
       }
-      val exact = inputs.filter(isDataset)
+      val exact = inputs.filter(p => isDataset(p) && isOutput(p))
       if (exact.nonEmpty) exact else inputs.flatMap(findDatasetPlans(datasetId, _))
     }
   }
