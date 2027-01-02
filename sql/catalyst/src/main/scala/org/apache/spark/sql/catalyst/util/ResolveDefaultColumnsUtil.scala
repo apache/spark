@@ -436,7 +436,10 @@ object ResolveDefaultColumns extends QueryErrorsBase
     }
   }
 
-  /** Returns `dataType` with a STRUCT for each OBJECT in it that is not an OBJECT in `target`. */
+  /**
+   * Returns `dataType` with a STRUCT for each OBJECT in it, and then an OBJECT for each STRUCT
+   * where `target` has an OBJECT, matching fields by name.
+   */
   private def objectsAsIn(dataType: DataType, target: DataType): DataType =
     ObjectTypeEncoding.restoreTypes(DataTypeUtils.objectsAsStructs(dataType), target)
 
@@ -461,6 +464,8 @@ object ResolveDefaultColumns extends QueryErrorsBase
         cast
       // CREATE TABLE and ALTER TABLE have checked the default with the declared type. A catalog
       // that does not keep the metadata of columns has a STRUCT for an OBJECT in it since then.
+      // The branch accepts a default whose OBJECTs and STRUCTs differ from the column's in
+      // either direction.
       case _ if statementType == "INSERT" && Cast.canAssignDefaultValue(
           objectsAsIn(analyzed.dataType, supplanted), supplanted) =>
         val cast = Cast(analyzed, supplanted, Some(conf.sessionLocalTimeZone))
