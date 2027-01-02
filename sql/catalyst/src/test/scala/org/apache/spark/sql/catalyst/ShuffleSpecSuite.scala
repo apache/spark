@@ -1580,16 +1580,26 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
 
   test("SPARK-60522: KeyedShuffleSpec refuses a transform Spark cannot evaluate") {
     // A connector may bind its partition transform to a `BoundFunction` that is not a
-    // `ScalarFunction`, or to a `ScalarFunction` whose `produceResult` is inherited, which
-    // resolving it does not find. `TransformExpression.eval` cannot run either, so an identity
-    // side is not reduced onto it and no other child is shuffled onto it. The gates answer that
-    // without throwing, since they are asked of candidates that may not be chosen.
+    // `ScalarFunction`, or to a `ScalarFunction` that only inherits `invoke`, which resolving it
+    // does not find. `TransformExpression.eval` cannot run either, so an identity side is not
+    // reduced onto it and no other child is shuffled onto it. A `ScalarFunction` whose
+    // `produceResult` is inherited can run (SPARK-60783). The gates answer without throwing, since
+    // they are asked of candidates that may not be chosen.
     val nonScalarBucket = NonScalarBucketFunction
     abstract class BucketBase extends ScalarFunction[Int] {
       override def produceResult(input: InternalRow): Int = input.getInt(1)
     }
-    // Declares the bucket count too, so that only the inherited `produceResult` refuses it.
+    // Declares the bucket count too, so that only the inherited `produceResult` is under test.
     val inheritedBucket = new BucketBase {
+      override def inputTypes(): Array[DataType] = Array(IntegerType, IntegerType)
+      override def resultType(): DataType = IntegerType
+      override def name(): String = "bucket"
+      override def canonicalName(): String = "test.bucket"
+    }
+    abstract class MagicBucketBase extends ScalarFunction[Int] {
+      def invoke(numBuckets: Int, value: Int): Int = value
+    }
+    val inheritedMagicBucket = new MagicBucketBase {
       override def inputTypes(): Array[DataType] = Array(IntegerType, IntegerType)
       override def resultType(): DataType = IntegerType
       override def name(): String = "bucket"
@@ -1603,7 +1613,8 @@ class ShuffleSpecSuite extends SparkFunSuite with SQLHelper {
     Seq(
       ("scalar", TestBucketFunction, true),
       ("non-scalar", nonScalarBucket, false),
-      ("inherited produceResult", inheritedBucket, false)
+      ("inherited invoke", inheritedMagicBucket, false),
+      ("inherited produceResult", inheritedBucket, true)
     ).foreach {
       case (name, fn, evaluable) =>
         val bucket = spec(bucketTransform(fn, 4, a))

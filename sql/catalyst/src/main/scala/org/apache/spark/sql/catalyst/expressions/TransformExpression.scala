@@ -633,7 +633,7 @@ case class TransformExpression(
   }
 
   /**
-   * The call, or why it failed to resolve, e.g. a `ScalarFunction` that inherits `produceResult`
+   * The call, or why it failed to resolve, e.g. a `ScalarFunction` that inherits `invoke`
    * from a base class, connector code that throws, or a `LinkageError` for a connector class whose
    * dependency is missing, which the planner would otherwise hit for a layout it does not pick.
    * Computed and logged once, since a `lazy val` whose initializer throws runs it again on each

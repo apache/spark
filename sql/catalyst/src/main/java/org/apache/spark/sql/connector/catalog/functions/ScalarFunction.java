@@ -91,6 +91,13 @@ import java.util.Map;
  * following the mapping defined below, and then checking if there is a matching method from all the
  * declared methods in the UDF class, using method name and the Java types.
  * <p>
+ * If the UDF class itself declares neither a matching magic method nor
+ * {@link #produceResult(InternalRow)}, Spark calls the {@link #produceResult(InternalRow)} that a
+ * superclass implements, provided that it is declared to return a type other than {@code Object}
+ * or an unbounded type parameter, and that no superclass declares a matching magic method. Spark
+ * does not call a magic method that only a superclass declares, and does not look for either
+ * method in interfaces.
+ * <p>
  * <h2> Handling of nullable primitive arguments </h2>
  * The handling of null primitive arguments is different between the magic method approach and
  * the {@link #produceResult} approach. With the former, whenever any of the method arguments meet

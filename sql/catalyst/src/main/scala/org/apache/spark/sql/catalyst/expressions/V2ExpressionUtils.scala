@@ -372,7 +372,8 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
         //  subclass do not override the default method in parent interface
         //  defined in Java, the method can still be found from
         //  `getDeclaredMethod`.
-        findMethod(scalarFunc, "produceResult", Seq(classOf[InternalRow])) match {
+        findMethod(scalarFunc, "produceResult", Seq(classOf[InternalRow]))
+            .orElse(findInheritedProduceResult(scalarFunc.getClass, argClasses)) match {
           case Some(_) =>
             ApplyFunctionExpression(scalarFunc, arguments)
           case _ =>
@@ -399,6 +400,47 @@ object V2ExpressionUtils extends SQLConfHelper with Logging {
     } catch {
       case _: NoSuchMethodException =>
         None
+    }
+  }
+
+  /**
+   * The `produceResult` that a superclass of `cls` implements, for a function whose own class
+   * declares neither it nor a magic method. Only a public instance method, not a bridge, that
+   * returns a type other than `Object` counts. Spark calls the method that returns `Object`, so
+   * the nearest one in a superclass must be a bridge, which reaches the typed method. That also
+   * refuses the forwarder to the default `produceResult` of a Scala class that extends
+   * `ScalarFunction` itself. None where a superclass declares `invoke` with these argument types,
+   * since Spark does not tell which of the two the function means, or where a superclass cannot
+   * be read.
+   */
+  private def findInheritedProduceResult(
+      cls: Class[_],
+      argClasses: Seq[Class[_]]): Option[Method] = {
+    val superclasses = Iterator.iterate[Class[_]](cls.getSuperclass)(_.getSuperclass)
+      .takeWhile(_ != null).toSeq
+    def declaresMagicMethod(c: Class[_]): Boolean = {
+      try {
+        c.getDeclaredMethod(MAGIC_METHOD_NAME, argClasses: _*)
+        true
+      } catch {
+        case _: NoSuchMethodException => false
+      }
+    }
+    try {
+      if (superclasses.exists(declaresMagicMethod)) {
+        None
+      } else {
+        def first(p: Method => Boolean): Option[Method] =
+          superclasses.iterator.flatMap(_.getDeclaredMethods.find { m =>
+            m.getName == "produceResult" &&
+              m.getParameterTypes.sameElements(Array(classOf[InternalRow])) && p(m)
+          }).nextOption()
+        first(m => Modifier.isPublic(m.getModifiers) && !Modifier.isStatic(m.getModifiers) &&
+            !m.isBridge && m.getReturnType != classOf[Object])
+          .filter(_ => first(_.getReturnType == classOf[Object]).exists(_.isBridge))
+      }
+    } catch {
+      case _: LinkageError => None
     }
   }
 

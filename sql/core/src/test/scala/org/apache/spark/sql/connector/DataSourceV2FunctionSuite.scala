@@ -519,6 +519,64 @@ class DataSourceV2FunctionSuite extends DatasourceV2SQLBase {
     )
   }
 
+  // Checks `strlen` on a literal, which constant folding evaluates, and on a column, which reaches
+  // the generated code.
+  private def checkStrLen(expected: Int): Unit = {
+    checkAnswer(sql("SELECT testcat.ns.strlen('abc')"), Row(expected) :: Nil)
+    checkAnswer(sql("SELECT testcat.ns.strlen(CAST(id + 100 AS STRING)) FROM range(2)"),
+      Row(expected) :: Row(expected) :: Nil)
+  }
+
+  test("SPARK-60783: scalar function inherits produceResult from a superclass") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    Seq[UnboundFunction](
+      StrLen(StrLenInheritedDefault),
+      new JavaStrLen(new JavaStrLenInheritedDefault),
+      new JavaStrLen(new JavaStrLenInheritedTwice),
+      new JavaStrLen(new JavaStrLenInheritedPackageDefault)).foreach { fn =>
+      addFunction(Identifier.of(Array("ns"), "strlen"), fn)
+      checkStrLen(3)
+    }
+  }
+
+  test("SPARK-60783: a function's own produceResult is called over an inherited magic method") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    addFunction(Identifier.of(Array("ns"), "strlen"),
+      new JavaStrLen(new JavaStrLenOwnDefaultOverInheritedMagic))
+    checkStrLen(3)
+    checkAnswer(sql("SELECT testcat.ns.strlen(CAST(NULL AS STRING))"), Row(-1) :: Nil)
+  }
+
+  test("SPARK-60783: scalar function that inherits no method Spark calls") {
+    catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
+    Seq[UnboundFunction](
+      // a magic method, which Spark does not call from a superclass
+      new JavaStrLen(new JavaStrLenInheritedMagic),
+      new JavaStrLen(new JavaStrLenInheritedStaticMagic),
+      // both, and Spark does not tell which one the function means
+      new JavaStrLen(new JavaStrLenInheritedBoth),
+      new JavaStrLen(new JavaStrLenInheritedDefaultOverMagic),
+      new JavaStrLen(new JavaStrLenInheritedGenericBoth),
+      StrLen(StrLenInheritedCompanionMagic),
+      // a `produceResult` that returns a type parameter, which looks like the forwarder below
+      new JavaStrLen(new JavaStrLenInheritedGenericDefault),
+      StrLen(StrLenInheritedGenericTrait),
+      // the forwarder to the default `produceResult`, which scalac adds to the superclass
+      StrLen(StrLenInheritedNoImpl)).foreach { fn =>
+      addFunction(Identifier.of(Array("ns"), "strlen"), fn)
+      checkError(
+        exception = intercept[AnalysisException](sql("SELECT testcat.ns.strlen('abc')").collect()),
+        condition = "SCALAR_FUNCTION_NOT_FULLY_IMPLEMENTED",
+        parameters = Map("scalarFunc" -> "`strlen`"),
+        context = ExpectedContext(
+          fragment = "testcat.ns.strlen('abc')",
+          start = 7,
+          stop = 30
+        )
+      )
+    }
+  }
+
   test("SPARK-35390: scalar function w/ bad input types") {
     catalog("testcat").asInstanceOf[SupportsNamespaces].createNamespace(Array("ns"), emptyProps)
     addFunction(Identifier.of(Array("ns"), "strlen"), StrLen(StrLenBadInputTypes))
@@ -976,6 +1034,41 @@ case object StrLenBadMagicWithDefault extends ScalarFunction[Int] {
     s.length
   }
 }
+
+// extends `ScalarFunction` itself and implements neither method, so scalac adds a forwarder to the
+// default `produceResult`
+abstract class StrLenNoImplBase extends ScalarFunction[Int] {
+  override def inputTypes(): Array[DataType] = Array(StringType)
+  override def resultType(): DataType = IntegerType
+  override def name(): String = "strlen"
+}
+
+case object StrLenInheritedNoImpl extends StrLenNoImplBase
+
+abstract class StrLenDefaultBase extends StrLenNoImplBase {
+  override def produceResult(input: InternalRow): Int = input.getString(0).length
+}
+
+case object StrLenInheritedDefault extends StrLenDefaultBase
+
+// scalac adds a static forwarder to the companion's `invoke` to this class
+abstract class StrLenCompanionMagicBase extends StrLenDefaultBase
+
+object StrLenCompanionMagicBase {
+  def invoke(s: UTF8String): Int = s.numChars() + 100
+}
+
+case object StrLenInheritedCompanionMagic extends StrLenCompanionMagicBase
+
+trait StrLenGenericTrait[R] extends ScalarFunction[R] {
+  override def produceResult(input: InternalRow): R =
+    Integer.valueOf(input.getString(0).length).asInstanceOf[R]
+}
+
+// the `produceResult` of the trait overrides the one of `StrLenDefaultBase`
+abstract class StrLenGenericTraitBase extends StrLenDefaultBase with StrLenGenericTrait[Int]
+
+case object StrLenInheritedGenericTrait extends StrLenGenericTraitBase
 
 case object StrLenNoImpl extends ScalarFunction[Int] {
   override def inputTypes(): Array[DataType] = Array(StringType)
