@@ -1453,6 +1453,7 @@ pyspark_connect = Module(
         "pyspark.sql.tests.connect.test_connect_context",
         "pyspark.sql.tests.connect.test_parity_sql_context",
         "pyspark.sql.tests.connect.test_parity_catalog",
+        "pyspark.sql.tests.connect.test_parity_load_or_compute_dataframe",
         "pyspark.sql.tests.connect.test_parity_conf",
         "pyspark.sql.tests.connect.test_parity_serde",
         "pyspark.sql.tests.connect.test_parity_functions",

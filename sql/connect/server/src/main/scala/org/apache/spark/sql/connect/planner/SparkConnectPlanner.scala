@@ -3211,6 +3211,10 @@ class SparkConnectPlanner private (
           responseObserver)
       case proto.Command.CommandTypeCase.CHECKPOINT_COMMAND =>
         handleCheckpointCommand(command.getCheckpointCommand, responseObserver)
+      case proto.Command.CommandTypeCase.LOAD_OR_COMPUTE_DATAFRAME_COMMAND =>
+        handleLoadOrComputeDataFrameCommand(
+          command.getLoadOrComputeDataframeCommand,
+          responseObserver)
       case proto.Command.CommandTypeCase.REMOVE_CACHED_REMOTE_RELATION_COMMAND =>
         handleRemoveCachedRemoteRelationCommand(command.getRemoveCachedRemoteRelationCommand)
       case proto.Command.CommandTypeCase.ML_COMMAND =>
@@ -4388,6 +4392,32 @@ class SparkConnectPlanner private (
           proto.CheckpointCommandResult
             .newBuilder()
             .setRelation(proto.CachedRemoteRelation.newBuilder().setRelationId(dfId).build())
+            .build())
+        .build())
+  }
+
+  private def handleLoadOrComputeDataFrameCommand(
+      command: proto.LoadOrComputeDataFrameCommand,
+      responseObserver: StreamObserver[proto.ExecutePlanResponse]): Unit = {
+    val materialized = if (command.hasRelation) {
+      session.materializeDataFrame(
+        Dataset.ofRows(session, transformRelation(command.getRelation)),
+        command.getPath)
+      true
+    } else {
+      session.isDataFrameMaterialized(command.getPath)
+    }
+
+    executeHolder.eventsManager.postFinished()
+    responseObserver.onNext(
+      proto.ExecutePlanResponse
+        .newBuilder()
+        .setSessionId(sessionId)
+        .setServerSideSessionId(sessionHolder.serverSessionId)
+        .setLoadOrComputeDataframeCommandResult(
+          proto.LoadOrComputeDataFrameCommandResult
+            .newBuilder()
+            .setMaterialized(materialized)
             .build())
         .build())
   }

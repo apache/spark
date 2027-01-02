@@ -110,6 +110,7 @@ class Command(google.protobuf.message.Message):
     ML_COMMAND_FIELD_NUMBER: builtins.int
     EXECUTE_EXTERNAL_COMMAND_FIELD_NUMBER: builtins.int
     PIPELINE_COMMAND_FIELD_NUMBER: builtins.int
+    LOAD_OR_COMPUTE_DATAFRAME_COMMAND_FIELD_NUMBER: builtins.int
     EXTENSION_FIELD_NUMBER: builtins.int
     @property
     def register_function(
@@ -158,6 +159,8 @@ class Command(google.protobuf.message.Message):
     @property
     def pipeline_command(self) -> pyspark.sql.connect.proto.pipelines_pb2.PipelineCommand: ...
     @property
+    def load_or_compute_dataframe_command(self) -> global___LoadOrComputeDataFrameCommand: ...
+    @property
     def extension(self) -> google.protobuf.any_pb2.Any:
         """This field is used to mark extensions to the protocol. When plugins generate arbitrary
         Commands they can add them here. During the planning the correct resolution is done.
@@ -189,6 +192,7 @@ class Command(google.protobuf.message.Message):
         ml_command: pyspark.sql.connect.proto.ml_pb2.MlCommand | None = ...,
         execute_external_command: global___ExecuteExternalCommand | None = ...,
         pipeline_command: pyspark.sql.connect.proto.pipelines_pb2.PipelineCommand | None = ...,
+        load_or_compute_dataframe_command: global___LoadOrComputeDataFrameCommand | None = ...,
         extension: google.protobuf.any_pb2.Any | None = ...,
     ) -> None: ...
     def HasField(
@@ -208,6 +212,8 @@ class Command(google.protobuf.message.Message):
             b"extension",
             "get_resources_command",
             b"get_resources_command",
+            "load_or_compute_dataframe_command",
+            b"load_or_compute_dataframe_command",
             "merge_into_table_command",
             b"merge_into_table_command",
             "ml_command",
@@ -255,6 +261,8 @@ class Command(google.protobuf.message.Message):
             b"extension",
             "get_resources_command",
             b"get_resources_command",
+            "load_or_compute_dataframe_command",
+            b"load_or_compute_dataframe_command",
             "merge_into_table_command",
             b"merge_into_table_command",
             "ml_command",
@@ -308,6 +316,7 @@ class Command(google.protobuf.message.Message):
             "ml_command",
             "execute_external_command",
             "pipeline_command",
+            "load_or_compute_dataframe_command",
             "extension",
         ]
         | None
@@ -2315,6 +2324,43 @@ class CheckpointCommand(google.protobuf.message.Message):
     ) -> typing_extensions.Literal["storage_level"] | None: ...
 
 global___CheckpointCommand = CheckpointCommand
+
+class LoadOrComputeDataFrameCommand(google.protobuf.message.Message):
+    """Command for 'SparkSession.loadOrComputeDataFrame'. The client sends it twice at most: first
+    without `relation` to check whether `path` holds a complete dataset, then, only if it does
+    not, with the `relation` built by the user's compute function to store it.
+    """
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    PATH_FIELD_NUMBER: builtins.int
+    RELATION_FIELD_NUMBER: builtins.int
+    path: builtins.str
+    """(Required) Directory holding the dataset, on the server's file system."""
+    @property
+    def relation(self) -> pyspark.sql.connect.proto.relations_pb2.Relation:
+        """(Optional) When set, the server stores this relation at `path` and marks it complete."""
+    def __init__(
+        self,
+        *,
+        path: builtins.str = ...,
+        relation: pyspark.sql.connect.proto.relations_pb2.Relation | None = ...,
+    ) -> None: ...
+    def HasField(
+        self,
+        field_name: typing_extensions.Literal["_relation", b"_relation", "relation", b"relation"],
+    ) -> builtins.bool: ...
+    def ClearField(
+        self,
+        field_name: typing_extensions.Literal[
+            "_relation", b"_relation", "path", b"path", "relation", b"relation"
+        ],
+    ) -> None: ...
+    def WhichOneof(
+        self, oneof_group: typing_extensions.Literal["_relation", b"_relation"]
+    ) -> typing_extensions.Literal["relation"] | None: ...
+
+global___LoadOrComputeDataFrameCommand = LoadOrComputeDataFrameCommand
 
 class MergeIntoTableCommand(google.protobuf.message.Message):
     DESCRIPTOR: google.protobuf.descriptor.Descriptor

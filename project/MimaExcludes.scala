@@ -45,9 +45,9 @@ object MimaExcludes {
 
   // Exclude rules for 4.5.x from 4.4.0 (add 4.5-specific filters below as needed).
   lazy val v45excludes: Seq[Problem => Boolean] = v44excludes ++ Seq(
-    // [SPARK-60775][SQL][PYTHON] Add SparkSession.getOrCreateDataFrame
+    // [SPARK-60775][SQL][PYTHON] Add SparkSession.loadOrComputeDataFrame
     ProblemFilters.exclude[ReversedMissingMethodProblem](
-      "org.apache.spark.sql.SparkSession.getOrCreateDataFrame")
+      "org.apache.spark.sql.SparkSession.loadOrComputeDataFrame")
   )
 
   // Exclude rules for 4.4.x from 4.3.0 (add 4.4-specific filters below as needed).

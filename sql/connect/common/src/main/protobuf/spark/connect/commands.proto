@@ -53,6 +53,7 @@ message Command {
     MlCommand ml_command = 17;
     ExecuteExternalCommand execute_external_command = 18;
     PipelineCommand pipeline_command = 19;
+    LoadOrComputeDataFrameCommand load_or_compute_dataframe_command = 20;
 
     // This field is used to mark extensions to the protocol. When plugins generate arbitrary
     // Commands they can add them here. During the planning the correct resolution is done.
@@ -527,6 +528,17 @@ message CheckpointCommand {
   // If omitted, the server generates an ID. If provided, it must be non-empty and
   // must not already identify a cached DataFrame in this session.
   optional string relation_id = 5;
+}
+
+// Command for 'SparkSession.loadOrComputeDataFrame'. The client sends it twice at most: first
+// without `relation` to check whether `path` holds a complete dataset, then, only if it does
+// not, with the `relation` built by the user's compute function to store it.
+message LoadOrComputeDataFrameCommand {
+  // (Required) Directory holding the dataset, on the server's file system.
+  string path = 1;
+
+  // (Optional) When set, the server stores this relation at `path` and marks it complete.
+  optional Relation relation = 2;
 }
 
 message MergeIntoTableCommand {
