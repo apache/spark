@@ -289,6 +289,86 @@ class RDDSuite extends SparkFunSuite with SharedSparkContext with Eventually {
     }
   }
 
+  test("SPARK-63046: treeAggregate with finish") {
+    val rdd = sc.makeRDD(-1000 until 1000, 10)
+    def seqOp: (Long, Int) => Long = (c: Long, x: Int) => c + x
+    def combOp: (Long, Long) => Long = (c1: Long, c2: Long) => c1 + c2
+    // finish returns the sum and whether it ran in a task (on an executor)
+    def finish: Long => (Long, Boolean) = (c: Long) => (c, TaskContext.get() != null)
+    for (depth <- 1 until 10) {
+      assert(rdd.treeAggregate(0L, depth)(seqOp, combOp, finish) === ((-1000L, true)))
+      assert(rdd.coalesce(1).treeAggregate(0L, depth)(seqOp, combOp, finish) ===
+        ((-1000L, true)))
+    }
+    // An RDD whose partitions are all empty: finish(zeroValue) runs on an executor
+    assert(sc.makeRDD(Seq.empty[Int], 4).treeAggregate(0L, 2)(seqOp, combOp, finish) ===
+      ((0L, true)))
+    // An RDD with no partitions: finish(zeroValue) runs on the driver
+    assert(sc.emptyRDD[Int].treeAggregate(0L, 2)(seqOp, combOp, finish) === ((0L, false)))
+  }
+
+  test("SPARK-63046: treeAggregate with finish and ops modifying first args") {
+    def op: (Array[Int], Array[Int]) => Array[Int] = { (c: Array[Int], x: Array[Int]) =>
+      c(0) += x(0)
+      c
+    }
+    def finish: Array[Int] => Int = (c: Array[Int]) => c(0)
+    for (numPartitions <- Seq(1, 10); depth <- 1 until 10) {
+      val rdd = sc.makeRDD(-1000 until 1000, numPartitions).map(x => Array(x))
+      assert(rdd.treeAggregate(Array(0), depth)(op, op, finish) === -1000)
+    }
+  }
+
+  test("SPARK-63046: treeAggregate with identity finish matches the other overloads") {
+    val rdd = sc.makeRDD(-1000 until 1000, 10)
+    def seqOp: (Long, Int) => Long = (c: Long, x: Int) => c + x
+    def combOp: (Long, Long) => Long = (c1: Long, c2: Long) => c1 + c2
+    for (depth <- 1 until 10) {
+      val withFinish = rdd.treeAggregate(0L, depth)(seqOp, combOp, identity[Long])
+      assert(withFinish ===
+        rdd.treeAggregate(0L, seqOp, combOp, depth, finalAggregateOnExecutor = true))
+      assert(withFinish === rdd.treeAggregate(0L)(seqOp, combOp, depth))
+    }
+  }
+
+  test("SPARK-63046: treeAggregate calls finish once") {
+    def seqOp: (Long, Int) => Long = (c: Long, x: Int) => c + x
+    def combOp: (Long, Long) => Long = (c1: Long, c2: Long) => c1 + c2
+    for (rdd <- Seq(sc.makeRDD(-1000 until 1000, 10), sc.emptyRDD[Int])) {
+      val calls = sc.longAccumulator
+      val finish = (c: Long) => { calls.add(1); c }
+      rdd.treeAggregate(0L, 2)(seqOp, combOp, finish)
+      assert(calls.value === 1)
+    }
+  }
+
+  test("SPARK-63046: treeAggregate with finish rejects depth < 1") {
+    val rdd = sc.makeRDD(1 to 10, 2)
+    intercept[IllegalArgumentException] {
+      rdd.treeAggregate(0L, 0)((c: Long, x: Int) => c + x, _ + _, identity[Long])
+    }
+  }
+
+  test("SPARK-63046: treeAggregate with a failing finish") {
+    val rdd = sc.makeRDD(1 to 10, 2)
+    val e = intercept[SparkException] {
+      rdd.treeAggregate(0L, 2)((c: Long, x: Int) => c + x, _ + _,
+        (_: Long) => throw new IllegalStateException("finish failed"))
+    }
+    assert(e.getMessage.contains("finish failed"))
+  }
+
+  test("SPARK-63046: treeAggregate with a finish that is not serializable") {
+    val notSerializable = new Object
+    val finish = (c: Long) => { notSerializable.hashCode(); c }
+    for (rdd <- Seq(sc.makeRDD(1 to 10, 2), sc.emptyRDD[Int])) {
+      val e = intercept[SparkException] {
+        rdd.treeAggregate(0L, 2)((c: Long, x: Int) => c + x, _ + _, finish)
+      }
+      assert(e.getMessage.contains("Task not serializable"))
+    }
+  }
+
   test("treeReduce") {
     val rdd = sc.makeRDD(-1000 until 1000, 10)
     for (depth <- 1 until 10) {

@@ -1332,36 +1332,88 @@ abstract class RDD[T: ClassTag](
     if (partitions.length == 0) {
       Utils.clone(zeroValue, context.env.closureSerializer.newInstance())
     } else {
-      val cleanSeqOp = context.clean(seqOp)
       val cleanCombOp = context.clean(combOp)
-      val aggregatePartition =
-        (it: Iterator[T]) => it.foldLeft(zeroValue)(cleanSeqOp)
-      var partiallyAggregated: RDD[U] = mapPartitions(it => Iterator(aggregatePartition(it)))
-      var numPartitions = partiallyAggregated.partitions.length
-      val scale = math.max(math.ceil(math.pow(numPartitions, 1.0 / depth)).toInt, 2)
-      // If creating an extra level doesn't help reduce
-      // the wall-clock time, we stop tree aggregation.
-
-      // Don't trigger TreeAggregation when it doesn't save wall-clock time
-      while (numPartitions > scale + math.ceil(numPartitions.toDouble / scale)) {
-        numPartitions /= scale
-        val curNumPartitions = numPartitions
-        partiallyAggregated = partiallyAggregated.mapPartitionsWithIndex {
-          (i, iter) => iter.map((i % curNumPartitions, _))
-        }.foldByKey(zeroValue, new HashPartitioner(curNumPartitions))(cleanCombOp).values
-      }
-      if (finalAggregateOnExecutor && partiallyAggregated.partitions.length > 1) {
-        // map the partially aggregated rdd into a key-value rdd
-        // do the computation in the single executor with one partition
-        // get the new RDD[U]
-        partiallyAggregated = partiallyAggregated
-          .map(v => (0.toByte, v))
-          .foldByKey(zeroValue, new ConstantPartitioner)(cleanCombOp)
-          .values
-      }
+      val partiallyAggregated =
+        treeAggregatePartially(zeroValue, seqOp, cleanCombOp, depth, finalAggregateOnExecutor)
       val copiedZeroValue = Utils.clone(zeroValue, sc.env.closureSerializer.newInstance())
       partiallyAggregated.fold(copiedZeroValue)(cleanCombOp)
     }
+  }
+
+  /**
+   * [[org.apache.spark.rdd.RDD#treeAggregate]] that applies `finish` to the fully aggregated
+   * value on an executor and returns only the result of `finish` to the driver. Use it when
+   * the aggregated value of type `U` is much larger than the result of type `V`.
+   *
+   * The final aggregation runs on an executor, as with `finalAggregateOnExecutor = true`.
+   * `finish` is called once, in a task, and may be called again if that task is retried.
+   * If the RDD has no partitions, `finish(zeroValue)` is called on the driver.
+   *
+   * {{{
+   *   // The largest element, as a string; the aggregated value stays on the executor.
+   *   rdd.treeAggregate(Long.MinValue, depth = 2)((m, x) => m max x, _ max _, _.toString)
+   * }}}
+   *
+   * @param depth suggested depth of the tree
+   * @param finish function applied to the fully aggregated value to produce the result
+   */
+  def treeAggregate[U: ClassTag, V: ClassTag](zeroValue: U, depth: Int)(
+      seqOp: (U, T) => U,
+      combOp: (U, U) => U,
+      finish: U => V): V = withScope {
+    require(depth >= 1, s"Depth must be greater than or equal to 1 but got $depth.")
+    // Clean (and check serializability of) finish even when it will run on the driver, so
+    // that a finish that cannot be serialized fails the same way for every RDD.
+    val cleanFinish = context.clean(finish)
+    if (partitions.length == 0) {
+      cleanFinish(Utils.clone(zeroValue, context.env.closureSerializer.newInstance()))
+    } else {
+      val cleanCombOp = context.clean(combOp)
+      val aggregated = treeAggregatePartially(
+        zeroValue, seqOp, cleanCombOp, depth, finalAggregateOnExecutor = true)
+      // `aggregated` has one partition. Reduce it without zeroValue: in a single-stage job
+      // the deserialized zeroValue can be the same object that seqOp has already modified.
+      sc.runJob(aggregated, (it: Iterator[U]) => cleanFinish(it.reduceLeft(cleanCombOp))).head
+    }
+  }
+
+  /**
+   * The tree levels of treeAggregate, shared by its overloads. Returns the partially
+   * aggregated RDD; with `finalAggregateOnExecutor`, it has a single partition.
+   */
+  private def treeAggregatePartially[U: ClassTag](
+      zeroValue: U,
+      seqOp: (U, T) => U,
+      cleanCombOp: (U, U) => U,
+      depth: Int,
+      finalAggregateOnExecutor: Boolean): RDD[U] = {
+    val cleanSeqOp = context.clean(seqOp)
+    val aggregatePartition =
+      (it: Iterator[T]) => it.foldLeft(zeroValue)(cleanSeqOp)
+    var partiallyAggregated: RDD[U] = mapPartitions(it => Iterator(aggregatePartition(it)))
+    var numPartitions = partiallyAggregated.partitions.length
+    val scale = math.max(math.ceil(math.pow(numPartitions, 1.0 / depth)).toInt, 2)
+    // If creating an extra level doesn't help reduce
+    // the wall-clock time, we stop tree aggregation.
+
+    // Don't trigger TreeAggregation when it doesn't save wall-clock time
+    while (numPartitions > scale + math.ceil(numPartitions.toDouble / scale)) {
+      numPartitions /= scale
+      val curNumPartitions = numPartitions
+      partiallyAggregated = partiallyAggregated.mapPartitionsWithIndex {
+        (i, iter) => iter.map((i % curNumPartitions, _))
+      }.foldByKey(zeroValue, new HashPartitioner(curNumPartitions))(cleanCombOp).values
+    }
+    if (finalAggregateOnExecutor && partiallyAggregated.partitions.length > 1) {
+      // map the partially aggregated rdd into a key-value rdd
+      // do the computation in the single executor with one partition
+      // get the new RDD[U]
+      partiallyAggregated = partiallyAggregated
+        .map(v => (0.toByte, v))
+        .foldByKey(zeroValue, new ConstantPartitioner)(cleanCombOp)
+        .values
+    }
+    partiallyAggregated
   }
 
   /**
