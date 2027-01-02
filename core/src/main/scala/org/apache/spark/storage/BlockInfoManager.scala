@@ -302,13 +302,17 @@ private[storage] class BlockInfoManager(trackingCacheVisibility: Boolean = false
         done = true
       } else {
         wrapper.withLock { (info, condition) =>
-          if (f(info)) {
-            result = Some(info)
-            done = true
-          } else if (!blocking) {
-            done = true
-          } else {
-            condition.await()
+          // The block may have been removed, or removed and registered again, before we got the
+          // lock. Entries only change under this lock (except in `clear()`), so check again here.
+          if (blockInfoWrappers.get(blockId) eq wrapper) {
+            if (f(info)) {
+              result = Some(info)
+              done = true
+            } else if (!blocking) {
+              done = true
+            } else {
+              condition.await()
+            }
           }
         }
       }

@@ -23,6 +23,7 @@ import scala.concurrent.{ExecutionContext, ExecutionContextExecutor, Future}
 import scala.language.implicitConversions
 import scala.reflect.ClassTag
 
+import org.scalatest.concurrent.Eventually._
 import org.scalatest.time.SpanSugar._
 
 import org.apache.spark.{SparkException, SparkFunSuite, TaskContext, TaskContextImpl}
@@ -363,6 +364,60 @@ class BlockInfoManagerSuite extends SparkFunSuite {
     }
     assert(ThreadUtils.awaitResult(getFuture, 1.seconds).isEmpty)
     assert(ThreadUtils.awaitResult(writeFuture, 1.seconds).isEmpty)
+  }
+
+  /**
+   * Runs `lock` in task 1 while task 0 removes the block, in this order: task 1 finds the block,
+   * task 0 removes it, task 1 gets the lock that protects the block's metadata.
+   *
+   * The second call of `hashCode` in `removeBlock` is the one that removes the map entry. At that
+   * point task 0 holds that lock and the entry is still there, so a task that is started there
+   * finds the entry and has to wait for the lock.
+   */
+  private def lockWhileBlockIsRemoved(lock: => Option[BlockInfo]): Option[BlockInfo] = {
+    @volatile var lockingThread: Thread = null
+    var lockFuture: Future[Option[BlockInfo]] = null
+    val blockId = new TestBlockId("block") {
+      private var numHashCalls = 0
+
+      override def hashCode(): Int = {
+        numHashCalls += 1
+        if (numHashCalls == 2) {
+          lockFuture = Future {
+            lockingThread = Thread.currentThread()
+            withTaskId(1)(lock)
+          }
+          eventually(timeout(10.seconds), interval(10.milliseconds)) {
+            assert(lockingThread != null && lockingThread.getState == Thread.State.WAITING)
+          }
+          // Task 1 is still in its call, and the entry is not yet removed. This `get` hashes its
+          // own argument, not this id.
+          assert(!lockFuture.isCompleted)
+          assert(blockInfoManager.get("block").isDefined)
+        }
+        super.hashCode()
+      }
+
+      // Only for scalastyle, which wants `equals` wherever `hashCode` is overridden.
+      override def equals(other: Any): Boolean = super.equals(other)
+    }
+
+    withTaskId(0) {
+      assert(blockInfoManager.lockNewBlockForWriting("block", newBlockInfo()))
+      blockInfoManager.removeBlock(blockId)
+    }
+    assert(lockFuture != null, "removeBlock did not hash the block id twice")
+    ThreadUtils.awaitResult(lockFuture, 10.seconds)
+  }
+
+  test("SPARK-63461: lockForReading returns None if the block is removed before it gets the lock") {
+    assert(lockWhileBlockIsRemoved(blockInfoManager.lockForReading("block")).isEmpty)
+    assert(blockInfoManager.getTaskLockCount(1) === 0)
+  }
+
+  test("SPARK-63461: lockForWriting returns None if the block is removed before it gets the lock") {
+    assert(lockWhileBlockIsRemoved(blockInfoManager.lockForWriting("block")).isEmpty)
+    assert(blockInfoManager.getTaskLockCount(1) === 0)
   }
 
   test("releaseAllLocksForTask releases write locks") {
