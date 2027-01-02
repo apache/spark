@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import org.scalatest.BeforeAndAfter
 
 import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Cast, Concat, CreateArray, CurrentTime, CurrentTimestamp, CurrentUser, Exists, Explode, InSubquery, ListQuery, Literal, OuterReference, Rand, ScalarSubquery, Uuid}
+import org.apache.spark.sql.catalyst.expressions.{Add, Alias, AttributeReference, Cast, Concat, CreateArray, CurrentTime, CurrentTimestamp, CurrentUser, Exists, Explode, InSubquery, ListQuery, Literal, Nvl, OuterReference, Rand, ScalarSubquery, Uuid}
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
 import org.apache.spark.sql.catalyst.optimizer.{ComputeCurrentTime, EvalInlineTables}
 import org.apache.spark.sql.catalyst.plans.logical.{Expand, LocalRelation, OneRowRelation, Project}
@@ -227,6 +227,15 @@ class ResolveInlineTablesSuite extends AnalysisTest with BeforeAndAfter {
     ResolveInlineTables(mixed) match {
       case Expand(Seq(Seq(l: Literal, _: Rand)), _, _) => assert(l == lit(1))
       case other => fail(s"Expected an Expand, but got $other")
+    }
+  }
+
+  test("functions whose replacement is also replaced are evaluated during analysis") {
+    withSQLConf(SQLConf.INLINE_TABLE_NON_FOLDABLE_EXPRESSIONS_ENABLED.key -> "false") {
+      val nested = Nvl(lit(1), lit(2), replacement = new Nvl(lit(1), lit(2)))
+      val table = UnresolvedInlineTable(Seq("c1"), Seq(Seq(nested)))
+      val relation = EvalInlineTables(ResolveInlineTables(table)).asInstanceOf[LocalRelation]
+      assert(relation.data.map(_.getInt(0)) === Seq(1))
     }
   }
 

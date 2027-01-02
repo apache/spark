@@ -581,7 +581,7 @@ object AssignmentTargetResolution extends SQLConfHelper {
           throw QueryCompilationErrors.unsupportedAssignmentTargetError(
             written, target.origin, withSchemaEvolution)
         case (MapType(_: StringType, _, _), _, _) | (_: MapType, _: AssignmentSubscriptStep, _) =>
-          AssignedMapValue(base, subscript, text)
+          AssignedMapValue(base, subscript, text, container)
         // `arr.f` and `arr['f']` read the field `f` of all elements, and cannot be assigned.
         case (_: MapType, _, _) | (_: ArrayType, _: AssignmentNameStep, _) |
             (ArrayType(_: StructType, _), _, Literal(_, _: StringType)) =>

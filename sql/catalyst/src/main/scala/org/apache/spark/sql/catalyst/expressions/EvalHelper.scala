@@ -26,7 +26,8 @@ trait EvalHelper {
 
   def prepareForEval(e: Expression): Expression = {
     e.transformWithPruning(_.containsAnyPattern(RUNTIME_REPLACEABLE)) {
-      case r: RuntimeReplaceable => r.replacement
+      // The replacement can be replaceable itself.
+      case r: RuntimeReplaceable => prepareForEval(r.replacement)
     }
   }
 }

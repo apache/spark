@@ -66,7 +66,7 @@ object AssignedPath extends SQLConfHelper with EvalHelper {
             value.subscript, castKey(value.subscript, keyType, names(value.child))))
         case element: AssignedArrayElement =>
           val index = Cast(element.subscript, LongType, ansiEnabled = true)
-          IndexStep(foldSubscript(element.subscript, index), element.array)
+          IndexStep(foldSubscript(element.subscript, index), element.container)
       }
       AssignedPath(root, steps, isRemoved(target), written)
     }

@@ -76,13 +76,7 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
     val columnAssignments = AssignmentTargetResolution.assignToColumns(
       assignments,
       rawType = column => restoreActualType(column).dataType,
-      // The relation is not padded, but the keys of a map can only be compared after the padding.
-      currentValue = column =>
-        if (CharVarcharReadMode.fromConf(conf).isDefined) {
-          CharVarcharUtils.addPaddingForScan(column)
-        } else {
-          column
-        },
+      currentValue = normalizeCharVarchar,
       cast = (value, part, path, addError) => TableOutputResolver.resolveUpdate(
         "", value, part, conf, addError, path, coerceMode, ansiStoreAssignmentCastCheck))
 
@@ -103,6 +97,22 @@ object AssignmentUtils extends SQLConfHelper with CastSupport {
     }
 
     attrs.zip(output).map { case (attr, expr) => Assignment(attr, expr) }
+  }
+
+  /**
+   * Returns the value of a column as a scan returns it. The relation of a row-level command is not
+   * padded, but the keys of a map can only be compared after the padding. The value keeps the
+   * nested NOT NULL of the column in all modes. Otherwise, it would never count as aligned.
+   */
+  private def normalizeCharVarchar(column: Attribute): Expression = {
+    val normalized = for {
+      mode <- CharVarcharReadMode.fromConf(conf)
+      rawType <- CharVarcharUtils.getRawType(column.dataType, column.metadata)
+    } yield {
+      CharVarcharUtils.addPaddingForScan(
+        column, rawType, mode, CharVarcharUtils.hasCharVarchar(column.dataType))
+    }
+    normalized.getOrElse(column)
   }
 
   /**

@@ -546,6 +546,18 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
       Map("target" -> "`arr`[size(filter(arr, x -> x > 1))]"))
     checkTargetError("SET VAR arr['1'] = 1", "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE",
       Map("sqlExpr" -> "\"`arr`['1']\""))
+    // The replacement of `extract` is another function that is replaced.
+    withSQLConf(SQLConf.TIME_TYPE_ENABLED.key -> "true") {
+      sql("SET VAR arr[extract(HOUR FROM TIME'01:00:00')] = 9")
+      checkVariable("arr", Seq(7, 9))
+    }
+    // The errors show the target as it is written, and not the value of the variable.
+    declare("x MAP<STRING, MAP<INTERVAL, INT>> DEFAULT map('a', map())")
+    checkTargetError("SET VAR x['a'][make_interval(1)] = 1",
+      "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE",
+      Map("sqlExpr" -> "\"`x`['a'][make_interval(1)]\""))
+    checkTargetError("SET VAR m['a'].b = 3", "INVALID_EXTRACT_BASE_FIELD_TYPE",
+      Map("base" -> "\"`m`['a']\""))
     declare("x MAP<INTERVAL, INT>")
     checkCondition("SET VAR x[make_interval(1)] = 1", "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE")
     checkCondition("SET VAR x[make_interval(1)] = UNSET", "DATATYPE_MISMATCH.INVALID_ORDERING_TYPE")
@@ -1049,6 +1061,27 @@ class AssignmentTargetSuite extends QueryTest with SharedSparkSession {
         sql(merge("c['c'] = UNSET, s.m['b'] = u.v"))
         checkAnswer(sql("SELECT c, s FROM cat.t"),
           Row(Map("a  " -> 10), Row(Map("a  " -> 20, "b  " -> 5), 1)))
+      }
+    }
+  }
+
+  test("UPDATE and MERGE of CHAR columns that contain NOT NULL fields") {
+    Seq(true, false).foreach { ignoreNestedNotNull =>
+      withSQLConf(
+          SQLConf.LEGACY_CHAR_VARCHAR_IGNORE_NESTED_NOT_NULL.key -> ignoreNestedNotNull.toString) {
+        withTable("cat.t") {
+          sql("CREATE TABLE cat.t (id INT, s STRUCT<x: CHAR(2), f: INT NOT NULL>, " +
+            "l ARRAY<STRUCT<x: CHAR(2), f: INT NOT NULL>>, " +
+            "c MAP<CHAR(2), STRUCT<x: CHAR(2), f: INT NOT NULL>>)")
+          sql("INSERT INTO cat.t VALUES (1, named_struct('x', 'a', 'f', 1), " +
+            "array(named_struct('x', 'b', 'f', 2)), map('k', named_struct('x', 'c', 'f', 3)))")
+          sql(update("s.x = 'w', l[0].x = 'x', c['k'].x = 'y'"))
+          sql(merge("s.f = u.v, l[0].f = 6, c['k'].f = 7, c['n'] = named_struct('x', 'z', 'f', 8)"))
+          checkAnswer(sql("SELECT s, l, c FROM cat.t"), Row(Row("w ", 5), Seq(Row("x ", 6)),
+            Map("k " -> Row("y ", 7), "n " -> Row("z ", 8))))
+          checkFailure(update("s.f = NULL"), "NOT_NULL_ASSERT_VIOLATION")
+          checkFailure(update("l[1].x = 'q'"), "NOT_NULL_ASSERT_VIOLATION")
+        }
       }
     }
   }

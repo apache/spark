@@ -105,10 +105,13 @@ sealed trait AssignedSubscript extends BinaryExpression with Unevaluable {
   /** The subscript as the user wrote it. */
   def text: String
 
+  /** The map or array as the user wrote it. */
+  def container: String
+
   override def left: Expression = child
   override def right: Expression = subscript
   override def nullable: Boolean = true
-  override def sql: String = s"${child.sql}[$text]"
+  override def sql: String = s"$container[$text]"
   override def toString: String = s"$child[$subscript]"
 }
 
@@ -117,6 +120,7 @@ case class AssignedMapValue(
     child: Expression,
     subscript: Expression,
     text: String,
+    container: String,
     isRemoved: Boolean = false) extends AssignedSubscript {
   override def dataType: DataType = child.dataType.asInstanceOf[MapType].valueType
   override protected def withNewChildrenInternal(
@@ -124,14 +128,12 @@ case class AssignedMapValue(
     copy(child = newLeft, subscript = newRight)
 }
 
-/** @param array the array as the user wrote it. */
 case class AssignedArrayElement(
     child: Expression,
     subscript: Expression,
     text: String,
-    array: String) extends AssignedSubscript {
+    container: String) extends AssignedSubscript {
   override def dataType: DataType = child.dataType.asInstanceOf[ArrayType].elementType
-  override def sql: String = s"$array[$text]"
   override protected def withNewChildrenInternal(
       newLeft: Expression, newRight: Expression): AssignedArrayElement =
     copy(child = newLeft, subscript = newRight)
