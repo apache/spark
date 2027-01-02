@@ -17,6 +17,10 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import java.net.URI
+
+import org.apache.hadoop.fs.{Path, RawLocalFileSystem}
+import org.apache.hadoop.fs.permission.FsPermission
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.sql.{functions, Row}
@@ -24,6 +28,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, TableCatalog}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.common.{FlowStatus, RunState}
 import org.apache.spark.sql.pipelines.graph.TriggeredGraphExecution.StreamState
 import org.apache.spark.sql.pipelines.logging.{EventLevel, FlowProgress}
@@ -619,6 +624,144 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
     checkDatasetUnorderly(getTable(fullyQualifiedIdentifier("input_table")), 1L, 2L)
   }
 
+  test("SPARK-63327: full refresh clears a partitioned streaming table") {
+    spark.sql("CREATE TABLE src (id INT, day STRING) USING parquet")
+    spark.sql("INSERT INTO src VALUES (1, 'mon'), (2, 'tue')")
+
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "by_day",
+        query = Option(dfFlowFunc(spark.readStream.table("src"))),
+        partitionCols = Option(Seq("day"))
+      )
+    }
+    val graph = pipelineDef.toDataflowGraph
+    val byDay = fullyQualifiedIdentifier("by_day").toString
+
+    def runUpdate(fullRefresh: Boolean): Unit = {
+      val ctx = TestPipelineUpdateContext(
+        spark,
+        graph,
+        storageRoot,
+        fullRefreshTables = if (fullRefresh) AllTables else NoTables
+      )
+      ctx.pipelineExecution.runPipeline()
+      ctx.pipelineExecution.awaitCompletion()
+    }
+
+    runUpdate(fullRefresh = false)
+    checkAnswer(spark.read.table(byDay), Seq(Row(1, "mon"), Row(2, "tue")))
+
+    // The old rows must be gone and the new one must be read.
+    spark.sql("INSERT OVERWRITE src VALUES (3, 'tue')")
+    runUpdate(fullRefresh = true)
+    checkAnswer(spark.read.table(byDay), Seq(Row(3, "tue")))
+
+    // Later incremental updates still append.
+    spark.sql("INSERT INTO src VALUES (4, 'wed')")
+    runUpdate(fullRefresh = false)
+    checkAnswer(spark.read.table(byDay), Seq(Row(3, "tue"), Row(4, "wed")))
+  }
+
+  test("SPARK-63327: full refresh keeps the directory of a registered partition") {
+    spark.sql("CREATE TABLE src (id INT, year INT, day STRING) USING parquet")
+    spark.sql("INSERT INTO src VALUES (1, 2026, 'mon'), (2, 2026, 'tue')")
+
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "by_day",
+        query = Option(dfFlowFunc(spark.readStream.table("src"))),
+        partitionCols = Option(Seq("year", "day"))
+      )
+    }
+    val graph = pipelineDef.toDataflowGraph
+    val identifier = fullyQualifiedIdentifier("by_day")
+    val byDay = identifier.toString
+
+    def runUpdate(fullRefresh: Boolean): Unit = {
+      val ctx = TestPipelineUpdateContext(
+        spark,
+        graph,
+        storageRoot,
+        fullRefreshTables = if (fullRefresh) AllTables else NoTables
+      )
+      ctx.pipelineExecution.runPipeline()
+      ctx.pipelineExecution.awaitCompletion()
+    }
+
+    runUpdate(fullRefresh = false)
+
+    // Register one of the two partitions and give its directory its own permissions.
+    spark.sql(s"ALTER TABLE $byDay ADD PARTITION (year = 2026, day = 'mon')")
+    val location = new Path(spark.sessionState.catalog.getTableMetadata(identifier).location)
+    val fs = location.getFileSystem(spark.sessionState.newHadoopConf())
+    val registered = new Path(location, "year=2026/day=mon")
+    val unregistered = new Path(location, "year=2026/day=tue")
+    val permission = new FsPermission("700")
+    fs.setPermission(registered, permission)
+
+    spark.sql("INSERT OVERWRITE src VALUES (3, 2026, 'wed')")
+    runUpdate(fullRefresh = true)
+
+    checkAnswer(spark.read.table(byDay), Seq(Row(3, 2026, "wed")))
+    assert(fs.getFileStatus(registered).getPermission == permission)
+    assert(!fs.exists(unregistered))
+  }
+
+  test("SPARK-63327: full refresh with a registered partition on another filesystem") {
+    spark.sql("CREATE TABLE src (id INT, year INT, day STRING) USING parquet")
+    spark.sql("INSERT INTO src VALUES (1, 2026, 'mon'), (2, 2026, 'tue')")
+
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "by_day",
+        query = Option(dfFlowFunc(spark.readStream.table("src"))),
+        partitionCols = Option(Seq("year", "day"))
+      )
+    }
+    val graph = pipelineDef.toDataflowGraph
+    val byDay = fullyQualifiedIdentifier("by_day").toString
+
+    def runUpdate(fullRefresh: Boolean): Unit = {
+      val ctx = TestPipelineUpdateContext(
+        spark,
+        graph,
+        storageRoot,
+        fullRefreshTables = if (fullRefresh) AllTables else NoTables
+      )
+      ctx.pipelineExecution.runPipeline()
+      ctx.pipelineExecution.awaitCompletion()
+    }
+
+    runUpdate(fullRefresh = false)
+
+    // scalastyle:off hadoopconfiguration
+    val hadoopConf = spark.sparkContext.hadoopConfiguration
+    // scalastyle:on hadoopconfiguration
+    hadoopConf.set("fs.otherfs.impl", classOf[OtherSchemeLocalFileSystem].getName)
+    try {
+      withTempDir { dir =>
+        // The in-memory catalog can only create partition directories on the table's own
+        // filesystem, so add the partition first and then move it.
+        val partition = "PARTITION (year = 2025, day = 'other')"
+        spark.sql(s"ALTER TABLE $byDay ADD $partition")
+        spark.sql(s"ALTER TABLE $byDay $partition " +
+          s"SET LOCATION 'otherfs:${dir.getCanonicalPath}/other'")
+        spark.sql("INSERT OVERWRITE src VALUES (3, 2026, 'wed')")
+        // This filesystem cannot report permissions, so TRUNCATE TABLE must not read them.
+        withSQLConf(SQLConf.TRUNCATE_TABLE_IGNORE_PERMISSION_ACL.key -> "true") {
+          runUpdate(fullRefresh = true)
+        }
+
+        checkAnswer(spark.read.table(byDay), Seq(Row(3, 2026, "wed")))
+        // Dropped while the filesystem is still configured.
+        spark.sql(s"DROP TABLE $byDay")
+      }
+    } finally {
+      hadoopConf.unset("fs.otherfs.impl")
+    }
+  }
+
   test("two hop pipeline with partitioned graph") {
     val session = spark
     import session.implicits._
@@ -1122,4 +1265,10 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
   test("chooseRunTerminationReason has no reason when no flow stopped the run") {
     assert(TriggeredGraphExecution.chooseRunTerminationReason(Iterator.empty).isEmpty)
   }
+}
+
+// A local filesystem under its own scheme, standing for a partition kept on another filesystem.
+class OtherSchemeLocalFileSystem extends RawLocalFileSystem {
+  override def getUri: URI = URI.create("otherfs:///")
+  override def getScheme: String = "otherfs"
 }
