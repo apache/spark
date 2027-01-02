@@ -214,6 +214,9 @@ case class BroadcastNestedLoopJoinExec(
       exists: Boolean): RDD[InternalRow] = {
     buildSide match {
       case BuildRight =>
+        // A stateful operator below the join commits its state only when its output is read to
+        // the end, which the join does not do when its result is empty without reading it.
+        val readRemaining = ReadRemainingInput.hasStreamingStateStoreWriter(streamed)
         streamed.execute().mapPartitionsInternal { streamedIter =>
           val buildRows = relation.value
           val joinedRow = new JoinedRow
@@ -225,7 +228,7 @@ case class BroadcastNestedLoopJoinExec(
           } else if (buildRows.nonEmpty == exists) {
             streamedIter
           } else {
-            Iterator.empty
+            ReadRemainingInput.emptyAfterReading(streamedIter, readRemaining)
           }
         }
       case BuildLeft if condition.isEmpty =>

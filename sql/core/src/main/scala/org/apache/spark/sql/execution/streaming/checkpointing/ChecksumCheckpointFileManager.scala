@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.execution.streaming.checkpointing
 
-import java.io.{FileNotFoundException, InputStream}
+import java.io.{Closeable, FileNotFoundException, InputStream}
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.zip.{CheckedInputStream, CheckedOutputStream, CRC32C}
@@ -24,6 +24,7 @@ import java.util.zip.{CheckedInputStream, CheckedOutputStream, CRC32C}
 import scala.concurrent.{ExecutionContext, ExecutionContextExecutorService, Future}
 import scala.concurrent.duration.Duration
 import scala.io.Source
+import scala.util.control.NonFatal
 
 import com.fasterxml.jackson.annotation.JsonInclude.Include
 import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
@@ -242,12 +243,34 @@ class ChecksumCheckpointFileManager(
       underlyingFileMgr.open(path)
     }(executionContext)
 
-    val mainStream = awaitResult(mainInputStreamFuture, Duration.Inf)
-    val checksumStream = awaitResult(checksumInputStreamFuture, Duration.Inf)
+    try {
+      val mainStream = awaitResult(mainInputStreamFuture, Duration.Inf)
+      val checksumStream = awaitResult(checksumInputStreamFuture, Duration.Inf)
 
-    checksumStream.map { chkStream =>
-      new ChecksumFSDataInputStream(mainStream, path, chkStream, executionContext)
-    }.getOrElse(mainStream)
+      checksumStream.map { chkStream =>
+        new ChecksumFSDataInputStream(mainStream, path, chkStream, executionContext)
+      }.getOrElse(mainStream)
+    } catch {
+      case t: Throwable =>
+        // Waiting stopped before both streams were handed to the caller, for example because the
+        // waiting thread was interrupted, or because one of the two files could not be opened.
+        // Neither future is cancelled, so close every stream that either future opens, at once if
+        // that future is done and otherwise when it completes, or the stream leaks.
+        mainInputStreamFuture.foreach(closeAbandoned(_, path))(ExecutionContext.parasitic)
+        checksumInputStreamFuture.foreach(
+          _.foreach(closeAbandoned(_, getChecksumPath(path))))(ExecutionContext.parasitic)
+        throw t
+    }
+  }
+
+  /** Closes a stream that nobody holds, as its open did not finish in time, and logs a failure. */
+  private def closeAbandoned(stream: Closeable, file: Path): Unit = {
+    try {
+      stream.close()
+    } catch {
+      case NonFatal(e) => logWarning(log"Failed to close the stream of ${MDC(PATH, file)}, " +
+        log"which was opened while the enclosing open of the file failed", e)
+    }
   }
 
   override def exists(path: Path): Boolean = underlyingFileMgr.exists(path)
