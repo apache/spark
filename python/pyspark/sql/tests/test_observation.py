@@ -307,6 +307,26 @@ class DataFrameObservationTestsMixin:
 
         self.assertIn("test error", str(cm.exception))
 
+    def test_observe_optimized_away(self):
+        # When the observed operator is optimized away, no metrics are collected and the
+        # observation is completed with an empty row (SPARK-54620). `get` must return an
+        # empty dict, as it does in Scala, instead of failing.
+        observation = Observation("row_count")
+        df = self.spark.createDataFrame([], "v1 INT, v2 INT")
+        df = df.observe(observation, F.count(F.lit(1)).alias("record_cnt"))
+        df = (
+            df.repartition("v1")
+            .select((F.col("v1") + 1).alias("v1"), (F.col("v2") + 1).alias("v2"))
+            .join(
+                self.spark.createDataFrame([(1, 2), (3, 4)], "v1 INT, v2 INT").repartition("v2"),
+                ["v1"],
+                "inner",
+            )
+        )
+        self.assertEqual(df.collect(), [])
+
+        self.assertEqual(observation.get, {})
+
     def test_observe_self_join(self):
         # SPARK-56322: self-joining an observed DataFrame
         obs = Observation("my_observation")
