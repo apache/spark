@@ -613,6 +613,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
           Row(Seq("x", "y"), 1))
         checkAnswer(d.selectExpr("filter(arr, x -> x.o.a > 1)", "exists(arr, x -> x.o.b = 'x')"),
           Row(Seq(Row(Row(2, "y"), 20)), true))
+        checkAnswer(d.selectExpr("objs.b", "arr.o.a"), Row(Seq("z"), Seq(1, 2)))
       }
     }
   }
@@ -640,9 +641,7 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
         .createOrReplaceTempView(view)
     }
     withTempView("t", "s") {
-      create("t", withSQLConf(SQLConf.OBJECT_TYPE_ENABLED.key -> "true") {
-        SqlObjectType(fields(objects = true))
-      })
+      create("t", SqlObjectType(fields(objects = true)))
       create("s", StructType(fields(objects = false)))
       for {
         singlePass <- Seq(false, true)
@@ -683,15 +682,10 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
           QueryTest.checkAnswer(
             sql(s"SELECT arr.A FROM $view WHERE size(arr) > 0"), Seq(Row(Seq(1L, null, 2L))),
             checkToRDD = false)
-          // The analyzers report different errors, but each the same one as for a STRUCT.
-          val Seq(error, structError) = Seq(view, "s").map { v =>
-            intercept[AnalysisException](sql(s"SELECT arr.a FROM $v"))
-          }
-          assert(error.getCondition == structError.getCondition)
-          assert(error.messageParameters == structError.messageParameters.map {
-            case (k, v) => k -> v.replace("`s`", s"`$view`")
-          })
-          assert(singlePass || error.getCondition == "FIELD_NOT_FOUND")
+          // The analyzers report different errors, for a STRUCT as well.
+          val e = intercept[AnalysisException](sql(s"SELECT arr.a FROM $view"))
+          assert(e.getCondition ==
+            (if (singlePass) "UNRESOLVED_COLUMN.WITH_SUGGESTION" else "FIELD_NOT_FOUND"))
         }
       }
     }

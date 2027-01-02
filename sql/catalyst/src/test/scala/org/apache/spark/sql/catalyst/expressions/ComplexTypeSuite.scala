@@ -755,6 +755,19 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
         exception = intercept[AnalysisException](extract(values, containsNull = false, "missing")),
         condition = "FIELD_NOT_FOUND",
         parameters = Map("fieldName" -> "`missing`", "fields" -> "`a`, `b`"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          val twice = Array(fields(0), fields(0).copy(name = "A"))
+          val twiceType = if (elementType.isInstanceOf[StructType]) {
+            StructType(twice)
+          } else {
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true")(SqlObjectType(twice))
+          }
+          ExtractValue(Literal.create(null, ArrayType(twiceType)), Literal("a"),
+            caseInsensitiveResolution)
+        },
+        condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+        parameters = Map("field" -> "`a`", "count" -> "2"))
     }
   }
 

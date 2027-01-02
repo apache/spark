@@ -307,8 +307,7 @@ case class GetArrayStructFields(
     containsNull: Boolean) extends UnaryExpression with ExtractValue with NoThrow {
 
   override def checkInputDataTypes(): TypeCheckResult = child.dataType match {
-    // An OBJECT has the row layout of a STRUCT.
-    case ArrayType(_: StructType | _: SqlObjectType, _) => TypeCheckResult.TypeCheckSuccess
+    case ArrayType(StructLike(_), _) => TypeCheckResult.TypeCheckSuccess
     // This should never happen, unless we hit a bug.
     case other => TypeCheckResult.TypeCheckFailure(
       "GetArrayStructFields.child must be array of struct or object type, but got " + other)

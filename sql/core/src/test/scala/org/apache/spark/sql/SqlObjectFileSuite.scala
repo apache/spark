@@ -144,12 +144,14 @@ class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
         withV1AndV2 {
           withTempPath { dir =>
             val path = dir.getCanonicalPath
-            sql("""SELECT array(object('a', 1, 'b', 'x', 'os', array(object('y', 5, 'z', 6))),
-                |    NULL) AS os,
-                |  named_struct('os', array(object('a', 2, 'b', 'y')), 'c', 3) AS s,
-                |  array(named_struct('o', object('a', 4, 'b', 'z'), 'd', 5)) AS so""".stripMargin)
+            sql("""SELECT array(object('a', 1, 'b', 'x', 'os', array(object('y', 5, 'z', 6)),
+                |    't', named_struct('v', 8, 'w', 9)), NULL) AS os,
+                |  named_struct('c', 3, 'os', array(object('a', 2, 'b', 'y'))) AS s,
+                |  array(named_struct('d', 5, 'o', object('a', 4, 'b', 'z'))) AS so,
+                |  map('k', object('a', 7, 'b', 'm')) AS m""".stripMargin)
               .write.format(format).save(path)
-            val os = "os ARRAY<OBJECT<a: INT, b: STRING, os: ARRAY<OBJECT<y: INT, z: INT>>>>"
+            val os = "os ARRAY<OBJECT<a: INT, b: STRING, os: ARRAY<OBJECT<y: INT, z: INT>>, " +
+              "t: STRUCT<v: INT, w: INT>>>"
             val sOs = "s STRUCT<os: ARRAY<OBJECT<a: INT, b: STRING>>>"
             val so = "so ARRAY<STRUCT<o: OBJECT<a: INT, b: STRING>>>"
             // Only whole OBJECTs are read, but the other fields of a STRUCT around them are not.
@@ -157,6 +159,9 @@ class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
               (exprs, expectedSchema, expected) <- Seq(
                 (Seq("os.b"), os, Row(Seq("x", null))),
                 (Seq("os[0].os.z"), os, Row(Seq(6))),
+                (Seq("os.t.w"), os, Row(Seq(9, null))),
+                (Seq("map_values(m).b"), "m MAP<STRING, OBJECT<a: INT, b: STRING>>",
+                  Row(Seq("m"))),
                 (Seq("s.os.b"), sOs, Row(Seq("y"))),
                 (Seq("so.o.b"), so, Row(Seq("z"))),
                 (Seq("os.b", "s.os.b", "so.o.b"), s"$os, $sOs, $so",
@@ -166,6 +171,9 @@ class SqlObjectFileSuite extends QueryTest with SharedSparkSession {
             } withSQLConf(SQLConf.NESTED_SCHEMA_PRUNING_ENABLED.key -> pruning) {
               val df = spark.read.format(format).load(path).selectExpr(exprs: _*)
               checkAnswer(df, expected)
+              checkAnswer(
+                spark.read.format(format).load(path).where("s.os.b[0] = 'y' AND os.a[0] = 1")
+                  .selectExpr(exprs: _*), expected)
               if (pruning.toBoolean) {
                 val readSchema = df.queryExecution.executedPlan.collectFirst {
                   case scan: FileSourceScanExec => scan.requiredSchema

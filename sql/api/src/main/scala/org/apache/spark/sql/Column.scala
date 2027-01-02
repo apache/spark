@@ -188,8 +188,8 @@ class Column(val node: ColumnNode) extends Logging with TableValuedFunctionArgum
    * supported: <ul> <li>Given an Array, an integer ordinal can be used to retrieve a single
    * value.</li> <li>Given a Map, a key of the correct type can be used to retrieve an individual
    * value.</li> <li>Given a Struct, a string fieldName can be used to extract that field.</li>
-   * <li>Given an Array of Structs or Objects, a string fieldName can be used to extract the field
-   * of every element in that array, and return an Array of fields.</li> </ul>
+   * <li>Given an Array of Structs, a string fieldName can be used to extract the field of every
+   * struct in that array, and return an Array of fields.</li> </ul>
    * @group expr_ops
    * @since 1.4.0
    */

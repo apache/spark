@@ -25,7 +25,7 @@ Name resolution is the process by which [identifiers](sql-ref-identifier.html) a
 Identifiers in expressions can be references to any one of the following:
 
 - Column name based on a view, table, common table expression (CTE), or a column_alias.
-- Field name or map key within a struct, an object, an array of structs or objects, or a map.
+- Field name or map key within a struct, an array of structs, or a map.
   Fields and keys can never be unqualified.
 - Parameter name of a SQL User Defined Function.
 - Session or SQL script local variable name.
@@ -67,13 +67,13 @@ In detail, resolution of identifiers to a specific reference follows these rules
 
          - If there is a match and the column is a:
 
-           - **`STRUCT`** or **`OBJECT`**: Match the field.
+           - **`STRUCT`**: Match the field.
 
              If the field cannot be matched, raise a FIELD_NOT_FOUND error.
 
              If there is more than one field, raise an AMBIGUOUS_COLUMN_OR_FIELD error.
 
-           - **`ARRAY`** of **`STRUCT`** or **`OBJECT`**: Match the field of the array elements, as for a `STRUCT`.
+           - **`ARRAY`** of **`STRUCT`**: Match the field of the array elements, as for a `STRUCT`.
 
              The result is an `ARRAY` with the field of every element, in the order of the elements.
              The field of a `NULL` element is `NULL`.

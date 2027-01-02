@@ -96,7 +96,8 @@ object SelectedField {
           case _: FileType | _: SqlObjectType => selectField(c.child, Option(c.child.dataType))
           case _ => selectField(c.child, Option(struct(newField)))
         }
-      case GetArrayStructFields(child @ ArrayOfObject(), _, _, _, _) =>
+      case GetArrayStructFields(child, _, _, _, _)
+          if child.dataType.asInstanceOf[ArrayType].elementType.isInstanceOf[SqlObjectType] =>
         // As above, an OBJECT is not pruned, so neither is an array of them.
         selectField(child, Option(child.dataType))
       case GetArrayStructFields(child, _, ordinal, _, containsNull) =>
@@ -193,13 +194,6 @@ object SelectedField {
         selectField(child, opt)
       case _ =>
         None
-    }
-  }
-
-  private object ArrayOfObject {
-    def unapply(expr: Expression): Boolean = expr.dataType match {
-      case ArrayType(_: SqlObjectType, _) => true
-      case _ => false
     }
   }
 
