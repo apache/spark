@@ -8299,6 +8299,17 @@ object SQLConf {
       .booleanConf
       .createWithDefault(false)
 
+  val LEGACY_STREAMING_SESSION_WINDOW_OPTIMIZATIONS =
+    buildConf("spark.sql.optimizer.legacyStreamingSessionWindowOptimizations")
+      .internal()
+      .doc("Allow the optimizer to treat a streaming session window as an ordinary grouping " +
+        "key. A query restarted from a checkpoint written before this flag existed reads it " +
+        "as true to preserve the number of stateful operators and the order of their keys.")
+      .version("4.5.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .booleanConf
+      .createWithDefault(false)
+
   val REMOVE_NOOP_UNION_CAN_REMOVE_STATEFUL_STREAMING_CHILDREN =
     buildConf("spark.sql.optimizer.removeNoopUnionCanRemoveStatefulStreamingChildren")
       .internal()

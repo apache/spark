@@ -27,8 +27,8 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
 import org.apache.spark.sql.catalyst.statsEstimation.StatsTestPlan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DoubleType, IntegerType, ObjectType, SqlObjectType, StringType,
-  StructField}
+import org.apache.spark.sql.types.{DoubleType, IntegerType, MetadataBuilder, ObjectType,
+  SqlObjectType, StringType, StructField}
 
 class LeftSemiAntiJoinPushDownSuite extends PlanTest {
 
@@ -125,6 +125,30 @@ class LeftSemiAntiJoinPushDownSuite extends PlanTest {
       .analyze
 
     comparePlans(optimized, correctAnswer)
+  }
+
+  Seq(LeftSemi, LeftAnti).foreach { jt =>
+    test(s"SPARK-63091: $jt pushdown through a session window aggregate") {
+      withSQLConf(SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "10MB") {
+        val session = $"session".struct($"start".timestamp, $"end".timestamp)
+          .withMetadata(new MetadataBuilder().putBoolean(SessionWindow.marker, true).build())
+        val left = LocalRelation($"ts".timestamp, session)
+        val right = LocalRelation(session.newInstance().withName("other"))
+        val start = session.getField("start").as("start")
+        val otherStart = $"other".getField("start")
+        val aggregate = left.groupBy($"ts", session)($"ts", start)
+
+        val onSession = aggregate.join(right, jt, Some($"start" === otherStart)).analyze
+        comparePlans(Optimize.execute(onSession), onSession)
+
+        val onKey = aggregate.join(right, jt, Some($"ts" === otherStart)).analyze
+        val correctAnswer = left
+          .join(right, jt, Some($"ts" === otherStart))
+          .groupBy($"ts", session)($"ts", start)
+          .analyze
+        comparePlans(Optimize.execute(onKey), correctAnswer)
+      }
+    }
   }
 
   test("SPARK-63142: Aggregate: stream-stream LeftSemi join stays above a streaming Aggregate") {

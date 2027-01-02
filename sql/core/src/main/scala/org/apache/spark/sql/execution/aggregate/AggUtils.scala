@@ -150,7 +150,7 @@ object AggUtils {
     // to sort and merge overlapping sessions before the final aggregation. The bypass is skipped
     // when a session_window grouping key is present so that the normal Partial+Merge+Final path
     // runs and MergingSessionsExec is correctly inserted.
-    val hasSessionWindow = groupingExpressions.exists(_.metadata.contains(SessionWindow.marker))
+    val hasSessionWindow = SessionWindow.findSessionWindow(groupingExpressions).isDefined
     if (child.conf.bypassPartialAggregation && hasGroupingKeys && !hasSessionWindow) {
       val completeAggregateExpressions = aggregateExpressions.map(_.copy(mode = Complete))
       val completeAggregateAttributes = completeAggregateExpressions.map(_.resultAttribute)
@@ -659,7 +659,7 @@ object AggUtils {
       groupingExpressions: Seq[NamedExpression],
       maybeChildPlan: SparkPlan,
       isStreaming: Boolean = false): SparkPlan = {
-    groupingExpressions.find(_.metadata.contains(SessionWindow.marker)) match {
+    SessionWindow.findSessionWindow(groupingExpressions) match {
       case Some(sessionExpression) =>
         UpdatingSessionsExec(
           isStreaming = isStreaming,
@@ -679,7 +679,7 @@ object AggUtils {
       aggregateExpressions: Seq[AggregateExpression],
       partialAggregate: SparkPlan,
       isStreaming: Boolean = false): SparkPlan = {
-    groupingExpressions.find(_.metadata.contains(SessionWindow.marker)) match {
+    SessionWindow.findSessionWindow(groupingExpressions) match {
       case Some(sessionExpression) =>
         val aggExpressions = aggregateExpressions.map(_.copy(mode = PartialMerge))
         val aggAttributes = aggregateExpressions.map(_.resultAttribute)

@@ -1594,6 +1594,44 @@ class FilterPushdownSuite extends PlanTest {
     comparePlans(optimized, correctAnswer)
   }
 
+  test("SPARK-63091: aggregate: push down the grouping key filter but keep the " +
+    "session window filter") {
+    val session = $"session".struct($"start".timestamp, $"end".timestamp)
+      .withMetadata(new MetadataBuilder().putBoolean(SessionWindow.marker, true).build())
+    val other = session.newInstance().withName("other")
+    val start = session.getField("start").as("start")
+    val condition = $"start" > Literal(0L, TimestampType)
+    val pushable = attrA === 1 && other.getField("start") > Literal(0L, TimestampType)
+    for (isStreaming <- Seq(false, true)) {
+      val relation = LocalRelation(Seq(attrA, session, other), isStreaming = isStreaming)
+      val originalQuery = relation
+        .groupBy(attrA, session, other)(attrA, start, other)
+        .where(condition && pushable)
+
+      val optimized = Optimize.execute(originalQuery.analyze)
+
+      val correctAnswer = relation
+        .where(pushable)
+        .groupBy(attrA, session, other)(attrA, start, other)
+        .where(condition)
+        .analyze
+
+      comparePlans(optimized, correctAnswer)
+
+      withSQLConf(SQLConf.LEGACY_STREAMING_SESSION_WINDOW_OPTIMIZATIONS.key -> "true") {
+        val expected = if (isStreaming) {
+          relation
+            .where(session.getField("start") > Literal(0L, TimestampType) && pushable)
+            .groupBy(attrA, session, other)(attrA, start, other)
+            .analyze
+        } else {
+          correctAnswer
+        }
+        comparePlans(Optimize.execute(originalQuery.analyze), expected)
+      }
+    }
+  }
+
   test("aggregate: push down filters with alias") {
     val originalQuery = testRelation
       .select($"a", $"b")

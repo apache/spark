@@ -249,6 +249,12 @@ Please refer [Migration Guide: SQL, Datasets and DataFrame](../sql-migration-gui
   to start with fresh state, or set `spark.sql.streaming.stateStore.stateSchemaCheck` to `false`
   to bypass these schema compatibility errors for the query.
 
+- Since Spark 4.5, a new streaming query applies filters on `session_window.start` or
+  `session_window.end` to merged sessions. A query restarted from a checkpoint written by an
+  earlier version keeps the previous behavior, including filtering individual events before
+  merging, to preserve the number of stateful operators and the order of their keys. To get
+  the fix, start the query from a new checkpoint location and replay the affected input.
+
 - Since Spark 4.5, in a new streaming query, the optimizer keeps a streaming limit in every
   micro-batch. Earlier, it removed the limit in a micro-batch in which the input of the limit had no
   more rows than the limit, for example because its source had no data in that micro-batch. Such a

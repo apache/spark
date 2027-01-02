@@ -19,14 +19,15 @@ package org.apache.spark.sql.catalyst.optimizer
 
 import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, GenericInternalRow, PythonUDF}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, GenericInternalRow, PythonUDF, SessionWindow}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{IntegerType, MetadataBuilder}
 
 class LimitPushdownSuite extends PlanTest {
 
@@ -347,6 +348,25 @@ class LimitPushdownSuite extends PlanTest {
     comparePlans(
       Optimize.execute(relation.groupBy(d, i)(i).limit(1).analyze),
       LocalLimit(1, relation).select(i).limit(1).analyze)
+  }
+
+  test("SPARK-63091: Keep limit 1 above an Aggregate that outputs the session window") {
+    val a = $"a".int
+    val session = $"session".struct($"start".timestamp, $"end".timestamp)
+      .withMetadata(new MetadataBuilder().putBoolean(SessionWindow.marker, true).build())
+    val relation = LocalRelation(Seq(a, session),
+      Seq(InternalRow(1, InternalRow(0L, 2L)), InternalRow(1, InternalRow(1L, 3L))))
+
+    val query = relation.groupBy(a, session)(a, session).limit(1).analyze
+    comparePlans(Optimize.execute(query), query)
+
+    val withProject = relation.groupBy(a, session)(session.as("window"))
+      .select($"window".getField("start").as("start")).limit(1).analyze
+    comparePlans(Optimize.execute(withProject), withProject)
+
+    comparePlans(
+      Optimize.execute(relation.groupBy(a, session)(a).limit(1).analyze),
+      LocalLimit(1, relation).select(a).limit(1).analyze)
   }
 
   test("Push down limit 1 through Offset") {
