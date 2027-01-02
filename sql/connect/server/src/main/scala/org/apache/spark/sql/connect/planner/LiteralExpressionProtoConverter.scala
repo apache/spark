@@ -21,6 +21,7 @@ import org.apache.spark.connect.proto
 import org.apache.spark.sql.catalyst.CatalystTypeConverters
 import org.apache.spark.sql.catalyst.expressions
 import org.apache.spark.sql.connect.common.LiteralValueProtoConverter
+import org.apache.spark.sql.types.TimestampType
 
 object LiteralExpressionProtoConverter {
 
@@ -31,9 +32,14 @@ object LiteralExpressionProtoConverter {
    *   Expression
    */
   def toCatalystExpression(lit: proto.Expression.Literal): expressions.Literal = {
-    val dataType = LiteralValueProtoConverter.getDataType(lit)
-    val scalaValue = LiteralValueProtoConverter.toScalaValue(lit)
-    val convert = CatalystTypeConverters.createToCatalystConverter(dataType)
-    expressions.Literal(convert(scalaValue), dataType)
+    lit.getLiteralTypeCase match {
+      case proto.Expression.Literal.LiteralTypeCase.TIMESTAMP =>
+        expressions.Literal(lit.getTimestamp, TimestampType)
+      case _ =>
+        val dataType = LiteralValueProtoConverter.getDataType(lit)
+        val scalaValue = LiteralValueProtoConverter.toScalaValue(lit)
+        val convert = CatalystTypeConverters.createToCatalystConverter(dataType)
+        expressions.Literal(convert(scalaValue), dataType)
+    }
   }
 }
