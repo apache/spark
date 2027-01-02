@@ -345,16 +345,8 @@ object ParquetReadSupport extends Logging {
 
       val repeatedGroup = parquetList.getType(0).asGroupType()
 
-      // If the repeated field is a group with multiple fields, or the repeated field is a group
-      // with one field and is named either "array" or uses the LIST-annotated group's name with
-      // "_tuple" appended then the repeated type is the element type and elements are required.
-      // Build a new LIST-annotated group with clipped `repeatedGroup` as element type and the
-      // only field.
-      if (
-        repeatedGroup.getFieldCount > 1 ||
-        repeatedGroup.getName == "array" ||
-        repeatedGroup.getName == parquetList.getName + "_tuple"
-      ) {
+      // Clip the same element that schema inference would select.
+      if (ParquetToSparkSchemaConverter.isElementType(repeatedGroup, parquetList.getName)) {
         Types
           .buildGroup(parquetList.getRepetition)
           .as(LogicalTypeAnnotation.listType())
