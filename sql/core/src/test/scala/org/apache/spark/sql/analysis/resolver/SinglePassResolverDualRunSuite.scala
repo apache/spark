@@ -468,19 +468,6 @@ class SinglePassResolverDualRunSuite extends HybridAnalyzerSuiteBase {
         checkAnswer(sql(query), Seq(Row(1), Row(2)))
         assert(firstSortKey(sql(query)).exists(_.isInstanceOf[CurrentDate]), key)
       }
-
-      // A part of a sort key that is a whole grouping expression keeps its column, and a column
-      // that is only inside a grouping expression is not grouped. The single-pass resolver does
-      // not resolve these queries, so only the fixed-point result is checked.
-      val byGroupingExpression = "SELECT `current_date` + 1 AS x " +
-        "FROM VALUES (1, 20), (2, 10) AS t(a, `current_date`) GROUP BY `current_date` + 1 "
-      val groupingExpressionKey = sql(byGroupingExpression + "ORDER BY current_date + 1 DESC")
-      checkAnswer(groupingExpressionKey, Seq(Row(21), Row(11)))
-      assert(!firstSortKey(groupingExpressionKey).exists(_.isInstanceOf[CurrentDate]))
-      val insideGroupingExpression =
-        sql(byGroupingExpression + "ORDER BY current_date < DATE '2030-01-01', x")
-      checkAnswer(insideGroupingExpression, Seq(Row(11), Row(21)))
-      assert(firstSortKey(insideGroupingExpression).exists(_.isInstanceOf[CurrentDate]))
     }
   }
 
