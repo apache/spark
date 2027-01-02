@@ -148,6 +148,8 @@ private[parquet] class ParquetPrimitiveConverter(val updater: ParentContainerUpd
  * @param updater An updater which propagates converted field values to the parent container
  * @param catalystFieldsInFile For each field of `catalystFields`, whether the file has it, when
  *                             `parquetType` may differ from the file's own schema
+ * @param caseSensitive Whether Parquet field names match `catalystFields` by exact case. Nested
+ *                      struct converters use the same setting.
  */
 private[parquet] class ParquetRowConverter(
     schemaConverter: ParquetToSparkSchemaConverter,
@@ -157,7 +159,8 @@ private[parquet] class ParquetRowConverter(
     datetimeRebaseSpec: RebaseSpec,
     int96RebaseSpec: RebaseSpec,
     updater: ParentContainerUpdater,
-    catalystFieldsInFile: Option[Array[Boolean]] = None)
+    catalystFieldsInFile: Option[Array[Boolean]] = None,
+    caseSensitive: Boolean = SQLConf.get.caseSensitiveAnalysis)
   extends ParquetGroupConverter(updater) with Logging {
 
   private[this] val catalystType = StructType(catalystFields)
@@ -232,7 +235,7 @@ private[parquet] class ParquetRowConverter(
     // to prevent throwing IllegalArgumentException when searching catalyst type's field index
     def nameToIndex: Map[String, Int] = Utils.toMapWithIndex(catalystType.fieldNames)
 
-    val catalystFieldIdxByName = if (SQLConf.get.caseSensitiveAnalysis) {
+    val catalystFieldIdxByName = if (caseSensitive) {
       nameToIndex
     } else {
       CaseInsensitiveMap(nameToIndex)
@@ -560,7 +563,8 @@ private[parquet] class ParquetRowConverter(
           convertTz,
           datetimeRebaseSpec,
           int96RebaseSpec,
-          updater)
+          updater,
+          caseSensitive)
 
       case t: VariantType =>
         if (SQLConf.get.getConf(SQLConf.VARIANT_ALLOW_READING_SHREDDED)) {
@@ -1030,7 +1034,10 @@ private[parquet] class ParquetRowConverter(
       int96RebaseSpec,
       new ParentContainerUpdater {
         override def set(value: Any): Unit = currentRow = value
-      })
+      },
+      // The fields of `typed_value` are the keys of a Variant object. They are case-sensitive
+      // whatever `spark.sql.caseSensitive` is, so "id" and "ID" are two fields.
+      caseSensitive = true)
 
     override def getConverter(fieldIndex: Int): Converter = fileConverter.getConverter(fieldIndex)
 
@@ -1167,7 +1174,8 @@ private[parquet] object ParquetRowConverter {
       convertTz: Option[ZoneId],
       datetimeRebaseSpec: RebaseSpec,
       int96RebaseSpec: RebaseSpec,
-      updater: ParentContainerUpdater): ParquetRowConverter = {
+      updater: ParentContainerUpdater,
+      caseSensitive: Boolean = SQLConf.get.caseSensitiveAnalysis): ParquetRowConverter = {
     val catalystFields = catalystType match {
       case StructLike(fields) => fields
       case _ => throw SparkException.internalError(s"Expected struct-like type: $catalystType")
@@ -1191,6 +1199,7 @@ private[parquet] object ParquetRowConverter {
       convertTz,
       datetimeRebaseSpec,
       int96RebaseSpec,
-      wrappedUpdater)
+      wrappedUpdater,
+      caseSensitive = caseSensitive)
   }
 }

@@ -486,4 +486,91 @@ class ParquetVariantShreddingSuite extends ParquetTest with SharedSparkSession {
         Seq(Row(false), Row(false), Row(false)))
     }
   }
+
+  // Object keys for the SPARK-63243 tests: "id"/"ID", "k"/"K" differ only in case. The values of
+  // "id" and "ID" have different types, and some rows hold only one of the two keys.
+  private val caseDifferingKeys = Seq(
+    """{"id": 1, "ID": "x"}""",
+    """{"id": 2, "ID": "y", "o": {"k": 20, "K": true}, "a": [{"k": 21, "K": 22}]}""",
+    """{"ID": "upper only"}""",
+    """{"id": 4}""",
+    // The types do not match the shredding schema, so both values stay in `value`.
+    """{"id": "five", "ID": 5}""")
+
+  private val caseDifferingShreddingSchema =
+    "id bigint, ID string, o struct<k bigint, K boolean>, a array<struct<k bigint, K bigint>>"
+
+  private def caseDifferingKeysDf = spark.sql(
+    caseDifferingKeys.zipWithIndex.map { case (json, i) => s"select $i as i, '$json' as j" }
+      .mkString(" union all ")).selectExpr("i", "parse_json(j) as v").repartition(1)
+
+  testWithTempDir("SPARK-63243: object keys that differ only in case") { dir =>
+    val df = caseDifferingKeysDf
+    withSQLConf(SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> true.toString,
+      SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key -> caseDifferingShreddingSchema) {
+      df.write.mode("overwrite").parquet(dir.getAbsolutePath)
+    }
+
+    // Verify that the file has one shredded column for each of the two keys.
+    val fullSchema = "i int, v struct<metadata binary, value binary, typed_value struct<" +
+      "id struct<value binary, typed_value bigint>, ID struct<value binary, typed_value string>>>"
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> true.toString,
+      SQLConf.PARQUET_IGNORE_VARIANT_ANNOTATION.key -> true.toString) {
+      checkAnswer(
+        spark.read.schema(fullSchema).parquet(dir.getAbsolutePath)
+          .selectExpr("i", "v.typed_value.id.typed_value", "v.typed_value.ID.typed_value"),
+        Seq(Row(0, 1L, "x"), Row(1, 2L, "y"), Row(2, null, "upper only"), Row(3, 4L, null),
+          Row(4, null, null)))
+    }
+
+    val exprs = Seq("i", "to_json(v)") ++
+      Seq("$.id", "$.ID", "$.o", "$.o.k", "$.o.K", "$.a[0].k", "$.a[0].K")
+        .map(path => s"variant_get(v, '$path', 'string')") ++
+      Seq("try_variant_get(v, '$.id', 'bigint')", "try_variant_get(v, '$.o.K', 'boolean')")
+    val expected = df.selectExpr(exprs: _*).collect()
+    for {
+      useV1SourceList <- Seq("parquet", "")
+      vectorizedReader <- Seq(true, false)
+      caseSensitive <- Seq(true, false)
+      pushVariantIntoScan <- Seq(true, false)
+    } {
+      withSQLConf(
+        SQLConf.USE_V1_SOURCE_LIST.key -> useV1SourceList,
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorizedReader.toString,
+        SQLConf.CASE_SENSITIVE.key -> caseSensitive.toString,
+        SQLConf.PUSH_VARIANT_INTO_SCAN.key -> pushVariantIntoScan.toString,
+        SQLConf.VARIANT_ALLOW_READING_SHREDDED.key -> true.toString) {
+        checkAnswer(spark.read.parquet(dir.getAbsolutePath).selectExpr(exprs: _*), expected)
+      }
+    }
+  }
+
+  testWithTempDir("SPARK-63243: struct fields around a VARIANT still match ignoring case") { dir =>
+    val df = caseDifferingKeysDf.selectExpr(
+      "named_struct('Num', i, 'Var', v) as Outer", "array(named_struct('Var', v)) as Arr")
+    withSQLConf(SQLConf.VARIANT_WRITE_SHREDDING_ENABLED.key -> true.toString,
+      SQLConf.VARIANT_FORCE_SHREDDING_SCHEMA_FOR_TEST.key -> caseDifferingShreddingSchema) {
+      df.write.mode("overwrite").parquet(dir.getAbsolutePath)
+    }
+
+    // The field names of the read schema differ in case from the names in the file.
+    val readSchema = "outer struct<num int, var variant>, arr array<struct<var variant>>"
+    val exprs = Seq("outer.num", "to_json(outer.var)", "to_json(arr[0].var)",
+      "variant_get(outer.var, '$.id', 'string')", "variant_get(arr[0].var, '$.ID', 'string')")
+    val expected = df.selectExpr(exprs: _*).collect()
+    for {
+      vectorizedReader <- Seq(true, false)
+      pushVariantIntoScan <- Seq(true, false)
+    } {
+      withSQLConf(
+        SQLConf.PARQUET_VECTORIZED_READER_ENABLED.key -> vectorizedReader.toString,
+        SQLConf.CASE_SENSITIVE.key -> false.toString,
+        SQLConf.PUSH_VARIANT_INTO_SCAN.key -> pushVariantIntoScan.toString,
+        SQLConf.VARIANT_ALLOW_READING_SHREDDED.key -> true.toString) {
+        checkAnswer(
+          spark.read.schema(readSchema).parquet(dir.getAbsolutePath).selectExpr(exprs: _*),
+          expected)
+      }
+    }
+  }
 }
