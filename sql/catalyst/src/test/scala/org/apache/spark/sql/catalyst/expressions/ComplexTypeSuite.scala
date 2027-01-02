@@ -726,6 +726,51 @@ class ComplexTypeSuite extends SparkFunSuite with ExpressionEvalHelper {
       parameters = Map("field" -> "`a`", "count" -> "2"))
   }
 
+  test("SPARK-63537: ExtractValue over an array of OBJECT reads fields as of an array of STRUCT") {
+    val fields = Array(
+      StructField("a", IntegerType, nullable = false),
+      StructField("b", StringType, nullable = true))
+    val values = Seq(Row(1, "x"), Row(2, null))
+    Seq[DataType](SqlObjectType(fields), StructType(fields)).foreach { elementType =>
+      def extract(value: Any, containsNull: Boolean, name: String): Expression =
+        ExtractValue(Literal.create(value, ArrayType(elementType, containsNull)), Literal(name),
+          caseInsensitiveResolution)
+
+      val a = extract(values, containsNull = false, "A")
+      assert(a.isInstanceOf[GetArrayStructFields])
+      assert(a.checkInputDataTypes().isSuccess)
+      assert(a.dataType == ArrayType(IntegerType, containsNull = false))
+      checkEvaluation(a, Seq(1, 2))
+      val b = extract(values, containsNull = false, "b")
+      assert(b.dataType == ArrayType(StringType, containsNull = true))
+      checkEvaluation(b, Seq("x", null))
+      // A NULL element gives a NULL, a NULL array a NULL array.
+      val withNull = extract(values :+ null, containsNull = true, "a")
+      assert(withNull.dataType == ArrayType(IntegerType, containsNull = true))
+      checkEvaluation(withNull, Seq(1, 2, null))
+      checkEvaluation(extract(null, containsNull = true, "a"), null)
+      checkEvaluation(extract(Nil, containsNull = false, "a"), Nil)
+
+      checkError(
+        exception = intercept[AnalysisException](extract(values, containsNull = false, "missing")),
+        condition = "FIELD_NOT_FOUND",
+        parameters = Map("fieldName" -> "`missing`", "fields" -> "`a`, `b`"))
+      checkError(
+        exception = intercept[AnalysisException] {
+          val twice = Array(fields(0), fields(0).copy(name = "A"))
+          val twiceType = if (elementType.isInstanceOf[StructType]) {
+            StructType(twice)
+          } else {
+            withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true")(SqlObjectType(twice))
+          }
+          ExtractValue(Literal.create(null, ArrayType(twiceType)), Literal("a"),
+            caseInsensitiveResolution)
+        },
+        condition = "AMBIGUOUS_REFERENCE_TO_FIELDS",
+        parameters = Map("field" -> "`a`", "count" -> "2"))
+    }
+  }
+
   test("ExtractValue over FileType: the public fields by name") {
     val file = Literal.create(
       InternalRow(UTF8String.fromString("s3://bucket/a.pdf"), 10L, null,

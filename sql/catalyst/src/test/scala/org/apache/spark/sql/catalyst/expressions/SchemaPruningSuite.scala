@@ -320,6 +320,19 @@ class SchemaPruningSuite extends SparkFunSuite with SQLHelper {
     assert(evaluateSelectedFields(selectFirstField(sort)) === Seq(2, 1))
   }
 
+  test("SPARK-63537: a field of an array of OBJECT is found by name in the projected schema") {
+    val a = StructField("a", IntegerType)
+    val b = StructField("b", IntegerType)
+    val array = AttributeReference("arr", ArrayType(SqlObjectType(Array(a, b))))()
+    val access = GetArrayStructFields(array, b.copy(name = "B"), 1, 2, containsNull = true)
+    val projectedType = ArrayType(SqlObjectType(Array(b, a)))
+    val projection = ProjectionOverSchema(
+      StructType(Seq(StructField("arr", projectedType))), AttributeSet(Seq(array)))
+    assert(projection.unapply(access) === Some(GetArrayStructFields(
+      array.withDataType(projectedType), b.copy(name = "B"), 0, 2,
+      containsNull = true)))
+  }
+
   test("retain full nested array elements for array-returning higher-order functions") {
     val structType = StructType.fromDDL("a int, c int")
     val arrayType = ArrayType(structType, containsNull = true)

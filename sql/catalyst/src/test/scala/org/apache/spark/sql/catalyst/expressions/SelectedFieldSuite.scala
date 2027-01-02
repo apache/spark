@@ -671,6 +671,23 @@ class SelectedFieldSuite extends AnalysisTest {
     }
   }
 
+  test("SPARK-63537: SelectedField keeps the whole elements of an array of OBJECT") {
+    val objectType = SqlObjectType(Array(
+      StructField("a", IntegerType),
+      StructField("b", StringType)))
+    val arrayType = ArrayType(objectType, containsNull = false)
+    val attr = AttributeReference("parent", StructType(
+      StructField("owner", StringType) :: StructField("os", arrayType) :: Nil))()
+    val access = GetArrayStructFields(
+      GetStructField(attr, 1, Some("os")), objectType.fields(1), 1, 2, containsNull = true)
+    assert(SelectedField.unapply(access) ===
+      Some(StructField("parent", StructType(StructField("os", arrayType) :: Nil))))
+
+    val arrayAttr = AttributeReference("os", arrayType)()
+    assert(SelectedField.unapply(access.copy(child = arrayAttr)) ===
+      Some(StructField("os", arrayType)))
+  }
+
   private def parseAsCatalystExpression(exprs: Seq[String]) = {
     exprs.map(CatalystSqlParser.parseExpression(_) match {
       case namedExpr: NamedExpression => namedExpr
