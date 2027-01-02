@@ -25,7 +25,7 @@ import org.antlr.v4.runtime.atn.PredictionMode
 import org.apache.spark.SparkThrowable
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisTest, RelationChanges, RelationTimeTravel, UnresolvedAlias, UnresolvedAttribute, UnresolvedFunction, UnresolvedGenerator, UnresolvedInlineTable, UnresolvedOrdinal, UnresolvedPipeAggregateOrdinal, UnresolvedRelation, UnresolvedStar, UnresolvedStarExceptOrReplace, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisTest, RelationChanges, RelationTimeTravel, UnresolvedAlias, UnresolvedAttribute, UnresolvedBucketSample, UnresolvedFunction, UnresolvedGenerator, UnresolvedInlineTable, UnresolvedOrdinal, UnresolvedPipeAggregateOrdinal, UnresolvedRelation, UnresolvedStar, UnresolvedStarExceptOrReplace, UnresolvedSubqueryColumnAliases, UnresolvedTableValuedFunction, UnresolvedTVFAliases}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -1578,18 +1578,6 @@ class PlanParserSuite extends AnalysisTest {
     assertEqual(s"$sql tablesample(bucket 4 out of 10) repeatable (99) as x",
       Sample(0, .4d, withReplacement = false, 99L, table("t").as("x")).select(star()))
 
-    val sql1 = s"$sql tablesample(bucket 4 out of 10 on x) as x"
-    val fragment1 = "tablesample(bucket 4 out of 10 on x)"
-    checkError(
-      exception = parseException(sql1),
-      condition = "UNSUPPORTED_FEATURE.TABLESAMPLE_METHOD",
-      sqlState = "0A000",
-      parameters = Map("sampleMethod" -> "BUCKET x OUT OF y ON column"),
-      context = ExpectedContext(
-        fragment = fragment1,
-        start = 16,
-        stop = 51))
-
     val sql2 = s"$sql tablesample(bucket 11 out of 10) as x"
     val fragment2 = "tablesample(bucket 11 out of 10)"
     checkError(
@@ -1661,6 +1649,49 @@ class PlanParserSuite extends AnalysisTest {
         "maxValue" -> Long.MaxValue.toString,
         "typeName" -> "bigint"),
       context = ExpectedContext(fragment = repeatable, start = 16, stop = 72))
+  }
+
+  test("SPARK-14166: TABLESAMPLE BUCKET ON column") {
+    val sql = "select * from t"
+    def bucket(x: Int, y: Int, column: String): LogicalPlan =
+      UnresolvedBucketSample(x, y, UnresolvedAttribute(Seq(column)), table("t"))
+    assertEqual(s"$sql tablesample(bucket 4 out of 10 on x)", bucket(4, 10, "x").select(star()))
+    assertEqual(
+      s"$sql TABLESAMPLE(BUCKET 4 OUT OF 10 ON x) AS y", bucket(4, 10, "x").as("y").select(star()))
+    assertEqual(
+      s"$sql tablesample(bucket 1 out of 2 on `a.b`)", bucket(1, 2, "a.b").select(star()))
+    assertEqual(
+      s"$sql tablesample(bucket 1 out of 2147483647 on x)",
+      bucket(1, Int.MaxValue, "x").select(star()))
+  }
+
+  test("SPARK-14166: TABLESAMPLE BUCKET ON column rejects a bucket that does not exist") {
+    Seq("0" -> "10", "11" -> "10", "1" -> "0", "1" -> "2147483648").foreach { case (x, y) =>
+      val fragment = s"tablesample(bucket $x out of $y on x)"
+      checkError(
+        exception = parseException(s"select * from t $fragment"),
+        condition = "INVALID_TABLESAMPLE_BUCKET",
+        sqlState = "22023",
+        parameters = Map("bucket" -> x, "numBuckets" -> y, "maxNumBuckets" -> "2147483647"),
+        context = ExpectedContext(fragment, 16, 15 + fragment.length))
+    }
+  }
+
+  test("SPARK-14166: TABLESAMPLE BUCKET ON column rejects REPEATABLE and BERNOULLI") {
+    val repeatable = "tablesample(bucket 4 out of 10 on x) repeatable (99)"
+    checkError(
+      exception = parseException(s"select * from t $repeatable"),
+      condition = "UNSUPPORTED_FEATURE.TABLESAMPLE_BUCKET_ON_REPEATABLE",
+      sqlState = "0A000",
+      parameters = Map.empty,
+      context = ExpectedContext(repeatable, 16, 15 + repeatable.length))
+    val bernoulli = "tablesample bernoulli (bucket 4 out of 10 on x)"
+    checkError(
+      exception = parseException(s"select * from t $bernoulli"),
+      condition = "UNSUPPORTED_FEATURE.TABLESAMPLE_METHOD",
+      sqlState = "0A000",
+      parameters = Map("sampleMethod" -> "BERNOULLI BUCKET x OUT OF y ON column"),
+      context = ExpectedContext(bernoulli, 16, 15 + bernoulli.length))
   }
 
   test("SPARK-55978: TABLESAMPLE SYSTEM and BERNOULLI - basic parsing") {
