@@ -21,7 +21,7 @@ import org.apache.arrow.vector.FieldVector
 
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoder
-import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{FileRefEncoder, LocalTimeEncoder}
+import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{FileRefEncoder, InstantNanosEncoder, LocalDateTimeNanosEncoder, LocalTimeEncoder}
 import org.apache.spark.sql.connect.client.arrow.{ArrowDeserializers, ArrowSerializer, ArrowVectorReader}
 import org.apache.spark.sql.connect.client.arrow.types.ops.{FileTypeConnectOps, TimestampLTZNanosTypeConnectOps, TimestampNTZNanosTypeConnectOps, TimeTypeConnectOps}
 import org.apache.spark.sql.types.{DataType, FileType, TimestampLTZNanosType, TimestampNTZNanosType, TimeType}
@@ -165,6 +165,10 @@ object ConnectTypeOps {
     enc match {
       case LocalTimeEncoder(precision) => Some(new TimeTypeConnectOps(TimeType(precision)))
       case FileRefEncoder(mode) => Some(new FileTypeConnectOps(FileType(mode)))
+      case e: LocalDateTimeNanosEncoder =>
+        Some(new TimestampNTZNanosTypeConnectOps(TimestampNTZNanosType(e.precision)))
+      case e: InstantNanosEncoder =>
+        Some(new TimestampLTZNanosTypeConnectOps(TimestampLTZNanosType(e.precision)))
       // Add new framework encoders here
       case _ => None
     }
@@ -174,6 +178,8 @@ object ConnectTypeOps {
     dt match {
       case tt: TimeType => Some(new TimeTypeConnectOps(tt))
       // FileType is deliberately not here: a FILE is a struct of vectors, not a leaf vector.
+      case t: TimestampNTZNanosType => Some(new TimestampNTZNanosTypeConnectOps(t))
+      case t: TimestampLTZNanosType => Some(new TimestampLTZNanosTypeConnectOps(t))
       // Add new framework types here
       case _ => None
     }
