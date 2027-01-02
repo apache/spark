@@ -23,6 +23,7 @@ import scala.language.existentials
 
 import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.hadoop.mapreduce.{Job, OutputCommitter, TaskAttemptContext}
+import org.apache.parquet.column.statistics.{DoubleStatistics, FloatStatistics}
 import org.apache.parquet.hadoop.{ParquetFileWriter, ParquetOutputCommitter, ParquetOutputFormat}
 import org.apache.parquet.hadoop.ParquetOutputFormat.JobSummaryLevel
 import org.apache.parquet.hadoop.codec.CodecConfig
@@ -413,15 +414,46 @@ object ParquetUtils extends Logging {
       columnChunkMetaData: util.List[ColumnChunkMetaData],
       i: Int,
       isMax: Boolean): Any = {
-    val statistics = columnChunkMetaData.get(i).getStatistics
-    if (!statistics.hasNonNullValue) {
-      throw new SparkUnsupportedOperationException(
-        errorClass = "PARQUET_AGGREGATE_PUSH_DOWN_UNSUPPORTED.NO_MIN_MAX",
-        messageParameters = Map(
-          "filePath" -> filePath,
-          "config" -> PARQUET_AGGREGATE_PUSHDOWN_ENABLED.key))
-    } else {
-      if (isMax) statistics.genericGetMax else statistics.genericGetMin
+    val columnChunk = columnChunkMetaData.get(i)
+    val statistics = columnChunk.getStatistics
+    def noMinMax = new SparkUnsupportedOperationException(
+      errorClass = "PARQUET_AGGREGATE_PUSH_DOWN_UNSUPPORTED.NO_MIN_MAX",
+      messageParameters = Map(
+        "filePath" -> filePath,
+        "config" -> PARQUET_AGGREGATE_PUSHDOWN_ENABLED.key))
+    statistics match {
+      // Spark orders NaN above all other FLOAT and DOUBLE values, but the min and max of the
+      // statistics leave NaN out: parquet-java 1.18 and later count NaN values in `nan_count`
+      // instead, and the Parquet format asks writers not to write NaN to the min and max. So
+      // the max of a column chunk with a NaN is NaN, and so is the min if all of its non-null
+      // values are NaN. Without a NaN count, as in files of parquet-java 1.17 and earlier, the
+      // min and max are used as they are.
+      case _: FloatStatistics | _: DoubleStatistics =>
+        def isNaN(v: Any): Boolean = v.asInstanceOf[Number].doubleValue.isNaN
+        // Boxed, so that the `if` does not widen a FLOAT NaN to a DOUBLE.
+        val nan: Any = if (statistics.isInstanceOf[FloatStatistics]) {
+          java.lang.Float.valueOf(Float.NaN)
+        } else {
+          java.lang.Double.valueOf(Double.NaN)
+        }
+        val hasNaN = statistics.isNanCountSet && statistics.getNanCount > 0
+        val allNaN = hasNaN && statistics.isNumNullsSet &&
+          statistics.getNumNulls + statistics.getNanCount == columnChunk.getValueCount
+        if (allNaN) {
+          nan
+        } else if (!statistics.hasNonNullValue) {
+          throw noMinMax
+        } else if (isMax) {
+          val max = statistics.genericGetMax
+          if (hasNaN || isNaN(max) || isNaN(statistics.genericGetMin)) nan else max
+        } else {
+          // A NaN min, which a writer may store in the IEEE 754 total order for a NaN with the
+          // sign bit set, does not tell the smallest of the other values.
+          val min = statistics.genericGetMin
+          if (isNaN(min)) throw noMinMax else min
+        }
+      case _ if !statistics.hasNonNullValue => throw noMinMax
+      case _ => if (isMax) statistics.genericGetMax else statistics.genericGetMin
     }
   }
 
