@@ -3695,13 +3695,12 @@ class GroupBy(Generic[FrameLike], metaclass=ABCMeta):
 
         if len(psdf._internal.column_labels) > 0:
             min_count = kwargs.get("min_count", 0)
+            is_sum = sfun.__name__ == "sum"
             stat_exprs = []
             for label in psdf._internal.column_labels:
                 psser = psdf._psser_for(label)
                 input_scol = psser._dtype_op.nan_to_null(psser).spark.column
-                if sfun.__name__ == "sum" and isinstance(
-                    psdf._internal.spark_type_for(label), StringType
-                ):
+                if is_sum and isinstance(psser.spark.data_type, StringType):
                     input_scol_name = psser._internal.data_spark_column_names[0]
                     # Sort data with natural order column to ensure order of data
                     sorted_array = F.array_sort(
@@ -3713,6 +3712,9 @@ class GroupBy(Generic[FrameLike], metaclass=ABCMeta):
                         "", F.transform(sorted_array, lambda x: x.getField(input_scol_name))
                     )
                 else:
+                    if is_sum and min_count <= 0:
+                        # Fill missing inputs so a null sum from decimal overflow stays null.
+                        input_scol = F.coalesce(input_scol, F.lit(0).cast(psser.spark.data_type))
                     output_scol = sfun(input_scol)
 
                 if min_count > 0:
