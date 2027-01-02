@@ -19,7 +19,9 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{
+  AssignmentTargetResolution,
   TableOutputResolver,
+  UnresolvedAssignmentTarget,
   UnresolvedAttribute,
   VariableAssignmentUtils,
   VariableResolution
@@ -33,7 +35,10 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.plans.logical.{Limit, LogicalPlan, Project, SetVariable}
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
+import org.apache.spark.sql.errors.QueryCompilationErrors.{
+  unresolvedVariableError,
+  unsupportedAssignmentTargetError
+}
 import org.apache.spark.sql.types.IntegerType
 
 /**
@@ -64,7 +69,8 @@ class SetVariableResolver(
    *  1. Resolve the target variables. Targets are resolved before the source so that an unknown
    *     target is reported before source errors.
    *  2. Resolve [[SetVariable.sourceQuery]].
-   *  3. Validate the assignment: no duplicate targets.
+   *  3. Validate the assignment: no duplicate or overlapping targets. Cast the columns that are
+   *     assigned to parts of variables, and rewrite them to columns for the whole variables.
    *  4. Cast the source columns to the target types using
    *     [[TableOutputResolver.resolveVariableOutputColumns]] and resolve the new cast aliases.
    *  5. Add a `LIMIT 2` unless the source returns at most two rows, which is enough to detect a
@@ -84,19 +90,27 @@ class SetVariableResolver(
     val resolvedTargets = resolveTargets(
       targetVariables = unresolvedSetVariable.targetVariables,
       searchPathEntriesForError = variableResolution.searchPathEntriesForError)
+    // The source is not resolved yet, so a variable named `default` is taken for the keyword here.
+    // The fixed-point analyzer resolves such a name first. This only changes which error is raised,
+    // because the check applies to statements with `UNSET`, and these always fail.
+    AssignmentTargetResolution.checkAssignedKeywords(
+      targets = resolvedTargets,
+      source = unresolvedSetVariable.sourceQuery)
     val resolvedSource = resolver.resolve(unresolvedSetVariable.sourceQuery)
-    val sourceOutput = scopes.current.output
-
-    VariableAssignmentUtils.checkForDuplicateVariables(resolvedTargets)
-
-    val sourceWithCasts = resolveAssignmentCasts(
+    val (resolvedVariables, variableSource, variableColumns) = resolveParts(
       setVariable = unresolvedSetVariable,
       resolvedTargets = resolvedTargets,
       resolvedSource = resolvedSource,
-      sourceOutput = sourceOutput)
+      sourceOutput = scopes.current.output)
+
+    val sourceWithCasts = resolveAssignmentCasts(
+      setVariable = unresolvedSetVariable,
+      resolvedTargets = resolvedVariables,
+      resolvedSource = variableSource,
+      sourceOutput = variableColumns)
     val sourceWithLimit = addAssignmentCardinalityLimit(sourceWithCasts)
     val resolvedSetVariable = unresolvedSetVariable.copy(
-      targetVariables = resolvedTargets,
+      targetVariables = resolvedVariables,
       sourceQuery = sourceWithLimit)
 
     scopes.overwriteCurrent(
@@ -107,17 +121,58 @@ class SetVariableResolver(
 
   private def resolveTargets(
       targetVariables: Seq[Expression],
-      searchPathEntriesForError: => Seq[Seq[String]]): Seq[VariableReference] = {
+      searchPathEntriesForError: => Seq[Seq[String]]): Seq[Expression] = {
     targetVariables.map { target =>
-      resolveTarget(
-        target = target,
-        searchPathEntriesForError = searchPathEntriesForError)
+      if (AssignmentTargetResolution.enabled) {
+        AssignmentTargetResolution.resolveVariableTarget(
+          target = target,
+          variableResolution = variableResolution)
+      } else {
+        resolveTarget(
+          target = target,
+          searchPathEntriesForError = searchPathEntriesForError)
+      }
+    }
+  }
+
+  /**
+   * Checks that the targets do not overlap, and rewrites assignments to parts of variables to
+   * assignments to whole variables. Returns the variables, the source and its columns.
+   */
+  private def resolveParts(
+      setVariable: SetVariable,
+      resolvedTargets: Seq[Expression],
+      resolvedSource: LogicalPlan,
+      sourceOutput: Seq[Attribute]): (Seq[VariableReference], LogicalPlan, Seq[Attribute]) = {
+    if (resolvedTargets.exists(AssignmentTargetResolution.isPart)) {
+      AssignmentTargetResolution.checkOverlappingVariables(resolvedTargets)
+      val sourceWithCasts = resolveAssignmentCasts(
+        setVariable = setVariable,
+        resolvedTargets = resolvedTargets,
+        resolvedSource = resolvedSource,
+        sourceOutput = sourceOutput)
+      val columns = sourceWithCasts match {
+        case project: Project if project.child eq resolvedSource =>
+          project.projectList.map(_.toAttribute)
+        case _ =>
+          sourceOutput
+      }
+      AssignmentTargetResolution.rewritePartsToVariables(
+        targets = resolvedTargets,
+        source = sourceWithCasts,
+        columns = columns,
+        newAlias = (child, name) =>
+          autoGeneratedAliasProvider.newAlias(child = child, name = Some(name)))
+    } else {
+      val variables = resolvedTargets.map(_.asInstanceOf[VariableReference])
+      VariableAssignmentUtils.checkForDuplicateVariables(variables)
+      (variables, resolvedSource, sourceOutput)
     }
   }
 
   private def resolveAssignmentCasts(
       setVariable: SetVariable,
-      resolvedTargets: Seq[VariableReference],
+      resolvedTargets: Seq[Expression],
       resolvedSource: LogicalPlan,
       sourceOutput: Seq[Attribute]): LogicalPlan = {
     val withCasts = TableOutputResolver.resolveVariableOutputColumns(
@@ -179,6 +234,8 @@ class SetVariableResolver(
         }
       case variableReference: VariableReference =>
         variableReference
+      case assignmentTarget: UnresolvedAssignmentTarget =>
+        throw unsupportedAssignmentTargetError(assignmentTarget.sql, assignmentTarget.origin)
       case other =>
         throw SparkException.internalError(
           "Unexpected target variable expression in SetVariable: " + other)

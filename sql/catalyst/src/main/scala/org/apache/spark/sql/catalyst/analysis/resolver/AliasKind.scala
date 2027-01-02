@@ -35,4 +35,9 @@ object AliasKind extends Enumeration {
    * Implicit alias generated automatically (e.g., from UnresolvedAlias).
    */
   val Implicit: Value = Value
+
+  /**
+   * Alias of a value in `SET VAR target = value, ...`, which cannot be referenced laterally.
+   */
+  val AssignedValue: Value = Value
 }

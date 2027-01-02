@@ -1281,6 +1281,41 @@ private[sql] object QueryCompilationErrors extends QueryErrorsBase with Compilat
       messageParameters = Map("nameList" -> nameList))
   }
 
+  def overlappingAssignmentsError(target1: String, target2: String): Throwable = {
+    new AnalysisException(
+      errorClass = "OVERLAPPING_ASSIGNMENTS",
+      messageParameters = Map("target1" -> target1, "target2" -> target2))
+  }
+
+  def invalidDefaultAssignmentTargetError(target: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_DEFAULT_ASSIGNMENT_TARGET",
+      messageParameters = Map("target" -> target),
+      origin = origin)
+  }
+
+  def invalidUnsetAssignmentTargetError(target: String, origin: Origin): Throwable = {
+    new AnalysisException(
+      errorClass = "INVALID_UNSET_ASSIGNMENT_TARGET",
+      messageParameters = Map("target" -> target),
+      origin = origin)
+  }
+
+  def unsupportedAssignmentTargetError(
+      target: String,
+      origin: Origin,
+      withSchemaEvolution: Boolean = false): Throwable = {
+    val subClass = if (withSchemaEvolution) {
+      "ASSIGNMENT_TARGET_WITH_SCHEMA_EVOLUTION"
+    } else {
+      "ASSIGNMENT_TARGET"
+    }
+    new AnalysisException(
+      errorClass = s"UNSUPPORTED_FEATURE.$subClass",
+      messageParameters = Map("target" -> target),
+      origin = origin)
+  }
+
   def unresolvedVariableError(
       name: Seq[String],
       pathEntries: Seq[Seq[String]],

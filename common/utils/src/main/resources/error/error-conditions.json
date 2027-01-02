@@ -2934,7 +2934,7 @@
   },
   "DUPLICATE_ASSIGNMENTS" : {
     "message" : [
-      "The columns or variables <nameList> appear more than once as assignment targets."
+      "The columns, variables, or parts of them <nameList> appear more than once as assignment targets."
     ],
     "sqlState" : "42701"
   },
@@ -5016,6 +5016,12 @@
     },
     "sqlState" : "22007"
   },
+  "INVALID_DEFAULT_ASSIGNMENT_TARGET" : {
+    "message" : [
+      "DEFAULT can only be assigned to a whole column or variable, but <target> names a part of one."
+    ],
+    "sqlState" : "42608"
+  },
   "INVALID_DEFAULT_VALUE" : {
     "message" : [
       "Failed to execute <statement> command because the destination column or variable <colName> has a DEFAULT value <defaultValue>,"
@@ -6802,6 +6808,12 @@
     ],
     "sqlState" : "42000"
   },
+  "INVALID_UNSET_ASSIGNMENT_TARGET" : {
+    "message" : [
+      "UNSET can only be assigned to a key of a MAP, but <target> does not name one."
+    ],
+    "sqlState" : "42608"
+  },
   "INVALID_URL" : {
     "message" : [
       "The url is invalid: <url>. Use `try_parse_url` to tolerate invalid URL and return NULL instead."
@@ -8103,6 +8115,12 @@
       "ORDER BY position <index> is not in select list (valid range is [1, <size>])."
     ],
     "sqlState" : "42805"
+  },
+  "OVERLAPPING_ASSIGNMENTS" : {
+    "message" : [
+      "The assignment targets <target1> and <target2> overlap. A statement cannot assign to a value and to a part of it."
+    ],
+    "sqlState" : "42701"
   },
   "PARQUET_AGGREGATE_PUSH_DOWN_UNSUPPORTED" : {
     "message" : [
@@ -10522,6 +10540,13 @@
     ],
     "sqlState" : "42883"
   },
+  "UNSET_PLACEMENT_INVALID" : {
+    "message" : [
+      "The UNSET keyword in a MERGE, UPDATE, or SET VARIABLE command must be the whole value that is assigned to a target. It cannot be a part of an expression or an item in the select list or the VALUES clause of a query.",
+      "For example: `UPDATE t SET m['a'] = UNSET` is allowed, but `UPDATE t SET m['a'] = coalesce(UNSET, 1)` is not allowed."
+    ],
+    "sqlState" : "42608"
+  },
   "UNSUPPORTED_ADD_FILE" : {
     "message" : [
       "Don't support add file."
@@ -10867,6 +10892,16 @@
       "ASOF_JOIN" : {
         "message" : [
           "SQL ASOF JOIN syntax. Set <config> to true to enable it."
+        ]
+      },
+      "ASSIGNMENT_TARGET" : {
+        "message" : [
+          "The assignment to <target>, because it changes a part of a column or variable or uses UNSET. Assign a new value to the whole column or variable instead."
+        ]
+      },
+      "ASSIGNMENT_TARGET_WITH_SCHEMA_EVOLUTION" : {
+        "message" : [
+          "The assignment to <target> in MERGE WITH SCHEMA EVOLUTION. Only columns and struct fields that are written with dots, as in `col.field`, can be assigned there. Remove WITH SCHEMA EVOLUTION, or assign a new value to the whole column instead."
         ]
       },
       "BIN_BY" : {

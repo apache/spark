@@ -43,15 +43,27 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
     assert(u.table.resolved)
     if (u.resolved) return u
 
-    val newAssignments = u.assignments.map { assign =>
+    val checkTargets = AssignmentTargetResolution.enabled
+    val assignments = if (checkTargets) resolveKeys(u) else u.assignments
+    // The errors of keys that are not resolved come first.
+    val checkValues = checkTargets && assignments.forall(_.key.resolved)
+
+    val newAssignments = assignments.map { assign =>
       val resolvedKey = assign.key match {
-        case c if !c.resolved =>
+        case c if !c.resolved && !checkTargets =>
           resolveExprInAssignment(c, u)
         case o => o
       }
       val resolvedValue = assign.value match {
         case c if !c.resolved =>
           val resolved = resolveExprInAssignment(c, u)
+          if (checkValues) {
+            AssignmentTargetResolution.checkAssignedKeyword(
+              assign,
+              resolved,
+              QueryCompilationErrors
+                .defaultReferencesNotAllowedInComplexExpressionsInUpdateSetClause())
+          }
           if (conf.enableDefaultColumns) {
             resolveColumnDefaultInAssignmentValue(
               resolvedKey,
@@ -68,11 +80,28 @@ class ResolveReferencesInUpdate(val catalogManager: CatalogManager)
       resolved
     }
 
+    if (checkValues) {
+      AssignmentTargetResolution.checkOverlappingKeys(newAssignments)
+    }
+
     val newUpdate = u.copy(
       assignments = newAssignments,
       condition = u.condition.map(
         resolveExpressionByPlanChildren(_, u, includeLastResort = true)))
     newUpdate.copyTagsFrom(u)
     newUpdate
+  }
+
+  /**
+   * Resolves the keys before the values, so that the first key that cannot be resolved is reported.
+   * A table that accepts any schema can have its own rules for the columns that are not found.
+   */
+  private def resolveKeys(u: UpdateTable): Seq[Assignment] = u.assignments.map { assign =>
+    val resolved = AssignmentTargetResolution.resolveKey(assign)(resolveExprInAssignment(_, u))
+    resolved.key match {
+      case _: UnresolvedAttribute if u.skipSchemaResolution =>
+      case key => AssignmentTargetResolution.checkColumnFound(key, u.table.output)
+    }
+    resolved
   }
 }

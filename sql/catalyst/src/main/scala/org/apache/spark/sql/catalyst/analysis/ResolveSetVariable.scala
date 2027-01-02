@@ -23,7 +23,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{Limit, LogicalPlan, SetVaria
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.COMMAND
 import org.apache.spark.sql.connector.catalog.CatalogManager
-import org.apache.spark.sql.errors.QueryCompilationErrors.unresolvedVariableError
+import org.apache.spark.sql.errors.QueryCompilationErrors.{unresolvedVariableError, unsupportedAssignmentTargetError}
 import org.apache.spark.sql.types.IntegerType
 
 /**
@@ -38,6 +38,12 @@ class ResolveSetVariable(val catalogManager: CatalogManager) extends Rule[Logica
   override def apply(plan: LogicalPlan): LogicalPlan = plan.resolveOperatorsWithPruning(
     _.containsPattern(COMMAND), ruleId) {
     // Resolve the left hand side of the SET VAR command
+    case setVariable: SetVariable if !setVariable.targetVariables.forall(_.resolved) &&
+        AssignmentTargetResolution.enabled =>
+      val targets = setVariable.targetVariables.map(
+        AssignmentTargetResolution.resolveVariableTarget(_, variableResolution))
+      setVariable.copy(targetVariables = targets)
+
     case setVariable: SetVariable if !setVariable.targetVariables.forall(_.resolved) =>
       val resolvedVars = setVariable.targetVariables.map {
         case u: UnresolvedAttribute =>
@@ -52,11 +58,37 @@ class ResolveSetVariable(val catalogManager: CatalogManager) extends Rule[Logica
                 u.origin)
           }
 
+        case target: UnresolvedAssignmentTarget =>
+          throw unsupportedAssignmentTargetError(target.sql, target.origin)
+
         case other => throw SparkException.internalError(
           "Unexpected target variable expression in SetVariable: " + other)
       }
 
       setVariable.copy(targetVariables = resolvedVars)
+
+    // Add the casts to the types of the targets, and then assign to whole variables only. The next
+    // case checks the NOT NULL fields of these variables. If a cast is not valid, the source stays
+    // unresolved and `CheckAnalysis` reports it.
+    case setVariable: SetVariable
+        if setVariable.targetVariables.exists(AssignmentTargetResolution.isPart) &&
+          setVariable.targetVariables.forall(_.resolved) && setVariable.sourceQuery.resolved =>
+      val targets = setVariable.targetVariables
+      AssignmentTargetResolution.checkOverlappingVariables(targets)
+      val withCasts = TableOutputResolver.resolveVariableOutputColumns(
+        expected = targets,
+        query = setVariable.sourceQuery,
+        conf = conf)
+      if (withCasts.resolved) {
+        val (variables, source, _) = AssignmentTargetResolution.rewritePartsToVariables(
+          targets = targets,
+          source = withCasts,
+          columns = withCasts.output,
+          newAlias = (child, name) => Alias(child, name)())
+        setVariable.copy(targetVariables = variables, sourceQuery = source)
+      } else {
+        setVariable.copy(sourceQuery = withCasts)
+      }
 
     case setVariable: SetVariable
         if setVariable.targetVariables.forall(_.isInstanceOf[VariableReference]) &&
