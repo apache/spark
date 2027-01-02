@@ -61,9 +61,50 @@ class SeriesStringOpsAdvMixin:
             psser.str.encode("utf-8")
 
     def test_string_extract(self):
-        psser = ps.from_pandas(self.pser)
-        with self.assertRaises(NotImplementedError):
+        # SPARK-63119: Series.str.extract
+        for expand in [True, False]:
+            for pat in [
+                "([a-z]+)",
+                "(?P<word>[a-z]+)",
+                "([a-z])([a-z]+)",
+                "(?P<first>[a-z])([a-z]+)",
+                "(a)?(p)?",
+                "(not-found)",
+            ]:
+                with self.subTest(pat=pat, expand=expand):
+                    self.check_func(lambda x: x.str.extract(pat, expand=expand))
+            self.check_func(
+                lambda x: x.str.extract("(bananas)", flags=re.IGNORECASE, expand=expand)
+            )
+
+        self.check_func(lambda x: x.str.extract("([a-z]+)"))
+
+        # The original name and index are kept.
+        pser = pd.Series(["0.516342", "x", None], index=[10, 20, 30], name="c0")
+        for expand in [True, False]:
+            self.check_func_on_series(lambda x: x.str.extract("([0-9.]+)", expand=expand), pser)
+            self.check_func_on_series(
+                lambda x: x.str.extract("(?P<num>[0-9.]+)", expand=expand), pser
+            )
+            self.check_func_on_series(
+                lambda x: x.str.extract("([0-9.]+)", expand=expand), pser.rename(("a", "b"))
+            )
+
+        # A group named like an internal index column does not clash with it. Not with
+        # expand=False and one group: that returns a Series with this name, which
+        # pandas-on-Spark does not support for any Series.
+        for expand in [True, False]:
+            self.check_func_on_series(
+                lambda x: x.str.extract("(?P<__index_level_0__>[0-9])([0-9.]+)", expand=expand),
+                pser,
+            )
+        self.check_func_on_series(lambda x: x.str.extract("(?P<__index_level_0__>[0-9.]+)"), pser)
+
+        psser = ps.from_pandas(pser)
+        with self.assertRaisesRegex(ValueError, "pattern contains no capture groups"):
             psser.str.extract("pat")
+        with self.assertRaisesRegex(ValueError, "expand must be True or False"):
+            psser.str.extract("(pat)", expand="yes")
 
     def test_string_extractall(self):
         psser = ps.from_pandas(self.pser)

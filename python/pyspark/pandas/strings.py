@@ -19,6 +19,7 @@
 String functions on pandas-on-Spark Series
 """
 
+import re
 from functools import wraps
 from typing import (
     Any,
@@ -43,7 +44,15 @@ from pyspark.pandas.typedef.typehints import SeriesType, is_str_dtype
 from pyspark.pandas.utils import ansi_mode_context, is_ansi_mode_enabled
 from pyspark.sql import functions as F
 from pyspark.sql.functions import pandas_udf
-from pyspark.sql.types import ArrayType, BinaryType, LongType, MapType, StringType
+from pyspark.sql.types import (
+    ArrayType,
+    BinaryType,
+    LongType,
+    MapType,
+    StringType,
+    StructField,
+    StructType,
+)
 
 FuncT = TypeVar("FuncT", bound=Callable[..., Any])
 
@@ -1028,11 +1037,114 @@ class StringMethods:
         raise NotImplementedError()
 
     @no_type_check
-    def extract(self, pat, flags=0, expand=True) -> "ps.Series":
+    def extract(self, pat, flags=0, expand=True) -> Union["ps.Series", "ps.DataFrame"]:
         """
-        Not supported.
+        Extract capture groups in the regex `pat` as columns in a DataFrame.
+
+        For each string in the Series, extract groups from the first match of
+        regular expression `pat`.
+
+        Parameters
+        ----------
+        pat : str
+            Regular expression pattern with capturing groups.
+        flags : int, default 0 (no flags)
+            Flags from the `re` module, e.g. `re.IGNORECASE`, that modify
+            regular expression matching for things like case, spaces, etc.
+        expand : bool, default True
+            If True, return DataFrame with one column per capture group.
+            If False, return a Series if there is one capture group or
+            DataFrame if there are multiple capture groups.
+
+        Returns
+        -------
+        Series or DataFrame
+            A DataFrame with one row for each string in the Series, and one
+            column for each group. Any capture group names in `pat` are used
+            for column names; otherwise capture group numbers are used. If
+            `expand=False` and `pat` has only one capture group, a Series,
+            which keeps the original name if the group is unnamed.
+
+        See Also
+        --------
+        str.findall : Find all occurrences of a pattern in each string.
+
+        Examples
+        --------
+        >>> s = ps.Series(['a1', 'b2', 'c3'])
+
+        A pattern with two groups returns a DataFrame with two columns.
+        Rows that do not match are missing values.
+
+        >>> s.str.extract(r'([ab])(\\d)')
+              0     1
+        0     a     1
+        1     b     2
+        2  None  None
+
+        Named groups become column names in the result.
+
+        >>> s.str.extract(r'(?P<letter>[ab])(?P<digit>\\d)')
+          letter digit
+        0      a     1
+        1      b     2
+        2   None  None
+
+        A pattern with one group returns a DataFrame with one column if
+        `expand=True`.
+
+        >>> s.str.extract(r'[ab](\\d)', expand=True)
+              0
+        0     1
+        1     2
+        2  None
+
+        A pattern with one group returns a Series if `expand=False`.
+
+        >>> s.str.extract(r'[ab](\\d)', expand=False)
+        0       1
+        1       2
+        2    None
+        dtype: object
         """
-        raise NotImplementedError()
+        if not isinstance(expand, bool):
+            raise ValueError("expand must be True or False")
+
+        regex = re.compile(pat, flags=flags)
+        if regex.groups == 0:
+            raise ValueError("pattern contains no capture groups")
+
+        # Name the struct fields by position, since groups can be unnamed.
+        field_names = ["_{}".format(i) for i in range(regex.groups)]
+
+        @pandas_udf(
+            returnType=StructType([StructField(name, StringType()) for name in field_names])
+        )
+        def pudf(s: pd.Series) -> pd.DataFrame:
+            ret = s.str.extract(pat, flags=flags, expand=True)
+            ret.columns = field_names
+            return ret
+
+        extracted = pudf(self._data.spark.column)
+        data_field = self._data._internal.data_fields[0].copy(
+            spark_type=StringType(), nullable=True
+        )
+        group_names = {i - 1: name for name, i in regex.groupindex.items()}
+
+        if not expand and regex.groups == 1:
+            psser = self._data._with_new_scol(extracted[field_names[0]], field=data_field)
+            return psser.rename(group_names[0]) if group_names else psser
+
+        # Keep the positional Spark column names: a group name such as `__index_level_0__`
+        # would clash with an index column. The group names are only the column labels.
+        labels = [group_names.get(i, i) for i in range(regex.groups)]
+        internal = self._data._internal.with_new_columns(
+            [extracted[name].alias(name) for name in field_names],
+            column_labels=[(label,) for label in labels],
+            data_fields=[data_field.copy(name=name) for name in field_names],
+            column_label_names=[None],
+        )
+        return ps.DataFrame(internal)
 
     @no_type_check
     def extractall(self, pat, flags=0) -> "ps.Series":
