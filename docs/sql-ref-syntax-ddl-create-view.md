@@ -24,6 +24,10 @@ Views are based on the result-set of an `SQL` query. `CREATE VIEW` constructs
 a virtual table that has no physical data therefore other operations like
 `ALTER VIEW` and `DROP VIEW` only change metadata. 
 
+A YAML document of dimensions and measures can also define a view, in place of a query. A query
+reads such a view with the `MEASURE()` aggregate function. See
+[CREATE METRIC VIEW](sql-ref-syntax-ddl-create-metric-view.html).
+
 ### Syntax
 
 ```sql
@@ -187,6 +191,7 @@ different PATH. See [SET PATH](sql-ref-syntax-aux-conf-mgmt-set-path.html).
 
 ### Related Statements
 
+* [CREATE METRIC VIEW](sql-ref-syntax-ddl-create-metric-view.html)
 * [ALTER VIEW](sql-ref-syntax-ddl-alter-view.html)
 * [DROP VIEW](sql-ref-syntax-ddl-drop-view.html)
 * [SHOW VIEWS](sql-ref-syntax-aux-show-views.html)
