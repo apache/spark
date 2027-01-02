@@ -17,11 +17,17 @@
 --SET spark.sql.sqlStoredProcedure.enabled=true
 --SET spark.sql.caseSensitive=false
 --SET spark.sql.ansi.enabled=true
+--SET spark.sql.path.enabled=false
+--SET spark.sql.legacy.v1IdentifierNoCatalog=false
 
 --QUERY-DELIMITER-START
-CREATE PROCEDURE p(IN a INT, IN b INT DEFAULT 2)
+CREATE PROCEDURE p(IN a INT NOT NULL, IN b INT DEFAULT 2)
 COMMENT 'test procedure' BEGIN SELECT a + b; END
 --QUERY-DELIMITER-END
+SHOW PROCEDURES;
+SHOW PROCEDURES IN default;
+DESCRIBE PROCEDURE p;
+SHOW CREATE PROCEDURE p;
 --QUERY-DELIMITER-START
 CREATE PROCEDURE p() BEGIN END
 --QUERY-DELIMITER-END
