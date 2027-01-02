@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult.{TypeCheckFailure, TypeCheckSuccess}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{ApproxTopK, ApproxTopKAggregateBuffer}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 
 /**
@@ -66,10 +67,16 @@ import org.apache.spark.sql.types._
   group = "sketch_funcs",
   since = "4.1.0")
 // scalastyle:on line.size.limit
-case class ApproxTopKEstimate(state: Expression, k: Expression)
+case class ApproxTopKEstimate(
+    state: Expression,
+    k: Expression,
+    legacyKeepItemsAtMaximumError: Boolean = SQLConf.get.legacyApproxTopKKeepItemsAtMaximumError)
   extends BinaryExpression
   with CodegenFallback
   with ImplicitCastInputTypes {
+
+  def this(child: Expression, topK: Expression) =
+    this(child, topK, SQLConf.get.legacyApproxTopKKeepItemsAtMaximumError)
 
   def this(child: Expression, topK: Int) = this(child, Literal(topK))
 
@@ -125,11 +132,15 @@ case class ApproxTopKEstimate(state: Expression, k: Expression)
     val approxTopKAggregateBuffer = ApproxTopKAggregateBuffer.deserialize(
       dataSketchBytes,
       ApproxTopK.genSketchSerDe(sketchItemType))
-    approxTopKAggregateBuffer.eval(kVal, sketchItemType, itemDataType)
+    approxTopKAggregateBuffer.eval(kVal, sketchItemType, itemDataType,
+      legacyKeepItemsAtMaximumError)
   }
 
   override protected def withNewChildrenInternal(newState: Expression, newK: Expression)
   : Expression = copy(state = newState, k = newK)
+
+  // Leaves out `legacyKeepItemsAtMaximumError`, so plan strings do not change.
+  override protected def stringArgs: Iterator[Any] = Iterator(state, k)
 
   // The sketch state is an ordinary nullable input column: `approx_top_k_estimate(NULL, k)`
   // returns NULL rather than failing, so the result is nullable exactly when the state is.
