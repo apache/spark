@@ -21,7 +21,7 @@ import org.apache.spark.annotation.Experimental
 import org.apache.spark.graph.GraphErrors.{EDGE_PROPERTIES, EDGES, VERTEX_PROPERTIES, VERTICES}
 import org.apache.spark.graph.lib.{AggregateMessages, AggregateNeighbors, BFS, Pregel}
 import org.apache.spark.graph.lib.clustering.LabelPropagation
-import org.apache.spark.graph.lib.connectivity.{AllPaths, ConnectedComponents}
+import org.apache.spark.graph.lib.connectivity.{AllPaths, ConnectedComponents, DetectingCycles}
 import org.apache.spark.graph.lib.subgraphs.MaximalIndependentSet
 import org.apache.spark.sql.{AnalysisException, Column, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.{caseInsensitiveResolution, caseSensitiveResolution, Resolver}
@@ -574,6 +574,18 @@ class GraphFrame private (
    * @since 4.5.0
    */
   def connectedComponents: ConnectedComponents = new ConnectedComponents(this)
+
+  /**
+   * All the directed simple cycles of the graph, with the Rocha-Thatte algorithm. See
+   * `DetectingCycles` for detailed documentation.
+   *
+   * @return
+   *   a new `DetectingCycles` builder for this graph
+   *
+   * @group stdlib
+   * @since 4.5.0
+   */
+  def detectingCycles: DetectingCycles = new DetectingCycles(this)
 
   /**
    * Label propagation: communities of the vertices, ignoring the edge directions. See
