@@ -698,6 +698,21 @@ trait FileSourceAggregatePushDownSuite
     }
   }
 
+  test("SPARK-63422: COUNT(DISTINCT literal) is not pushed down as COUNT(*)") {
+    withTempPath { dir =>
+      // One file, so a pushed COUNT(*) would return the file's row count.
+      spark.range(5).coalesce(1).write.format(format).save(dir.getCanonicalPath)
+      withTempView("t") {
+        spark.read.format(format).load(dir.getCanonicalPath).createOrReplaceTempView("t")
+        withSQLConf(aggPushDownEnabledKey -> "true") {
+          val df = sql("SELECT COUNT(DISTINCT 1) FROM t")
+          checkPushedInfo(df, "PushedAggregation: []")
+          checkAnswer(df, Row(1))
+        }
+      }
+    }
+  }
+
   test("column name case sensitivity") {
     Seq("false", "true").foreach { enableVectorizedReader =>
       withSQLConf(aggPushDownEnabledKey -> "true",
