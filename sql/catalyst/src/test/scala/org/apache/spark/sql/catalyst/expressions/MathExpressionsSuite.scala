@@ -1151,6 +1151,25 @@ class MathExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
     checkEvaluation(WidthBucket(5.35, 0.024, Double.PositiveInfinity, 5L), null)
   }
 
+  test("SPARK-62871: width_bucket does not overflow or round past the last bucket") {
+    val max = Double.MaxValue
+    // The product of the bucket count and the distance to the lower bound overflows.
+    checkEvaluation(WidthBucket(1e308, 0.0, 1.5e308, 10L), 7L)
+    checkEvaluation(WidthBucket(1.4e308, 0.0, 1.5e308, 10L), 10L)
+    checkEvaluation(WidthBucket(1e308, 1.5e308, 0.0, 10L), 4L)
+    // The distance between the bounds overflows.
+    checkEvaluation(WidthBucket(5.0, -max, max, 10L), 6L)
+    checkEvaluation(WidthBucket(-1e308, -max, max, 10L), 3L)
+    checkEvaluation(WidthBucket(1e307, 1.7e308, -1.7e308, 10L), 5L)
+    checkEvaluation(WidthBucket(-max, -max, max, 10L), 1L)
+    checkEvaluation(WidthBucket(max, -max, max, 10L), 11L)
+    checkEvaluation(WidthBucket(0.0, -max, max, 1L << 62), (1L << 61) + 1L)
+    // The quotient rounds up to the bucket count for a value just before the end.
+    checkEvaluation(WidthBucket(0.03 + 0.42, 0.0, 0.45, 10L), 10L)
+    checkEvaluation(WidthBucket(0.09999999999999999, 0.0, 0.1, 17L), 17L)
+    checkEvaluation(WidthBucket(1e-17, 0.1, 0.0, 17L), 17L)
+  }
+
   test("width_bucket with the TIME type") {
     def time(t: LocalTime, precision: Int = TimeType.MICROS_PRECISION): Literal =
       Literal.create(t.toNanoOfDay, TimeType(precision))
