@@ -123,6 +123,8 @@ abstract class ToNumberBase(left: Expression, right: Expression, errorOnFail: Bo
          ',' or 'G': Specifies the position of the grouping (thousands) separator (,). There must be
            a 0 or 9 to the left and right of each grouping separator. 'expr' must match the
            grouping separator relevant for the size of the number.
+           Each group in 'expr' after a separator must have as many digits as in the format, and
+           each separator in 'expr' must have digits on both sides.
          '$': Specifies the location of the $ currency sign. This character may only be specified
            once.
          'S' or 'MI': Specifies the position of a '-' or '+' sign (optional, only allowed once at

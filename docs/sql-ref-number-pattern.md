@@ -64,6 +64,8 @@ Each number format string can contain the following elements (case insensitive):
 
   There must be a `0` or `9` to the left and right of each grouping separator. When parsing,
   the input string must match the grouping separator relevant for the size of the number.
+  Each input group after a separator must have as many digits as in the format, and each
+  separator in the input must have digits on both sides.
 
 - **`$`**
 
@@ -150,6 +152,18 @@ Note that the format string used in most of these examples expects:
  
 -- The format requires at least three digits.
 > SELECT try_to_number('$45', 'S$999,099.99');
+  NULL
+
+-- The leftmost input group may have fewer digits than its format sequence.
+> SELECT try_to_number('1,234', '99,999');
+  1234
+
+-- Every input group after a grouping separator must match its format sequence size.
+> SELECT try_to_number('12,34', '99,999');
+  NULL
+
+-- Grouping separators must have digits on both sides in the input.
+> SELECT try_to_number('1,,234', '9,999,999');
   NULL
 ```
 
