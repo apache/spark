@@ -168,7 +168,8 @@ class ViewResolver(
       viewResolutionContextStack.push(viewResolutionContext)
       nestedObjectRegistry.pushScope(
         defaultCollation = unresolvedView.desc.collation,
-        referredTempVariableNames = unresolvedView.desc.viewReferredTempVariableNames
+        referredTempVariableNames = unresolvedView.desc.viewReferredTempVariableNames,
+        referredLocalVariableNames = unresolvedView.desc.viewReferredLocalVariableNames
       )
       try {
         (body, viewResolutionContext)

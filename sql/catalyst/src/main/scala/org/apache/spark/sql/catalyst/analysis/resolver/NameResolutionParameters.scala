@@ -41,6 +41,8 @@ import org.apache.spark.sql.catalyst.expressions.Expression
  * @param resolvingExecuteImmediate Whether we are currently resolving an EXECUTE IMMEDIATE.
  * @param referredTempVariableNames The names of the temporary variables that are referred to in
  *  the view that we are currently resolving.
+ * @param referredLocalVariableNames The names among `referredTempVariableNames` that referred to
+ *  local variables of a SQL script when the view was created.
  * @param extractValueExtractionKey Extraction expression for [[UnresolvedExtractValue]] if one is
  * currently being resolved, None otherwise.
  * @param optionalNamePartIndices Indices of the name parts of the multipart name that are optional
@@ -60,6 +62,7 @@ case class NameResolutionParameters(
     restrictTempVariableResolutionToReferredNames: Boolean = false,
     resolvingExecuteImmediate: Boolean = false,
     referredTempVariableNames: Seq[Seq[String]] = Seq.empty,
+    referredLocalVariableNames: Seq[Seq[String]] = Seq.empty,
     extractValueExtractionKey: Option[Expression] = None,
     optionalNamePartIndices: Set[Int] = Set.empty,
     resolvingSortOrder: Boolean = false,
