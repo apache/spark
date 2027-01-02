@@ -222,13 +222,12 @@ private[spark] class ApplicationMaster(
       // During shutdown, we may not be able to create an FileSystem object. So, pre-create here.
       val stagingDirPath = new Path(System.getenv("SPARK_YARN_STAGING_DIR"))
       val stagingDirFs = stagingDirPath.getFileSystem(yarnConf)
+      // Use the AM's credentials for the attempt history lookup on the shutdown thread.
+      val amUser = UserGroupInformation.getCurrentUser()
       // This shutdown hook should run *after* the SparkContext is shut down.
       val priority = ShutdownHookManager.SPARK_CONTEXT_SHUTDOWN_PRIORITY - 1
       ShutdownHookManager.addShutdownHook(priority) { () =>
         try {
-          val maxAppAttempts = client.getMaxRegAttempts(sparkConf, yarnConf)
-          val isLastAttempt = appAttemptId.getAttemptId() >= maxAppAttempts
-
           if (!finished) {
             // The default state of ApplicationMaster is failed if it is invoked by shut down hook.
             // This behavior is different compared to 1.x version.
@@ -241,6 +240,18 @@ private[spark] class ApplicationMaster(
           }
 
           if (!unregistered) {
+            val maxAppAttempts = client.getMaxRegAttempts(sparkConf, yarnConf)
+            val isLastAttempt = ApplicationMaster.isLastAttempt(
+              appAttemptId.getAttemptId,
+              maxAppAttempts,
+              finalStatus,
+              sparkConf.get(AM_ATTEMPT_FAILURE_VALIDITY_INTERVAL_MS),
+              new SystemClock) { lookupCutoff =>
+              amUser.doAs(new PrivilegedExceptionAction[Seq[(Long, Option[Int])]] {
+                override def run(): Seq[(Long, Option[Int])] =
+                  client.getPreviousAttempts(yarnConf, appAttemptId, lookupCutoff)
+              })
+            }
             // we only want to unregister if we don't want the RM to retry
             if (isLastAttempt) {
               cleanupStagingDir(stagingDirFs, stagingDirPath)
@@ -970,6 +981,51 @@ object ApplicationMaster extends Logging {
 
   private[spark] def getAttemptId(): ApplicationAttemptId = {
     master.appAttemptId
+  }
+
+  // Exit statuses that YARN excludes from the retry limit.
+  private val ignoredExitStatuses = Set(
+    ContainerExitStatus.PREEMPTED,
+    ContainerExitStatus.ABORTED,
+    ContainerExitStatus.DISKS_FAILED,
+    ContainerExitStatus.KILLED_BY_RESOURCEMANAGER)
+
+  private[yarn] def isLastAttempt(
+      attemptNumber: Int,
+      maxAppAttempts: Int,
+      finalStatus: FinalApplicationStatus,
+      failureValidityInterval: Option[Long],
+      clock: Clock)(
+      loadPreviousAttempts: Long => Seq[(Long, Option[Int])]): Boolean = {
+    val attemptLimitReached = attemptNumber >= maxAppAttempts
+    if (!attemptLimitReached || finalStatus == FinalApplicationStatus.SUCCEEDED) {
+      return attemptLimitReached
+    }
+
+    failureValidityInterval.filter(_ > 0).forall { interval =>
+      try {
+        logInfo("Loading previous ApplicationMaster attempts")
+        val previousAttempts = loadPreviousAttempts(clock.getTimeMillis() - interval)
+        val validAfter = clock.getTimeMillis() - interval
+        // Include this attempt in the failure count.
+        countValidAttempts(previousAttempts, validAfter) + 1 >= maxAppAttempts
+      } catch {
+        case NonFatal(e) =>
+          logWarning("Could not load previous ApplicationMaster attempts. " +
+            "Using the current attempt number to determine whether to retry.", e)
+          attemptLimitReached
+      }
+    }
+  }
+
+  // Adapted from RMAppAttemptImpl.shouldCountTowardsMaxAttemptRetry.
+  private def countValidAttempts(
+      previousAttempts: Seq[(Long, Option[Int])],
+      validAfter: Long): Int = {
+    previousAttempts.count { case (finishTime, exitStatus) =>
+      // An attempt with an unknown exit status counts toward our total failures.
+      finishTime >= validAfter && !exitStatus.exists(ignoredExitStatuses.contains)
+    }
   }
 
   private[spark] def getHistoryServerAddress(

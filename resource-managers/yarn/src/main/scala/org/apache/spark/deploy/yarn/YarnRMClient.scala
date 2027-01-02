@@ -18,10 +18,11 @@
 package org.apache.spark.deploy.yarn
 
 import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.yarn.api.records._
-import org.apache.hadoop.yarn.client.api.AMRMClient
+import org.apache.hadoop.yarn.client.api.{AMRMClient, YarnClient}
 import org.apache.hadoop.yarn.client.api.AMRMClient.ContainerRequest
 import org.apache.hadoop.yarn.conf.YarnConfiguration
 import org.apache.hadoop.yarn.webapp.util.WebAppUtils
@@ -130,6 +131,38 @@ private[spark] class YarnRMClient extends Logging {
     sparkMaxAttempts match {
       case Some(x) => if (x <= yarnMaxAttempts) x else yarnMaxAttempts
       case None => yarnMaxAttempts
+    }
+  }
+
+  /**
+   * Returns finish times and AM container exit statuses for previous attempts within the lookup
+   * window. Container reports are only requested for attempts that could still count.
+   */
+  def getPreviousAttempts(
+      yarnConf: YarnConfiguration,
+      appAttemptId: ApplicationAttemptId,
+      lookupCutoff: Long): Seq[(Long, Option[Int])] = {
+    val yarnClient = YarnClient.createYarnClient()
+    try {
+      yarnClient.init(yarnConf)
+      yarnClient.start()
+      yarnClient.getApplicationAttempts(appAttemptId.getApplicationId).asScala.iterator
+        .filter { attempt =>
+          attempt.getApplicationAttemptId != appAttemptId && attempt.getFinishTime >= lookupCutoff
+        }
+        .map { attempt =>
+          val exitStatus = try {
+            Some(yarnClient.getContainerReport(attempt.getAMContainerId).getContainerExitStatus)
+          } catch {
+            case NonFatal(e) =>
+              logWarning("Failed to get previous attempt AM container exit status", e)
+              None
+          }
+          (attempt.getFinishTime, exitStatus)
+        }
+        .toList
+    } finally {
+      yarnClient.stop()
     }
   }
 

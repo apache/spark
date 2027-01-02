@@ -26,6 +26,8 @@ import java.util.concurrent.TimeUnit
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
+import org.apache.hadoop.yarn.api.records.{ApplicationId, ApplicationReport}
+import org.apache.hadoop.yarn.client.api.YarnClient
 import org.apache.hadoop.yarn.conf.YarnConfiguration
 import org.apache.hadoop.yarn.server.MiniYARNCluster
 import org.scalactic.source.Position
@@ -177,6 +179,17 @@ abstract class BaseYarnClusterSuite extends SparkFunSuite with Matchers {
       if (yarnCluster != null) yarnCluster.stop()
     } finally {
       super.afterAll()
+    }
+  }
+
+  protected def getApplicationReport(appId: ApplicationId): ApplicationReport = {
+    val client = YarnClient.createYarnClient()
+    try {
+      client.init(yarnCluster.getConfig())
+      client.start()
+      client.getApplicationReport(appId)
+    } finally {
+      client.stop()
     }
   }
 
