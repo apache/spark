@@ -92,6 +92,12 @@ trait ThreadAudit extends Logging {
     "broadcast-exchange.*",
 
     /**
+     * A global thread pool that cancels and closes the JDBC statements and connections of killed
+     * tasks.
+     */
+    "jdbc-interrupt-cleanup.*",
+
+    /**
      * A thread started by JRE to support safe parallel execution of waitFor() and exitStatus()
      * methods to forked subprocesses.
      */
