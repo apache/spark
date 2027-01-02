@@ -577,8 +577,8 @@ class PythonDataSourceLookupWorkerTests(unittest.TestCase):
             PairLookupReader((0, (Decimal("1.005"), (1,)))), read_schema=read_schema
         )
         batches = client.lookup((1,))
-        # Rounded to the scale, half to even.
-        self.assertEqual(self.rows(batches), [{"ordinal": 0, "d": Decimal("1.00"), "s": {"x": 1}}])
+        # Rounded to the scale, half up.
+        self.assertEqual(self.rows(batches), [{"ordinal": 0, "d": Decimal("1.01"), "s": {"x": 1}}])
         for row, error_type in [
             ((Decimal("123456789.12"), (1,)), InvalidOperation),
             ((Decimal("1.00"), (None,)), PySparkValueError),
