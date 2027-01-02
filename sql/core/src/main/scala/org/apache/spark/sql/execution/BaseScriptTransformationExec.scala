@@ -122,8 +122,7 @@ trait BaseScriptTransformationExec extends UnaryExecNode {
     }
     // The listener does not wait for the thread, which may still read the input rows once the
     // task completes: the readers that free what they returned when they are closed must know.
-    TaskInputThreads.registerUnawaited(writerThread.taskContext)
-    writerThread.start()
+    TaskInputThreads.start(writerThread.taskContext, writerThread)
   }
 
   protected def processIterator(
@@ -375,7 +374,13 @@ abstract class BaseScriptTransformationWriterThread extends Thread with Logging 
     }
   }
 
-  override def run(): Unit = Utils.logUncaughtExceptions {
+  override def run(): Unit = Utils.tryWithSafeFinally {
+    runWriter()
+  } {
+    TaskInputThreads.finished(taskContext)
+  }
+
+  private def runWriter(): Unit = Utils.logUncaughtExceptions {
     TaskContext.setTaskContext(taskContext)
 
     // We can't use Utils.tryWithSafeFinally here because we also need a `catch` block, so

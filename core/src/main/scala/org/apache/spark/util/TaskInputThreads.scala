@@ -19,9 +19,11 @@ package org.apache.spark.util
 
 import java.util.concurrent.atomic.AtomicBoolean
 
+import scala.collection.mutable
+
 import com.google.common.collect.MapMaker
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{TaskContext, TaskKilledException}
 
 /**
  * Tells which tasks have a thread that reads the input of the task on its own, and that the task
@@ -35,12 +37,25 @@ import org.apache.spark.TaskContext
  * task on a thread that the task does not wait for registers it here before it starts the
  * thread. The writer of pipelined Python UDFs does not: the task waits for it before its
  * completion listeners run (`BasePythonRunner.startPipelinedWriter`).
+ *
+ * Readers that release their output in a task completion listener can instead defer that cleanup
+ * with [[runAfterInputThreads]]. The input threads register before starting and call [[finished]]
+ * once they stop consuming input, so cleanup protects values borrowed from returned batches too.
  */
 private[spark] object TaskInputThreads {
+  private class InputThreads {
+    val unawaited = new AtomicBoolean(false)
+    val running = mutable.HashSet.empty[Thread]
+    val cleanup = mutable.ArrayBuffer.empty[() => Unit]
+  }
+
   // The flag of each task that was asked for. The keys are weak, compared by identity, so that
   // the flag of a task goes with its context. A task is the key rather than its attempt ID,
   // which is 0 for each context of `TaskContext.empty()`.
-  private val unawaited = new MapMaker().weakKeys().makeMap[TaskContext, AtomicBoolean]()
+  private val tasks = new MapMaker().weakKeys().makeMap[TaskContext, InputThreads]()
+
+  private def inputThreads(context: TaskContext): InputThreads =
+    tasks.computeIfAbsent(context, _ => new InputThreads)
 
   /**
    * Returns the flag that is set once a thread that the task of `context` does not wait for
@@ -48,7 +63,7 @@ private[spark] object TaskInputThreads {
    * outlives its task then does not keep alive.
    */
   def unawaitedFlag(context: TaskContext): AtomicBoolean =
-    unawaited.computeIfAbsent(context, _ => new AtomicBoolean(false))
+    inputThreads(context).unawaited
 
   /**
    * Tells that a thread that the task of `context` does not wait for reads its input, before
@@ -58,5 +73,64 @@ private[spark] object TaskInputThreads {
     if (context != null) {
       unawaitedFlag(context).set(true)
     }
+  }
+
+  /**
+   * Registers a thread before starting it. Its run method must call [[finished]] in a finally
+   * block, after it stops consuming input, including any rows or values borrowed from that input.
+   */
+  def start(context: TaskContext, thread: Thread): Unit = {
+    val state = inputThreads(context)
+    state.synchronized {
+      if (context.isCompleted()) {
+        throw new TaskKilledException("Cannot start an input thread after task completion")
+      }
+      state.unawaited.set(true)
+      state.running.add(thread)
+    }
+    try {
+      thread.start()
+    } catch {
+      case t: Throwable =>
+        finished(context, thread)
+        throw t
+    }
+  }
+
+  /**
+   * Called by a task completion listener to run cleanup after the registered threads stop using
+   * their input, without waiting for them. Their finally blocks must still run: a thread stuck in
+   * I/O that ignores interrupts keeps these resources allocated until it stops consuming input.
+   */
+  def runAfterInputThreads(context: TaskContext)(cleanup: => Unit): Unit = {
+    val state = inputThreads(context)
+    val runNow = state.synchronized {
+      if (state.running.nonEmpty) {
+        state.cleanup += (() => cleanup)
+        false
+      } else {
+        true
+      }
+    }
+    if (runNow) cleanup
+  }
+
+  def finished(context: TaskContext): Unit = finished(context, Thread.currentThread())
+
+  private def finished(context: TaskContext, thread: Thread): Unit = {
+    val state = inputThreads(context)
+    val cleanup = state.synchronized {
+      state.running.remove(thread)
+      if (state.running.isEmpty) {
+        val pending = state.cleanup.toList
+        state.cleanup.clear()
+        pending
+      } else {
+        Nil
+      }
+    }
+    // Cleanup deferred by a completion listener runs on the last input thread. Report failures
+    // without replacing its exception or skipping the cleanup of other readers in the task.
+    cleanup.foreach(action => Utils.tryLogNonFatalError(action()))
   }
 }
