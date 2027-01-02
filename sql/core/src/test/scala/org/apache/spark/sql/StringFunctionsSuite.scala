@@ -496,6 +496,18 @@ class StringFunctionsSuite extends SharedSparkSession {
     // scalastyle:on
   }
 
+  test("SPARK-63457: a filter on make_valid_utf8 over rand() stays above the projection") {
+    // make_valid_utf8 becomes an Invoke on its input. If the Invoke counted as deterministic,
+    // the filter would be pushed below the projection with its own copy of rand(), and the
+    // query would return values that fail the filter.
+    val df = sql(
+      """SELECT s FROM (SELECT make_valid_utf8(CAST(rand(0) AS STRING)) AS s FROM range(100))
+        |WHERE CAST(s AS DOUBLE) < 0.5""".stripMargin)
+    val values = df.collect().map(_.getString(0).toDouble)
+    assert(values.nonEmpty)
+    assert(values.forall(_ < 0.5), values.mkString(", "))
+  }
+
   test("UTF-8 string make valid") {
     // scalastyle:off
     checkAnswer(Seq("大千世界").toDF("a").select(make_valid_utf8($"a")), Row("大千世界"))
