@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import org.apache.spark.SparkFunSuite
 import org.apache.spark.sql.catalyst.analysis.resolver.{LogicalPlanResolver, ResolverExtension}
 import org.apache.spark.sql.catalyst.catalog.{InMemoryCatalog, SessionCatalog}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.connector.catalog.{CatalogManager, DefaultCatalogManager}
 
@@ -58,6 +58,49 @@ class AnalyzerExtensionPropagationSuite extends SparkFunSuite {
     new DefaultCatalogManager(
       FakeV2SessionCatalog,
       new SessionCatalog(new InMemoryCatalog, EmptyFunctionRegistry))
+
+  test("running analyzer is restored after nested analysis succeeds or fails") {
+    var failNested = false
+    val nested = new Analyzer(newCatalogManager()) { analyzer =>
+      override val extendedResolutionRules: Seq[Rule[LogicalPlan]] = Seq(new Rule[LogicalPlan] {
+        override def apply(plan: LogicalPlan): LogicalPlan = {
+          assert(RunningAnalyzerRegistry.get().contains(analyzer))
+          if (failNested) {
+            throw new IllegalStateException("nested analysis failed")
+          }
+          plan
+        }
+      })
+    }
+    val outer = new Analyzer(newCatalogManager()) { analyzer =>
+      override val extendedResolutionRules: Seq[Rule[LogicalPlan]] = Seq(new Rule[LogicalPlan] {
+        override def apply(plan: LogicalPlan): LogicalPlan = {
+          assert(RunningAnalyzerRegistry.get().contains(analyzer))
+          nested.execute(LocalRelation())
+          assert(RunningAnalyzerRegistry.get().contains(analyzer))
+          failNested = true
+          try {
+            intercept[IllegalStateException] {
+              nested.execute(LocalRelation())
+            }
+            assert(RunningAnalyzerRegistry.get().contains(analyzer))
+          } finally {
+            failNested = false
+          }
+          plan
+        }
+      })
+    }
+
+    assert(RunningAnalyzerRegistry.get().isEmpty)
+    outer.execute(LocalRelation())
+    assert(RunningAnalyzerRegistry.get().isEmpty)
+    failNested = true
+    intercept[IllegalStateException] {
+      nested.execute(LocalRelation())
+    }
+    assert(RunningAnalyzerRegistry.get().isEmpty)
+  }
 
   test("withCatalogManager propagates all extension points") {
     // Counts every declared field on Analyzer (backing fields for vals,

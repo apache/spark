@@ -19,11 +19,15 @@ package org.apache.spark.sql.execution
 
 import java.util.Locale
 
+import org.apache.spark.SparkArithmeticException
 import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.analysis.SchemaBinding
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.LongType
 
 class SimpleMetricViewSuite extends MetricViewSuite with SharedSparkSession
 
@@ -233,6 +237,748 @@ abstract class MetricViewSuite extends QueryTest {
         }
         withSQLConf(SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "true") {
           checkAnswer(sql(query), Row(null))
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: missing definition columns follow ordinary view resolution")(
+    Seq("dimension", "dimension predicate", "filter", "measure", "SQL source")) { scenario =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true") {
+      withTable("mv_schema_source") {
+        withView("mv_schema_metrics", "mv_schema_ordinary") {
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            "(1, 10, 1), (1, 20, 1), (2, 40, 1) AS t(id, v, gate)")
+          val source = if (scenario == "SQL source") {
+            SQLSource("SELECT id, v, gate FROM mv_schema_source")
+          } else {
+            AssetSource("mv_schema_source")
+          }
+          val filter = if (scenario == "filter") Some("gate > 0") else None
+          createMetricView("mv_schema_metrics", MetricView("0.1", source, filter, Seq(
+            Column("id", DimensionExpression("id"), 0),
+            Column("total", MeasureExpression("sum(v)"), 1))))
+          val ordinarySource = if (scenario == "SQL source") {
+            "(SELECT id, v, gate FROM mv_schema_source) s"
+          } else {
+            "mv_schema_source"
+          }
+          val ordinaryFilter = filter.map(" WHERE " + _).getOrElse("")
+          sql("CREATE VIEW mv_schema_ordinary WITH SCHEMA BINDING AS SELECT id, v FROM " +
+            ordinarySource + ordinaryFilter)
+          val missing = scenario match {
+            case "filter" => "gate"
+            case "measure" => "v"
+            case _ => "id"
+          }
+          sql("DROP TABLE mv_schema_source")
+          val columns = Seq("id", "v", "gate").map { name =>
+            if (name == missing) s"other_$name" else name
+          }.mkString(", ")
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            s"(1, 10, 1), (1, 20, 1), (2, 40, 1) AS t($columns)")
+          val predicate = if (scenario == "dimension predicate") " WHERE id = o.id" else ""
+          val expected = intercept[AnalysisException] {
+            sql(s"SELECT o.$missing, (SELECT sum(v) FROM mv_schema_ordinary$predicate) " +
+              s"FROM VALUES (1), (2) AS o($missing)").collect()
+          }
+          assert(expected.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+          val actual = intercept[AnalysisException] {
+            sql(s"SELECT o.$missing, (SELECT MEASURE(total) " +
+              s"FROM mv_schema_metrics$predicate) FROM VALUES (1), (2) AS o($missing)")
+              .collect()
+          }
+          assert(actual.getCondition == expected.getCondition)
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: schema binding rejects unsafe output type changes")(
+    for {
+      ansi <- Seq(false, true)
+      scenario <- Seq("dimension", "measure", "measure string", "dimension overflow",
+        "measure overflow")
+    } yield (ansi, scenario)) { case (ansi, scenario) =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.LEGACY_LOOSE_UPCAST.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+      withTable("mv_schema_source") {
+        withView("mv_schema_metrics", "mv_schema_ordinary") {
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            "(1, 10), (1, 2), (2, 40) AS t(id, v)")
+          createMetricView("mv_schema_metrics", MetricView(
+            "0.1", AssetSource("mv_schema_source"), None, Seq(
+              Column("id", DimensionExpression("id"), 0),
+              Column("total", MeasureExpression("max(v)"), 1))))
+          val metadata = spark.sessionState.catalog
+            .getTableMetadata(TableIdentifier("mv_schema_metrics"))
+          assert(metadata.viewSchemaMode == SchemaBinding)
+          val dimensionChange = scenario == "dimension" || scenario == "dimension overflow"
+          val definition = if (dimensionChange) {
+            "SELECT id, v FROM mv_schema_source"
+          } else {
+            "SELECT id, max(v) AS total FROM mv_schema_source GROUP BY id"
+          }
+          sql("CREATE VIEW mv_schema_ordinary WITH SCHEMA BINDING AS " + definition)
+          sql("DROP TABLE mv_schema_source")
+          val values = scenario match {
+            case "dimension" => "(1L, 10), (1L, 2), (2L, 40)"
+            case "measure" => "(1, 10L), (1, 2L), (2, 40L)"
+            case "measure string" => "(1, '10'), (1, '2'), (2, '40')"
+            case "dimension overflow" => "(2147483648L, 10)"
+            case "measure overflow" => "(1, 2147483648L)"
+          }
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            values + " AS t(id, v)")
+          val ordinaryQuery = if (dimensionChange) {
+            "SELECT id, max(v) AS total FROM mv_schema_ordinary GROUP BY id"
+          } else {
+            "SELECT id, total FROM mv_schema_ordinary"
+          }
+          val expected = intercept[AnalysisException] {
+            sql(ordinaryQuery).queryExecution.analyzed
+          }
+          assert(expected.getCondition == "CANNOT_UP_CAST_DATATYPE")
+          val actual = intercept[AnalysisException] {
+            sql("SELECT id, MEASURE(total) AS total FROM mv_schema_metrics GROUP BY id")
+              .queryExecution.analyzed
+          }
+          assert(actual.getCondition == expected.getCondition)
+          assert(actual.getMessageParameters.get("sourceType") ==
+            expected.getMessageParameters.get("sourceType"))
+          assert(actual.getMessageParameters.get("targetType") == "\"INT\"")
+          assert(spark.sessionState.catalog
+            .getTableMetadata(TableIdentifier("mv_schema_metrics")) == metadata)
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: schema binding accepts safe output type changes")(
+    for {
+      ansi <- Seq(false, true)
+      scenario <- Seq("dimension", "measure")
+    } yield (ansi, scenario)) { case (ansi, scenario) =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+      SQLConf.ANSI_ENABLED.key -> ansi.toString) {
+      withTable("mv_schema_source") {
+        withView("mv_schema_metrics", "mv_schema_ordinary") {
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            "(1L, 10L), (1L, 2L), (2L, 40L) AS t(id, v)")
+          createMetricView("mv_schema_metrics", MetricView(
+            "0.1", AssetSource("mv_schema_source"), None, Seq(
+              Column("id", DimensionExpression("id"), 0),
+              Column("total", MeasureExpression("max(v)"), 1))))
+          val metadata = spark.sessionState.catalog
+            .getTableMetadata(TableIdentifier("mv_schema_metrics"))
+          assert(metadata.viewSchemaMode == SchemaBinding)
+          val definition = if (scenario == "dimension") {
+            "SELECT id, v FROM mv_schema_source"
+          } else {
+            "SELECT id, max(v) AS total FROM mv_schema_source GROUP BY id"
+          }
+          sql("CREATE VIEW mv_schema_ordinary WITH SCHEMA BINDING AS " + definition)
+          val query = "SELECT id, MEASURE(total) AS total FROM mv_schema_metrics GROUP BY id"
+          val storedSchema = sql(query).schema
+          sql("DROP TABLE mv_schema_source")
+          val values = if (scenario == "dimension") {
+            "(1, 10L), (1, 2L), (2, 40L)"
+          } else {
+            "(1L, 10), (1L, 2), (2L, 40)"
+          }
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            values + " AS t(id, v)")
+          val expected = if (scenario == "dimension") {
+            sql("SELECT id, max(v) AS total FROM mv_schema_ordinary GROUP BY id")
+          } else {
+            sql("SELECT id, total FROM mv_schema_ordinary")
+          }
+          val actual = sql(query)
+          assert(actual.schema == storedSchema)
+          assert(actual.schema.map(_.dataType) == Seq(LongType, LongType))
+          assert(actual.schema.map(f => (f.name, f.dataType, f.nullable)) ==
+            expected.schema.map(f => (f.name, f.dataType, f.nullable)))
+          val rows = Seq(Row(1L, 10L), Row(2L, 40L))
+          checkAnswer(expected, rows)
+          checkAnswer(actual, rows)
+          val correlated = "FROM VALUES (1L), (2L) AS o(id)"
+          checkAnswer(
+            sql("SELECT o.id, (SELECT MEASURE(total) FROM mv_schema_metrics metrics " +
+              s"WHERE metrics.id = o.id) AS total $correlated"),
+            sql("SELECT o.id, (SELECT max(v) FROM mv_schema_source source " +
+              s"WHERE source.id = o.id) AS total $correlated"))
+          assert(spark.sessionState.catalog
+            .getTableMetadata(TableIdentifier("mv_schema_metrics")) == metadata)
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: safe binding casts use the ordinary view time zone")(
+    for {
+      useCurrent <- Seq(false, true)
+      scenario <- Seq("dimension", "measure")
+    } yield (useCurrent, scenario)) { case (useCurrent, scenario) =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_LTZ",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withTable("mv_schema_source") {
+        withView("mv_schema_metrics", "mv_schema_ordinary") {
+          val initial = if (scenario == "dimension") {
+            "TIMESTAMP '2020-01-01 00:00:00' AS id, 10 AS v"
+          } else {
+            "1 AS id, TIMESTAMP '2020-01-01 00:00:00' AS v"
+          }
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT " + initial)
+          createMetricView("mv_schema_metrics", MetricView(
+            "0.1", AssetSource("mv_schema_source"), None, Seq(
+              Column("key", DimensionExpression("id"), 0),
+              Column("last", MeasureExpression("max(v)"), 1))))
+          val definition = if (scenario == "measure") {
+            "SELECT max(v) AS last FROM mv_schema_source"
+          } else {
+            "SELECT id AS key FROM mv_schema_source"
+          }
+          sql("CREATE VIEW mv_schema_ordinary WITH SCHEMA BINDING AS " + definition)
+          sql("DROP TABLE mv_schema_source")
+          withSQLConf(
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles",
+            SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> useCurrent.toString) {
+            val replacement = if (scenario == "dimension") {
+              "DATE '2020-01-01' AS id, 10 AS v"
+            } else {
+              "1 AS id, DATE '2020-01-01' AS v"
+            }
+            sql("CREATE TABLE mv_schema_source USING parquet AS SELECT " + replacement)
+            val (ordinaryQuery, metricQuery) = if (scenario == "measure") {
+              "SELECT unix_timestamp(last) AS result FROM mv_schema_ordinary" ->
+                "SELECT unix_timestamp(MEASURE(last)) AS result FROM mv_schema_metrics"
+            } else {
+              "SELECT unix_timestamp(key) AS result FROM mv_schema_ordinary GROUP BY key" ->
+                "SELECT unix_timestamp(key) AS result FROM mv_schema_metrics GROUP BY key"
+            }
+            val expected = sql(ordinaryQuery)
+            checkAnswer(expected, Row(if (useCurrent) 1577865600L else 1577836800L))
+            checkAnswer(sql(metricQuery), expected)
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: dimension expressions use the ordinary view time zone")(
+    Seq(false, true)) { useCurrent =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_LTZ",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      withTable("mv_schema_source") {
+        withView("mv_schema_metrics", "mv_schema_ordinary") {
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            "(TIMESTAMP '2020-01-01 00:00:00'), (TIMESTAMP '2020-01-02 00:00:00') AS t(ts)")
+          createMetricView("mv_schema_metrics", MetricView(
+            "0.1", AssetSource("mv_schema_source"), None, Seq(
+              Column("h", DimensionExpression("hour(ts)"), 0),
+              Column("total", MeasureExpression("count(*)"), 1))))
+          sql("CREATE VIEW mv_schema_ordinary WITH SCHEMA BINDING AS " +
+            "SELECT hour(ts) AS h, count(*) AS total FROM mv_schema_source GROUP BY hour(ts)")
+          withSQLConf(
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles",
+            SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> useCurrent.toString) {
+            val expected = sql("SELECT h, total FROM mv_schema_ordinary")
+            checkAnswer(expected, Row(if (useCurrent) 16 else 0, 2L))
+            checkAnswer(
+              sql("SELECT h, MEASURE(total) FROM mv_schema_metrics GROUP BY h"), expected)
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: measure expressions use the ordinary view ANSI mode")(
+    Seq(false, true)) { useCurrent =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_schema_source") {
+        withView("mv_schema_metrics", "mv_schema_ordinary") {
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            "(9223372036854775807L), (1L) AS t(v)")
+          createMetricView("mv_schema_metrics", MetricView(
+            "0.1", AssetSource("mv_schema_source"), None,
+            Seq(Column("total", MeasureExpression("sum(v)"), 0))))
+          sql("CREATE VIEW mv_schema_ordinary WITH SCHEMA BINDING AS " +
+            "SELECT sum(v) AS total FROM mv_schema_source")
+          withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "false",
+            SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> useCurrent.toString) {
+            Seq("SELECT total FROM mv_schema_ordinary",
+              "SELECT MEASURE(total) FROM mv_schema_metrics").foreach { query =>
+              if (useCurrent) {
+                checkAnswer(sql(query), Row(Long.MinValue))
+              } else {
+                val e = intercept[SparkArithmeticException] {
+                  sql(query).collect()
+                }
+                assert(e.getCondition == "ARITHMETIC_OVERFLOW")
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: definition and reader arithmetic keep separate ANSI modes")(
+    Seq(false, true)) { storedAnsi =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> storedAnsi.toString) {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics") {
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(1, 9223372036854775807L), (2, 1L) AS t(k, v)")
+          createMetricView("mv_scope_metrics", MetricView(
+            "0.1", AssetSource("mv_scope_source"), None, Seq(
+              Column("key", DimensionExpression("k"), 0),
+              Column("total", MeasureExpression("sum(v)"), 1))))
+          withSQLConf(SQLConf.ANSI_ENABLED.key -> (!storedAnsi).toString) {
+            Seq(
+              "SELECT MEASURE(total) FROM mv_scope_metrics" -> storedAnsi,
+              "SELECT MEASURE(total) + 1L FROM mv_scope_metrics WHERE key = 1" ->
+                !storedAnsi).foreach { case (query, shouldOverflow) =>
+              if (shouldOverflow) {
+                val e = intercept[SparkArithmeticException](sql(query).collect())
+                assert(e.getCondition == "ARITHMETIC_OVERFLOW")
+              } else {
+                checkAnswer(sql(query), Row(Long.MinValue))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: missing definitions cannot capture reader variables")(
+    Seq("dimension", "measure")) { scenario =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.DECORRELATE_INNER_QUERY_ENABLED.key -> "true",
+      SQLConf.CASE_SENSITIVE.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics", "mv_scope_wrapper") {
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(1L, 10L), (2L, 20L) AS t(k, mv_scope_missing)")
+          val dimension = if (scenario == "dimension") "mv_scope_missing" else "k"
+          val measure = if (scenario == "measure") "sum(mv_scope_missing)" else "sum(k)"
+          createMetricView("mv_scope_metrics", MetricView(
+            "0.1", AssetSource("mv_scope_source"), None, Seq(
+              Column("key", DimensionExpression(dimension), 0),
+              Column("total", MeasureExpression(measure), 1))))
+          sql("CREATE VIEW mv_scope_wrapper AS " +
+            "SELECT key, MEASURE(total) AS total FROM mv_scope_metrics GROUP BY key")
+          sql("DROP TABLE mv_scope_source")
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(1L, 10L), (2L, 20L) AS t(k, other_v)")
+          sql("DECLARE VARIABLE mv_scope_missing BIGINT DEFAULT 7")
+          try {
+            val outer = "VALUES (1L), (2L) AS o(mv_scope_missing)"
+            val read = "SELECT MEASURE(total) AS total FROM mv_scope_metrics"
+            Seq(
+              read,
+              "SELECT * FROM mv_scope_wrapper",
+              s"SELECT o.mv_scope_missing, ($read) FROM $outer",
+              s"SELECT * FROM $outer, LATERAL ($read)",
+              s"SELECT * FROM $outer WHERE EXISTS ($read)",
+              s"SELECT * FROM $outer WHERE o.mv_scope_missing IN ($read)").foreach { query =>
+              val e = intercept[AnalysisException](sql(query).collect())
+              assert(e.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+              assert(e.getMessageParameters.get("objectName") == "`mv_scope_missing`")
+            }
+          } finally {
+            sql("DROP TEMPORARY VARIABLE mv_scope_missing")
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: wrapper views retain temporary dependency and variable rules")(
+    Seq("dimension", "measure")) { scenario =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.VARIABLES_UNDER_IDENTIFIER_IN_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics", "mv_scope_wrapper") {
+          withUserDefinedFunction("mv_scope_identity" -> true) {
+            spark.udf.register("mv_scope_identity", (x: Long) => x)
+            sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+              "(1L, 10L), (2L, 20L) AS t(k, v)")
+            val dimension = if (scenario == "dimension") "mv_scope_identity(k)" else "k"
+            val measure = if (scenario == "measure") "sum(mv_scope_identity(v))" else "sum(v)"
+            createMetricView("mv_scope_metrics", MetricView(
+              "0.1", AssetSource("mv_scope_source"), None, Seq(
+                Column("key", DimensionExpression(dimension), 0),
+                Column("total", MeasureExpression(measure), 1))))
+            checkError(
+              exception = intercept[AnalysisException] {
+                sql("CREATE VIEW mv_scope_wrapper AS " +
+                  "SELECT key, MEASURE(total) AS total " +
+                  "FROM mv_scope_metrics GROUP BY key")
+              },
+              condition = "INVALID_TEMP_OBJ_REFERENCE",
+              parameters = Map(
+                "obj" -> "VIEW",
+                "objName" -> s"`$SESSION_CATALOG_NAME`.`default`.`mv_scope_wrapper`",
+                "tempObj" -> "FUNCTION",
+                "tempObjName" -> "`mv_scope_identity`"))
+            sql("DECLARE VARIABLE mv_scope_increment BIGINT DEFAULT 7")
+            try {
+              withTempView("mv_scope_temp_wrapper") {
+                sql("CREATE TEMPORARY VIEW mv_scope_temp_wrapper AS " +
+                  "SELECT key, MEASURE(total) + mv_scope_increment AS total " +
+                  "FROM mv_scope_metrics WHERE key = 2 GROUP BY key")
+                checkAnswer(sql("SELECT * FROM mv_scope_temp_wrapper"), Row(2L, 27L))
+              }
+            } finally {
+              sql("DROP TEMPORARY VARIABLE mv_scope_increment")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: SQL functions retain definition scope across aggregate expansion")(
+    Seq("mv_scope_step(sum(v))", "sum(mv_scope_step(v))")) { measure =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION.key -> "true",
+      SQLConf.ANSI_ENABLED.key -> "false") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics") {
+          withUserDefinedFunction("mv_scope_step" -> true) {
+            sql("CREATE TEMPORARY FUNCTION mv_scope_step(x BIGINT) " +
+              "RETURNS BIGINT RETURN x + 1L")
+            sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+              "(1L, 9223372036854775807L), (2L, 1L) AS t(k, v)")
+            createMetricView("mv_scope_metrics", MetricView(
+              "0.1", AssetSource("mv_scope_source"), None, Seq(
+                Column("key", DimensionExpression("mv_scope_step(k)"), 0),
+                Column("total", MeasureExpression(measure), 1))))
+            withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+              val expected = if (measure.startsWith("mv_scope_step")) {
+                Long.MinValue + 1
+              } else {
+                Long.MinValue + 2
+              }
+              checkAnswer(sql("SELECT MEASURE(total) FROM mv_scope_metrics"), Row(expected))
+              checkAnswer(
+                sql("SELECT key, MEASURE(total) FROM mv_scope_metrics GROUP BY key"),
+                Seq(Row(2L, Long.MinValue), Row(3L, 2L)))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: deferred SQL functions retain definition configuration overrides")(
+    Seq(false, true)) { applyOverrides =>
+    val shadow = SQLConf.LEGACY_ALLOW_UDF_PARAMETER_TO_SHADOW_PARAMETERLESS_FUNCTION.key
+    val overrides = SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION.key
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      shadow -> "false",
+      overrides -> "true") {
+      withView("mv_scope_metrics") {
+        withUserDefinedFunction("mv_scope_date" -> true) {
+          sql("CREATE TEMPORARY FUNCTION mv_scope_date(`current_date` DATE) " +
+            "RETURNS DATE RETURN `current_date`")
+          withSQLConf(shadow -> "true", overrides -> applyOverrides.toString) {
+            createMetricView("mv_scope_metrics", MetricView(
+              "0.1", AssetSource(testTableName), None, Seq(
+                Column("key", DimensionExpression("region"), 0),
+                Column("total", MeasureExpression(
+                  "max(mv_scope_date(DATE '2000-01-01'))"), 1))))
+            spark.conf.unset(shadow)
+            spark.conf.unset(overrides)
+            val expected = if (applyOverrides) "DATE '2000-01-01'" else "current_date()"
+            checkAnswer(
+              sql("SELECT MEASURE(total) FROM mv_scope_metrics"), sql(s"SELECT $expected"))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63014: reader grouping SQL functions retain their invocation context") {
+    val shadow = SQLConf.LEGACY_ALLOW_UDF_PARAMETER_TO_SHADOW_PARAMETERLESS_FUNCTION.key
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.APPLY_SESSION_CONF_OVERRIDES_TO_FUNCTION_RESOLUTION.key -> "true",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+      SQLConf.ANSI_ENABLED.key -> "true",
+      shadow -> "false") {
+      withTable("mv_group_source") {
+        withView("mv_group_metrics") {
+          withUserDefinedFunction("mv_group_date" -> true) {
+            sql("CREATE TEMPORARY FUNCTION mv_group_date(`current_date` DATE) " +
+              "RETURNS DATE RETURN `current_date`")
+            sql("CREATE TABLE mv_group_source USING parquet AS SELECT * FROM VALUES " +
+              "(DATE '2000-01-01', 1L), (DATE '2001-01-01', 2L) AS t(k, v)")
+            withSQLConf(shadow -> "true") {
+              createMetricView("mv_group_metrics", MetricView(
+                "0.1", AssetSource("mv_group_source"), None, Seq(
+                  Column("key", DimensionExpression("k"), 0),
+                  Column("total", MeasureExpression("sum(v)"), 1))))
+              spark.conf.unset(shadow)
+              val expected = sql("SELECT mv_group_date(k), sum(v) FROM mv_group_source " +
+                "GROUP BY mv_group_date(k)")
+              checkAnswer(expected, sql("SELECT current_date(), 3L"))
+              checkAnswer(
+                sql("SELECT mv_group_date(key), MEASURE(total) AS total FROM mv_group_metrics " +
+                  "GROUP BY mv_group_date(key)"), expected)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: nondeterministic reader grouping shares selected expressions")(
+    Seq(false, true)) { groupByOrdinal =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.GROUP_BY_ORDINAL.key -> "true",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_group_source") {
+        withView("mv_group_metrics") {
+          // A single input partition keeps the seeded random buckets stable.
+          sql("CREATE TABLE mv_group_source USING parquet AS " +
+            "SELECT id AS k, id AS v FROM range(0, 100, 1, 1)")
+          createMetricView("mv_group_metrics", MetricView(
+            "0.1", AssetSource("mv_group_source"), None, Seq(
+              Column("key", DimensionExpression("k"), 0),
+              Column("total", MeasureExpression("sum(v)"), 1))))
+          val bucket = "CAST(rand(7) * 2 AS INT)"
+          val grouping = if (groupByOrdinal) "1" else bucket
+          val ordinary = sql(s"SELECT $bucket AS bucket, $bucket AS duplicate_bucket, " +
+            s"sum(v) AS total FROM mv_group_source GROUP BY $grouping")
+          checkAnswer(ordinary, Seq(Row(0, 0, 2249L), Row(1, 1, 2701L)))
+          checkAnswer(
+            sql(s"SELECT $bucket AS bucket, $bucket AS duplicate_bucket, " +
+              s"MEASURE(total) AS total FROM mv_group_metrics GROUP BY $grouping"),
+            ordinary)
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: definition expansion retains time-window child plans")(
+    Seq("dimension", "measure")) { scenario =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.TIMESTAMP_TYPE.key -> "TIMESTAMP_LTZ",
+      SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics") {
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(TIMESTAMP '2020-01-01 00:10:00', 1L), " +
+            "(TIMESTAMP '2020-01-01 00:20:00', 2L) AS t(ts, v)")
+          val dimension = if (scenario == "dimension") "window(ts, '1 hour')" else "hour(ts)"
+          val measure = if (scenario == "measure") "max(window(ts, '1 hour').start)" else "sum(v)"
+          createMetricView("mv_scope_metrics", MetricView(
+            "0.1", AssetSource("mv_scope_source"), None, Seq(
+              Column("key", DimensionExpression(dimension), 0),
+              Column("total", MeasureExpression(measure), 1))))
+          if (scenario == "dimension") {
+            checkAnswer(
+              sql("SELECT key, MEASURE(total) FROM mv_scope_metrics GROUP BY key"),
+              sql("SELECT window(ts, '1 hour'), sum(v) FROM mv_scope_source " +
+                "GROUP BY window(ts, '1 hour')"))
+          } else {
+            checkAnswer(
+              sql("SELECT MEASURE(total) FROM mv_scope_metrics"),
+              sql("SELECT TIMESTAMP '2020-01-01 00:00:00'"))
+          }
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: definition functions resolve in the enclosing view's namespace")(
+    Seq("dimension", "measure")) { scenario =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withDatabase("mv_scope_db1", "mv_scope_db2") {
+        Seq("mv_scope_db1" -> 100, "mv_scope_db2" -> 200).foreach { case (db, increment) =>
+          sql(s"CREATE DATABASE $db")
+          sql(s"CREATE FUNCTION $db.mv_scope_add(x BIGINT) RETURNS BIGINT RETURN x + $increment")
+        }
+        sql("CREATE TABLE mv_scope_db1.source USING parquet AS " +
+          "SELECT * FROM VALUES (1L, 10L), (2L, 20L) AS t(k, v)")
+        val dimension = if (scenario == "dimension") "mv_scope_add(k)" else "k"
+        val measure = if (scenario == "measure") "mv_scope_add(sum(v))" else "sum(v)"
+        try {
+          sql("USE mv_scope_db1")
+          createMetricView("metrics", MetricView("0.1", AssetSource("source"), None, Seq(
+            Column("key", DimensionExpression(dimension), 0),
+            Column("total", MeasureExpression(measure), 1))))
+          sql("CREATE VIEW wrapper AS " +
+            "SELECT key, MEASURE(total) AS total FROM metrics GROUP BY key")
+          sql("USE mv_scope_db2")
+          val expected = if (scenario == "dimension") {
+            Seq(Row(101L, 10L), Row(102L, 20L))
+          } else {
+            Seq(Row(1L, 110L), Row(2L, 120L))
+          }
+          checkAnswer(sql("SELECT * FROM mv_scope_db1.wrapper"), expected)
+        } finally {
+          sql("USE default")
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: analytic measures keep their window operators")(
+    Seq(
+      "sum(sum(v)) OVER ()",
+      "sum(sum(v)) OVER (ORDER BY sum(v) ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+      "sum(v) / sum(sum(v)) OVER ()",
+      "sum(sum(v)) OVER () + row_number() OVER (ORDER BY sum(v) DESC)")) { measure =>
+    withSQLConf(
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+      SQLConf.USE_CURRENT_SQL_CONFIGS_FOR_VIEW.key -> "false",
+      SQLConf.ANSI_ENABLED.key -> "true") {
+      withTable("mv_scope_source") {
+        withView("mv_scope_metrics") {
+          sql("CREATE TABLE mv_scope_source USING parquet AS SELECT * FROM VALUES " +
+            "(1L, 10L), (2L, 20L), (2L, 30L) AS t(k, v)")
+          createMetricView("mv_scope_metrics", MetricView(
+            "0.1", AssetSource("mv_scope_source"), None, Seq(
+              Column("key", DimensionExpression("k"), 0),
+              Column("total", MeasureExpression(measure), 1),
+              Column("plain", MeasureExpression("sum(v)"), 2))))
+          Seq("k", "k + 1").foreach { grouping =>
+            val metricGrouping = grouping.replace("k", "key")
+            checkAnswer(
+              sql(s"SELECT $metricGrouping, MEASURE(total), MEASURE(total) + 1, MEASURE(plain) " +
+                s"FROM mv_scope_metrics GROUP BY $metricGrouping"),
+              sql(s"SELECT $grouping, $measure, $measure + 1, sum(v) " +
+                s"FROM mv_scope_source GROUP BY $grouping"))
+          }
+          checkAnswer(
+            sql("SELECT MEASURE(total) FROM mv_scope_metrics"),
+            sql(s"SELECT $measure FROM mv_scope_source"))
+        }
+      }
+    }
+  }
+
+  gridTest("SPARK-63014: unrelated source columns preserve the stored output")(
+    for {
+      sqlSource <- Seq(false, true)
+      addColumn <- Seq(false, true)
+    } yield (sqlSource, addColumn)) { case (sqlSource, addColumn) =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true") {
+      withTable("mv_schema_source") {
+        withView("mv_schema_metrics", "mv_schema_ordinary") {
+          sql("CREATE TABLE mv_schema_source USING parquet AS SELECT * FROM VALUES " +
+            "(1, 10, 1), (1, 2, 1), (2, 40, 1) AS t(id, v, gate)")
+          val source = if (sqlSource) {
+            SQLSource("SELECT * FROM mv_schema_source")
+          } else {
+            AssetSource("mv_schema_source")
+          }
+          createMetricView("mv_schema_metrics", MetricView("0.1", source, None, Seq(
+            Column("id", DimensionExpression("id"), 0),
+            Column("total", MeasureExpression("max(v)"), 1))))
+          val ordinarySource = if (sqlSource) {
+            "(SELECT * FROM mv_schema_source) s"
+          } else {
+            "mv_schema_source"
+          }
+          sql("CREATE VIEW mv_schema_ordinary WITH SCHEMA BINDING AS SELECT id, v FROM " +
+            ordinarySource)
+          sql("DROP TABLE mv_schema_source")
+          val query = if (addColumn) {
+            "SELECT * FROM VALUES (1, 10, 1, 99), (1, 2, 1, 99), (2, 40, 1, 99) " +
+              "AS t(id, v, gate, extra)"
+          } else {
+            "SELECT * FROM VALUES (1, 10), (1, 2), (2, 40) AS t(id, v)"
+          }
+          sql("CREATE TABLE mv_schema_source USING parquet AS " + query)
+          val expected = sql("SELECT id, max(v) AS total FROM mv_schema_ordinary GROUP BY id")
+          val actual = sql("SELECT id, MEASURE(total) AS total " +
+            "FROM mv_schema_metrics GROUP BY id")
+          assert(actual.schema.map(f => (f.name, f.dataType, f.nullable)) ==
+            expected.schema.map(f => (f.name, f.dataType, f.nullable)))
+          checkAnswer(expected, Seq(Row(1, 10), Row(2, 40)))
+          checkAnswer(actual, expected)
         }
       }
     }

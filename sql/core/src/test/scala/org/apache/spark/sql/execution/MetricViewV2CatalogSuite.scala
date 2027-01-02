@@ -23,12 +23,12 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.sql.{AnalysisException, Row}
-import org.apache.spark.sql.catalyst.analysis.{NoSuchViewException, ViewAlreadyExistsException}
+import org.apache.spark.sql.catalyst.analysis.{NoSuchViewException, SchemaUnsupported, ViewAlreadyExistsException}
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog, Relation, RelationCatalog, TableCatalog, TableDependency, TableSummary, View}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.serde.{AssetSource, Column, Constants, DimensionExpression, MeasureExpression, MetricView, MetricViewFactory, SQLSource}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{Metadata, StringType}
+import org.apache.spark.sql.types.{IntegerType, Metadata, StringType}
 import org.apache.spark.tags.DataSourceV2Test
 
 /**
@@ -752,6 +752,47 @@ class MetricViewV2CatalogSuite extends SharedSparkSession {
           "GROUP BY region ORDER BY region"),
         sql(s"SELECT region, sum(count) FROM $fullSourceTableName " +
           "GROUP BY region ORDER BY region"))
+    }
+  }
+
+  gridTest("SPARK-63014: v2 metric view preserves schema binding")(
+    Seq("dimension", "measure")) { scenario =>
+    withSQLConf(
+      SQLConf.VIEW_SCHEMA_BINDING_ENABLED.key -> "true",
+      SQLConf.VIEW_SCHEMA_COMPENSATION.key -> "true") {
+      withTestCatalogTables {
+        val dimension = if (scenario == "dimension") "count" else "region"
+        createMetricView(fullMetricViewName, MetricView(
+          "0.1", AssetSource(fullSourceTableName), None, Seq(
+            Column("key", DimensionExpression(dimension), 0),
+            Column("peak", MeasureExpression("max(count)"), 1))))
+        val info = capturedViewInfo()
+        assert(info.schemaMode() == SchemaUnsupported.toString)
+        val properties = info.properties().asScala.toMap
+        val query = if (scenario == "dimension") {
+          s"SELECT key FROM $fullMetricViewName GROUP BY key"
+        } else {
+          s"SELECT MEASURE(peak) AS peak FROM $fullMetricViewName"
+        }
+        val storedSchema = sql(query).schema
+        sql(s"DROP TABLE $fullSourceTableName")
+        sql(s"CREATE TABLE $fullSourceTableName USING foo AS SELECT * FROM VALUES " +
+          "('region_1', 1Y, 5.0D), ('region_2', 2Y, 10.0D) AS t(region, count, price)")
+        val result = sql(query)
+        assert(result.schema == storedSchema)
+        assert(result.schema.map(_.dataType) == Seq(IntegerType))
+        val rows = if (scenario == "dimension") Seq(Row(1), Row(2)) else Seq(Row(2))
+        checkAnswer(result, rows)
+        sql(s"DROP TABLE $fullSourceTableName")
+        sql(s"CREATE TABLE $fullSourceTableName USING foo AS SELECT * FROM VALUES " +
+          "('region_1', 1L, 5.0D), ('region_2', 2L, 10.0D) AS t(region, count, price)")
+        val error = intercept[AnalysisException] {
+          sql(query).queryExecution.analyzed
+        }
+        assert(error.getCondition == "CANNOT_UP_CAST_DATATYPE")
+        assert(capturedViewInfo().schemaMode() == info.schemaMode())
+        assert(capturedViewInfo().properties().asScala.toMap == properties)
+      }
     }
   }
 

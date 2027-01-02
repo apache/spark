@@ -2308,6 +2308,45 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     }
   }
 
+  gridTest("SPARK-63014: definition analysis restores caller scope after success or failure")(
+      Seq(false, true)) { failDefinition =>
+    withSQLConf(
+      SQLConf.CASE_SENSITIVE.key -> "true",
+      SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> "false",
+      SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false") {
+      val analyzer = getAnalyzer
+      val local = AttributeReference("local", IntegerType)()
+      val outside = AttributeReference("outside", IntegerType)()
+      val input = LocalRelation(local)
+      def project(name: String): Project =
+        Project(Seq(Alias(UnresolvedAttribute(name), "value")()), input)
+
+      AnalysisContext.withOuterPlan(Project(Seq(outside), LocalRelation(outside))) {
+        val enclosing = AnalysisContext.get
+        def analyzeDefinition(): Unit = AnalysisContext.withMetricViewDefinition {
+          val name = if (failDefinition) "outside" else "local"
+          val analyzed = analyzer.executeSameContext(project(name))
+          analyzer.checkAnalysis(analyzed)
+          assert(analyzed.expressions.flatMap(_.references) == Seq(local))
+        }
+
+        if (failDefinition) {
+          val error = intercept[AnalysisException] { analyzeDefinition() }
+          assert(error.getCondition == "UNRESOLVED_COLUMN.WITH_SUGGESTION")
+        } else {
+          analyzeDefinition()
+        }
+        assert(AnalysisContext.get eq enclosing)
+        val caller = analyzer.executeSameContext(project("outside"))
+        assert(caller.resolved)
+        assert(caller.expressions.exists(_.exists {
+          case OuterReference(attribute) => attribute == outside
+          case _ => false
+        }))
+      }
+    }
+  }
+
   test("collect temporary variables from expression roots, subqueries and plan children") {
     def variable(name: String): VariableReference = {
       val identifier = Identifier.of(Array("session"), name)

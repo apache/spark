@@ -21,11 +21,13 @@ import scala.collection.mutable
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.catalog.UserDefinedFunction.SQL_CONFIG_PREFIX
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Measure}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.METRIC_VIEW_PLACEHOLDER
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.metricview.logical.{DimensionInputColumn, InputColumn, MeasureInputColumn, MetricViewPlaceholder, ResolvedMetricView}
 import org.apache.spark.sql.types.DataType
 
@@ -162,7 +164,7 @@ import org.apache.spark.sql.types.DataType
  * The rule operates on unresolved plans and transforms [[MetricViewPlaceholder]] nodes
  * into resolved logical plans that can be further optimized and executed.
  */
-case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
+case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] with AliasHelper {
   override def apply(plan: LogicalPlan): LogicalPlan = {
     if (!plan.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
       return plan
@@ -212,22 +214,95 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
           // add an alias to the source column so they are stable with DeduplicateRelation
           Alias(attr, attr.name)()
         }
+        val analyzer = RunningAnalyzerRegistry.get().getOrElse(session.sessionState.analyzer)
+        val metadata = metricView.metadata
+        def resolveDefinitions(definition: LogicalPlan): LogicalPlan = {
+          SQLConf.withExistingConf(View.effectiveSQLConf(
+            metadata.viewSQLConfigs,
+            isTempView = false,
+            createSparkVersion = metadata.createVersion)) {
+            AnalysisContext.withMetricViewDefinition {
+              // Resolve SQL function calls here; expand their bodies in the reading query.
+              SQLFunctionContext.withSQLFunction {
+                val analyzed = analyzer.executeSameContext(definition)
+                analyzer.checkAnalysis(analyzed)
+                val captureFunctionConf: PartialFunction[Expression, Expression] = {
+                  case f: SQLFunctionExpression =>
+                    val functionConf = Analyzer.buildSQLFunctionConf(
+                      f.function, applySessionOverrides = true, alwaysSetAnsiValue = false)
+                    // Keep calls with different effective settings distinct during rewriting.
+                    val properties = f.function.properties ++ functionConf.getAllConfs.map {
+                      case (key, value) => (SQL_CONFIG_PREFIX + key) -> value
+                    }
+                    f.setTagValue(
+                      SQLFunctionExpression.METRIC_VIEW_DEFINITION_CONF, SQLConf.get)
+                    val resolved = f.copy(
+                      function = f.function.copy(properties = properties))
+                    resolved.copyTagsFrom(f)
+                    resolved
+                }
+                inlineWindows(analyzed) match {
+                  case a: Aggregate =>
+                    // Grouping expressions belong to the reader, including their function context.
+                    a.copy(
+                      aggregateExpressions = a.aggregateExpressions.map(
+                        _.transform(captureFunctionConf).asInstanceOf[NamedExpression]),
+                      child = a.child.transformAllExpressions(captureFunctionConf))
+                  case other => other.transformAllExpressions(captureFunctionConf)
+                }
+              }
+            }
+          }
+        }
+        // Bind definitions without revisiting the reading query under stored settings.
+        val dimensionInput = LocalRelation(sourceOutput)
+        val resolvedDimensions = resolveDefinitions(
+          Project(sourceProjList ++ dimensionExprs, dimensionInput))
         val withDimensions = node.transformDownWithPruning(
           _.containsPattern(METRIC_VIEW_PLACEHOLDER)) {
           case mv: MetricViewPlaceholder
             if mv.metadata.identifier == metricView.metadata.identifier =>
             ResolvedMetricView(
               mv.metadata.fullIdent,
-              Project(sourceProjList ++ dimensionExprs, mv.child)
+              resolvedDimensions.transformDown {
+                case input if input eq dimensionInput => mv.child
+              }
             )
         }
 
         // step 3: resolve the measure references in Aggregate node
-        withDimensions match {
-          case aggregate: Aggregate => transformAggregateWithMeasures(
-            aggregate,
-            measures
-          )
+        // Share reader grouping keys with selected copies before analyzing definitions separately.
+        PullOutNondeterministic(withDimensions) match {
+          case aggregate: Aggregate =>
+            val referencedIds = aggregate.aggregateExpressions.flatMap(_.collect {
+              case AggregateExpression(Measure(a: AttributeReference), _, _, _, _) => a.exprId
+            }).toSet
+            val referencedMeasures = measures.filter(m => referencedIds.contains(m.exprId))
+            if (referencedMeasures.isEmpty) {
+              aggregate
+            } else {
+              val measureInput = LocalRelation(aggregate.child.output)
+              val definition = Aggregate(
+                aggregate.groupingExpressions,
+                referencedMeasures.map(_.namedExpr),
+                measureInput)
+              resolveDefinitions(definition) match {
+                case a: Aggregate =>
+                  val resolvedMeasures = referencedMeasures.zip(a.aggregateExpressions).map {
+                    case (measure, alias: Alias) => measure.copy(expr = alias.child)
+                    case (_, other) => throw SparkException.internalError(
+                      "Unexpected metric measure expression: " + other)
+                  }
+                  val child = a.child.transformDown {
+                    case input if input eq measureInput => aggregate.child
+                  }
+                  transformAggregateWithMeasures(
+                    aggregate.copy(groupingExpressions = a.groupingExpressions, child = child),
+                    resolvedMeasures)
+                case other => throw SparkException.internalError(
+                  "Unexpected metric measure plan: " + other)
+              }
+            }
           case other =>
             throw SparkException.internalError("ran into unexpected node: " + other)
         }
@@ -271,6 +346,30 @@ case class ResolveMetricView(session: SparkSession) extends Rule[LogicalPlan] {
       }
     }
     (dimensions.toSeq, measures.toSeq)
+  }
+
+  /**
+   * Folds the operators that window extraction puts above a measure aggregate back into its
+   * expressions, so that the reading query extracts the windows after substituting the measures.
+   * Returns any other plan unchanged.
+   */
+  private def inlineWindows(plan: LogicalPlan): LogicalPlan = {
+    def inline(a: Aggregate, exprs: Seq[NamedExpression]): Seq[NamedExpression] = {
+      val aliases = getAliasMap(a.aggregateExpressions)
+      exprs.map(replaceAliasButKeepName(_, aliases))
+    }
+    plan match {
+      case Project(projectList, child) => inlineWindows(child) match {
+        case a: Aggregate => a.copy(aggregateExpressions = inline(a, projectList))
+        case _ => plan
+      }
+      case w: Window => inlineWindows(w.child) match {
+        case a: Aggregate => a.copy(aggregateExpressions =
+          a.aggregateExpressions ++ inline(a, w.windowExpressions))
+        case _ => plan
+      }
+      case other => other
+    }
   }
 
   private def transformAggregateWithMeasures(

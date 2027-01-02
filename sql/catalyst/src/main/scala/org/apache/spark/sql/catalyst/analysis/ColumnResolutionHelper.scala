@@ -358,6 +358,8 @@ trait ColumnResolutionHelper extends Logging with DataTypeErrorsBase {
   protected def resolveVariables(
       e: Expression,
       skip: UnresolvedAttribute => Boolean = _ => false): Expression = {
+    if (AnalysisContext.get.isMetricViewDefinition) return e
+
     val variableResolution =
       new VariableResolution(catalogManager.tempVariableManager, catalogManager)
 

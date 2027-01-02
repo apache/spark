@@ -234,6 +234,8 @@ case class AnalysisContext(
     // whole query. The body of a SQL function that the subquery calls is not such a plan, also
     // when it resolves names against `outerPlan`.
     isSubqueryPlan: Boolean = false,
+    // Missing definition columns must not bind variables from the reading query.
+    isMetricViewDefinition: Boolean = false,
     collation: Option[String] = None,
     // Whether the plan under analysis defines a view, i.e. stores the text of a query that is
     // analyzed again when the view is read: CREATE VIEW, ALTER VIEW ... AS, and CACHE TABLE ...
@@ -390,6 +392,7 @@ object AnalysisContext {
         None
       },
       isSubqueryPlan = false,
+      isMetricViewDefinition = false,
       collation = function.collation,
       // A temporary SQL function has no database, see `SessionCatalog.registerUserDefinedFunction`.
       isPersistentSQLFunctionBody = function.name.database.nonEmpty,
@@ -421,6 +424,16 @@ object AnalysisContext {
     reset()
     set(get.copy(isDefault = false))
     try f finally { set(originContext) }
+  }
+
+  def withMetricViewDefinition[A](f: => A): A = {
+    val originContext = value.get()
+    set(originContext.copy(
+      isDefault = false,
+      outerPlan = None,
+      isSubqueryPlan = false,
+      isMetricViewDefinition = true))
+    try withoutSuppliedObjects(f) finally { set(originContext) }
   }
 
   def withOuterPlan[A](outerPlan: LogicalPlan)(f: => A): A = {
@@ -719,18 +732,20 @@ class Analyzer(
   }
 
   override def execute(plan: LogicalPlan): LogicalPlan = {
-    AnalysisContext.withNewAnalysisContext {
-      val analyzed = if (AnalysisContext.definesView(plan)) {
-        AnalysisContext.withViewDefinition(executeSameContext(plan))
-      } else {
-        executeSameContext(plan)
+    RunningAnalyzerRegistry.create(this).runWith {
+      AnalysisContext.withNewAnalysisContext {
+        val analyzed = if (AnalysisContext.definesView(plan)) {
+          AnalysisContext.withViewDefinition(executeSameContext(plan))
+        } else {
+          executeSameContext(plan)
+        }
+        OptionalReferences.markResolvedNullReference(plan, analyzed)
+        analyzed
       }
-      OptionalReferences.markResolvedNullReference(plan, analyzed)
-      analyzed
     }
   }
 
-  private def executeSameContext(plan: LogicalPlan): LogicalPlan =
+  private[sql] def executeSameContext(plan: LogicalPlan): LogicalPlan =
     runWithSessionConf(super.execute(plan))
 
   /**
@@ -3218,6 +3233,14 @@ class Analyzer(
      * Resolve a SQL function expression as a logical plan check if it can be analyzed.
      */
     private def resolve(f: SQLFunctionExpression): LogicalPlan = {
+      f.getTagValue(SQLFunctionExpression.METRIC_VIEW_DEFINITION_CONF) match {
+        case Some(definitionConf) =>
+          SQLConf.withExistingConf(definitionConf) { resolveInContext(f) }
+        case None => resolveInContext(f)
+      }
+    }
+
+    private def resolveInContext(f: SQLFunctionExpression): LogicalPlan = {
       // Validate the SQL function input.
       checkFunctionInput(f)
       val plan = v1SessionCatalog.makeSQLFunctionPlan(f.name, f.function, f.inputs)
@@ -3311,7 +3334,9 @@ class Analyzer(
           exprToAdd.toAttribute
         case f: SQLFunctionExpression =>
           val newInputs = f.inputs.map(extractAndRewrite(_, extractedExprs))
-          f.copy(inputs = newInputs)
+          val rewritten = f.copy(inputs = newInputs)
+          rewritten.copyTagsFrom(f)
+          rewritten
         case o => o.mapChildren(extractAndRewrite(_, extractedExprs))
       }
       newExpr.asInstanceOf[T]
