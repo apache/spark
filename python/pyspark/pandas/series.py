@@ -4379,7 +4379,9 @@ class Series(Frame, IndexOpsMixin, Generic[T]):
             null_func = (
                 PySparkColumn.desc_nulls_first if nulls_first else PySparkColumn.desc_nulls_last
             )
-        sort_col = null_func(self.spark.column)
+        # A Spark column can contain both NaN and SQL null. Rank them as one missing group.
+        value_col = self._dtype_op.nan_to_null(self).spark.column
+        sort_col = null_func(value_col)
         nat_order_col = F.col(NATURAL_ORDER_COLUMN_NAME).asc()
 
         if method == "first":
@@ -4410,7 +4412,7 @@ class Series(Frame, IndexOpsMixin, Generic[T]):
             )
 
             window2 = Window.partitionBy(
-                cast("List[ColumnOrName]", [self.spark.column]) + list(part_cols)
+                cast("List[ColumnOrName]", [value_col]) + list(part_cols)
             ).rowsBetween(Window.unboundedPreceding, Window.unboundedFollowing)
             scol = stat_func(F.row_number().over(window1)).over(window2)
 
@@ -4419,19 +4421,17 @@ class Series(Frame, IndexOpsMixin, Generic[T]):
             if method == "dense":
                 # For dense ranking, pct denominator is the number of distinct values.
                 if na_option == "keep":
-                    denom = F.max(F.when(self.spark.column.isNotNull(), scol)).over(
-                        partition_window
-                    )
+                    denom = F.max(F.when(value_col.isNotNull(), scol)).over(partition_window)
                 else:
                     denom = F.max(scol).over(partition_window)
             elif na_option == "keep":
-                denom = F.count(self.spark.column).over(partition_window)
+                denom = F.count(value_col).over(partition_window)
             else:
                 denom = F.count(F.lit(1)).over(partition_window)
             scol = scol / denom.cast(DoubleType())
 
         if na_option == "keep":
-            scol = F.when(self.spark.column.isNotNull(), scol)
+            scol = F.when(value_col.isNotNull(), scol)
 
         return self._with_new_scol(scol.cast(DoubleType()))
 

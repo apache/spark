@@ -363,6 +363,22 @@ class FrameComputeMixin:
         with self.assertRaisesRegex(ValueError, "No axis named"):
             psdf.rank(axis=2)
 
+    def test_rank_spark_nan_and_null(self):
+        # Creating from pandas would convert NaN to SQL null before ranking.
+        sdf = self.spark.createDataFrame(
+            [(0, 1.0), (1, float("nan")), (2, None)], "idx long, value double"
+        )
+        psdf = sdf.pandas_api(index_col="idx")
+        pdf = psdf.to_pandas()
+
+        self.assert_eq(pdf.rank().sort_index(), psdf.rank().sort_index())
+        self.assert_eq(pdf.rank(pct=True).sort_index(), psdf.rank(pct=True).sort_index())
+        for na_option in ["top", "bottom"]:
+            self.assert_eq(
+                pdf.rank(na_option=na_option).sort_index(),
+                psdf.rank(na_option=na_option).sort_index(),
+            )
+
     def test_rank_pct_na_option(self):
         pdf = pd.DataFrame(
             {"A": [1, 2, np.nan, 3], "B": [4, np.nan, 2, 1]},
