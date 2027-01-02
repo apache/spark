@@ -2679,6 +2679,15 @@ class SparkContext(config: SparkConf) extends Logging {
     Utils.tryLogNonFatalError {
       FallbackStorage.cleanUp(_conf, _hadoopConfiguration)
     }
+    Utils.tryLogNonFatalError {
+      checkpointDir.foreach { dir =>
+        val path = new Path(dir)
+        val fs = path.getFileSystem(_hadoopConfiguration)
+        if (fs.exists(path)) {
+          fs.delete(path, true)
+        }
+      }
+    }
     // Close the credential provider loader created by the OIDC selection phase. SparkContext is
     // the single owner: UserCredentialManager.stop() no longer closes it. This covers every
     // path, including a normal run (the resolution phase used this same loader), a
