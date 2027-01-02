@@ -45,12 +45,16 @@ case class ProjectionOverSchema(schema: StructType, output: AttributeSet) {
         }
       case a: GetArrayStructFields =>
         getProjection(a.child).map(p => (p, p.dataType)).map {
-          case (projection, ArrayType(projSchema @ StructType(_), _)) =>
+          case (projection, ArrayType(projType @ StructLike(_), _)) =>
             // For case-sensitivity aware field resolution, we should take `ordinal` which
             // points to correct struct field, because `ExtractValue` actually does column
             // name resolving correctly.
-            val selectedField = a.child.dataType.asInstanceOf[ArrayType]
-              .elementType.asInstanceOf[StructType](a.ordinal)
+            val ArrayType(StructLike(fields), _) = a.child.dataType: @unchecked
+            val selectedField = fields(a.ordinal)
+            val projSchema = projType match {
+              case o: SqlObjectType => o.toStructType
+              case s: StructType => s
+            }
             val prunedField = projSchema(selectedField.name)
             GetArrayStructFields(projection,
               prunedField.copy(name = a.field.name),

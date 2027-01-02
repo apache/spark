@@ -26,10 +26,12 @@ import scala.util.Random
 import org.apache.spark.{QueryContextType, SparkArithmeticException, SparkArrayIndexOutOfBoundsException, SparkException, SparkNumberFormatException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.{ExtendedAnalysisException, InternalRow}
 import org.apache.spark.sql.catalyst.analysis.FunctionRegistry
+import org.apache.spark.sql.catalyst.encoders.ExpressionEncoder
 import org.apache.spark.sql.catalyst.expressions.{ArrayExists, AttributeReference, CaseWhen, Expression, If, Literal, RowValueReadInPlace, UnaryExpression, UniformIntegralDraw}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LocalRelation, OneRowRelation, Project, SerializeFromObject}
+import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{withDefaultTimeZone, UTC}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connector.catalog.{BufferedRows, CatalogV2Util, Identifier, InMemoryBaseTable, InMemoryCatalog, TableInfo}
@@ -611,11 +613,81 @@ class DataFrameFunctionsSuite extends SharedSparkSession {
           Row(Seq("x", "y"), 1))
         checkAnswer(d.selectExpr("filter(arr, x -> x.o.a > 1)", "exists(arr, x -> x.o.b = 'x')"),
           Row(Seq(Row(Row(2, "y"), 20)), true))
+        checkAnswer(d.selectExpr("objs.b", "arr.o.a"), Row(Seq("z"), Seq(1, 2)))
       }
-      // Collection-wide extraction is not supported on ARRAY<OBJECT>: the name is an array index.
-      val e = intercept[AnalysisException](df.selectExpr("objs.a"))
-      assert(e.getCondition == "DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE", e.getMessage)
-      assert(e.messageParameters("sqlExpr") == "\"objs[a]\"", e.getMessage)
+    }
+  }
+
+  test("SPARK-63537: field access on arrays of OBJECT with both analyzers and codegen modes") {
+    val inner = Array(StructField("x", IntegerType, nullable = false))
+    def fields(objects: Boolean): Array[StructField] = {
+      def element(fields: Array[StructField]): DataType =
+        if (objects) SqlObjectType(fields) else StructType(fields)
+      Array(
+        StructField("A", LongType, nullable = false),
+        StructField("b", StringType, nullable = true),
+        StructField("o", element(inner), nullable = true),
+        StructField("os", ArrayType(element(inner), containsNull = false), nullable = false))
+    }
+    val data = Seq(
+      Row(Seq(Row(1L, "x", Row(3), Seq(Row(4), Row(5))), null, Row(2L, null, null, Nil))),
+      Row(Nil),
+      Row(null))
+    def create(view: String, elementType: DataType): Unit = {
+      val schema = new StructType().add("arr", ArrayType(elementType))
+      val toRow = ExpressionEncoder(schema).createSerializer()
+      // A LocalRelation keeps the plan within what the single-pass analyzer supports.
+      Dataset.ofRows(spark, LocalRelation(toAttributes(schema), data.map(toRow(_).copy())))
+        .createOrReplaceTempView(view)
+    }
+    withTempView("t", "s") {
+      create("t", SqlObjectType(fields(objects = true)))
+      create("s", StructType(fields(objects = false)))
+      for {
+        singlePass <- Seq(false, true)
+        (wholeStage, factoryMode) <- Seq(("false", "NO_CODEGEN"), ("true", "CODEGEN_ONLY"))
+        view <- Seq("t", "s")
+      } withSQLConf(
+          SQLConf.OBJECT_TYPE_ENABLED.key -> "true",
+          SQLConf.CASE_SENSITIVE.key -> "false",
+          // `arr[0]` of an empty array is NULL.
+          SQLConf.ANSI_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage,
+          SQLConf.CODEGEN_FACTORY_MODE.key -> factoryMode,
+          SQLConf.ANALYZER_DUAL_RUN_LEGACY_AND_SINGLE_PASS_RESOLVER.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED_TENTATIVELY.key -> "false",
+          SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_ENABLED.key -> singlePass.toString) {
+        val q = sql(s"SELECT arr.a, $view.arr.`b`, arr.o.x, arr.os[0].x, arr[0].os.x FROM $view")
+        assert(q.schema.map(_.dataType) == Seq(
+          ArrayType(LongType), ArrayType(StringType), ArrayType(IntegerType),
+          ArrayType(IntegerType, containsNull = false),
+          ArrayType(IntegerType, containsNull = false)))
+        // The RDD check goes through a deserializer the single-pass analyzer does not support.
+        QueryTest.checkAnswer(q, Seq(
+          Row(Seq(1L, null, 2L), Seq("x", null, null), Seq(3, null, null), Seq(4, 5), Seq(4, 5)),
+          Row(Nil, Nil, Nil, null, null),
+          Row(null, null, null, null, null)), checkToRDD = false)
+        QueryTest.checkAnswer(
+          spark.table(view).select(col("arr.a"), col("arr").getField("b"), col("arr")("o")("x")),
+          Seq(
+            Row(Seq(1L, null, 2L), Seq("x", null, null), Seq(3, null, null)),
+            Row(Nil, Nil, Nil),
+            Row(null, null, null)), checkToRDD = false)
+        val missing = intercept[AnalysisException](
+          spark.table(view).select(col("arr").getField("missing")))
+        assert(missing.getCondition == "FIELD_NOT_FOUND")
+        assert(missing.messageParameters ==
+          Map("fieldName" -> "`missing`", "fields" -> "`A`, `b`, `o`, `os`"))
+        withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+          QueryTest.checkAnswer(
+            sql(s"SELECT arr.A FROM $view WHERE size(arr) > 0"), Seq(Row(Seq(1L, null, 2L))),
+            checkToRDD = false)
+          // The analyzers report different errors, for a STRUCT as well.
+          val e = intercept[AnalysisException](sql(s"SELECT arr.a FROM $view"))
+          assert(e.getCondition ==
+            (if (singlePass) "UNRESOLVED_COLUMN.WITH_SUGGESTION" else "FIELD_NOT_FOUND"))
+        }
+      }
     }
   }
 
