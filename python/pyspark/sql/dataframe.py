@@ -3470,6 +3470,16 @@ class DataFrame:
             if not ascending:
                 _cols = [c.desc() for c in _cols]
         elif isinstance(ascending, list):
+            if len(ascending) != len(_cols):
+                raise PySparkValueError(
+                    errorClass="LENGTH_SHOULD_BE_THE_SAME",
+                    messageParameters={
+                        "arg1": "cols",
+                        "arg2": "ascending",
+                        "arg1_length": str(len(_cols)),
+                        "arg2_length": str(len(ascending)),
+                    },
+                )
             _cols = [c if asc else c.desc() for asc, c in zip(ascending, _cols)]
         else:
             raise PySparkTypeError(

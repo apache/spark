@@ -539,6 +539,30 @@ class DataFrameTestsMixin:
             },
         )
 
+    def test_sort_ascending_length_mismatch(self):
+        df = self.spark.createDataFrame([(1, 2), (1, 1), (0, 3)], ["a", "b"])
+        for sort in (df.sort, df.orderBy, df.sortWithinPartitions):
+            for cols in (("a", "b"), (["a", "b"],), (df.a, df.b), (1, 2)):
+                for ascending in ([], [True], [True, False, True]):
+                    with self.subTest(sort=sort.__name__, cols=cols, ascending=ascending):
+                        with self.assertRaises(PySparkValueError) as pe:
+                            sort(*cols, ascending=ascending)
+                        self.check_error(
+                            exception=pe.exception,
+                            errorClass="LENGTH_SHOULD_BE_THE_SAME",
+                            messageParameters={
+                                "arg1": "cols",
+                                "arg2": "ascending",
+                                "arg1_length": "2",
+                                "arg2_length": str(len(ascending)),
+                            },
+                        )
+
+        self.assertEqual(
+            df.sort("a", "b", ascending=[True, False]).collect(),
+            [Row(a=0, b=3), Row(a=1, b=2), Row(a=1, b=1)],
+        )
+
     def test_with_columns_renamed_with_duplicated_names(self):
         df1 = self.spark.createDataFrame([(1, "v1")], ["id", "value"])
         df2 = self.spark.createDataFrame([(1, "x", "v2")], ["id", "a", "value"])
