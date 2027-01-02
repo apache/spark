@@ -32,10 +32,7 @@ import org.apache.spark.util.ArrayImplicits._
  *
  * @param changeArgs The CDC flow configuration.
  * @param resolvedSequencingType The post-analysis [[DataType]] of the sequencing column, derived
- *                               from the flow's resolved DataFrame at flow setup time. Its nested
- *                               fields must be nullable: the aggregates and the target table that
- *                               sequences are read from don't keep NOT NULL, and a cast can't
- *                               add it back.
+ *                               from the flow's resolved DataFrame at flow setup time.
  * @param reconciliationStrategy Strategy used to reconcile the microbatch. In the default AutoCDC
  *                               execution mode an event wins wholesale and all columns share its
  *                               row-level version. Modes such as ignore-null can reconcile leaves
@@ -47,13 +44,20 @@ case class Scd1BatchProcessor(
     resolvedSequencingType: DataType,
     reconciliationStrategy: Scd1ReconciliationStrategy = Scd1RowLevelReconciliation) {
 
+  /**
+   * [[resolvedSequencingType]] with all nested fields nullable, the type that the intermediate
+   * DataFrames use for sequences. Aggregates and tables don't always keep NOT NULL of the fields
+   * of a struct sequence, and a cast can't add it back.
+   */
+  private val nullableSequencingType: DataType = resolvedSequencingType.asNullable
+
   /** Reconciles a validated CDC microbatch into the form consumed by the table merges. */
   private[autocdc] def reconcileMicrobatch(
       validatedBatchDf: DataFrame,
       auxiliaryTableDf: DataFrame): DataFrame =
     reconciliationStrategy.reconcileMicrobatch(
       changeArgs = changeArgs,
-      resolvedSequencingType = resolvedSequencingType,
+      resolvedSequencingType = nullableSequencingType,
       validatedBatchDf = validatedBatchDf,
       auxiliaryTableDf = auxiliaryTableDf
     )

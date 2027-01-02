@@ -29,6 +29,7 @@ import org.apache.spark.sql.pipelines.autocdc.{
 }
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.StructType
 
 /**
  * End-to-end smoke tests for AutoCDC SCD Type 2 flows running within a single pipeline: one
@@ -196,15 +197,15 @@ class AutoCdcScd2SinglePipelineSuite
     (name, sequencing) <- Seq(
       "a struct column" -> functions.col("s"),
       "a struct of columns" -> functions.struct("ts", "idx"))
-    declaredTarget <- Seq(false, true)
+    target <- Seq("new", "existing", "declared")
   } test(s"SPARK-63128: SCD2: sequencing by $name with NOT NULL fields, " +
-      s"declaredTarget = $declaredTarget") {
+      s"$target target") {
     val sequencingType = "STRUCT<ts: BIGINT NOT NULL, idx: INT NOT NULL>"
-    if (declaredTarget) {
-      spark.sql(
-        s"CREATE TABLE $catalog.$namespace.target (id INT NOT NULL, ts BIGINT NOT NULL, " +
-        s"idx INT NOT NULL, deleted BOOLEAN NOT NULL, s $sequencingType NOT NULL, " +
-        s"${scd2MetadataDdl.replace("BIGINT", sequencingType)})")
+    val targetDdl = "id INT NOT NULL, ts BIGINT NOT NULL, idx INT NOT NULL, " +
+      s"deleted BOOLEAN NOT NULL, s $sequencingType NOT NULL, " +
+      scd2MetadataDdl.replace("BIGINT", sequencingType)
+    if (target == "existing") {
+      spark.sql(s"CREATE TABLE $catalog.$namespace.target ($targetDdl)")
     }
     val stream = MemoryStream[(Int, Long, Int, Boolean)]
     val source = stream.toDF().toDF("id", "ts", "idx", "deleted")
@@ -218,7 +219,8 @@ class AutoCdcScd2SinglePipelineSuite
         keys = Seq("id"),
         sequencing = sequencing,
         deleteCondition = Some(functions.col("deleted")),
-        scdType = ScdType.Type2))
+        scdType = ScdType.Type2,
+        specifiedSchema = Option.when(target == "declared")(StructType.fromDDL(targetDdl))))
     }
 
     // The second event of key 1 is older than the first.
@@ -238,5 +240,21 @@ class AutoCdcScd2SinglePipelineSuite
         Row(1, Row(1L, 2), Row(2L, 1)),
         Row(1, Row(2L, 1), null),
         Row(2, Row(1L, 1), Row(2L, 1))))
+    // A schema that the pipeline declares stays as it is. For an existing table without one, the
+    // pipeline makes all fields nullable, but keeps the types.
+    val targetSchema = spark.table(s"$catalog.$namespace.target").schema
+    target match {
+      case "declared" => assert(targetSchema === StructType.fromDDL(targetDdl))
+      case "existing" => assert(targetSchema === StructType.fromDDL(targetDdl).asNullable)
+      case _ =>
+    }
+    // Both tables record sequences with the same type, except for NOT NULL.
+    val auxiliarySchema = spark.table(auxTableNameFor("target")).schema
+    Seq(
+      Scd2BatchProcessor.startAtColName,
+      Scd2BatchProcessor.endAtColName,
+      AutoCdcReservedNames.cdcMetadataColName).foreach { col =>
+      assert(auxiliarySchema(col).dataType.asNullable === targetSchema(col).dataType.asNullable)
+    }
   }
 }

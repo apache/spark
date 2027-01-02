@@ -36,14 +36,18 @@ import org.apache.spark.util.ArrayImplicits._
  *
  * @param changeArgs The CDC flow configuration.
  * @param resolvedSequencingType The post-analysis [[DataType]] of the sequencing column, derived
- *                               from the flow's resolved DataFrame at flow setup time. Its nested
- *                               fields must be nullable: the aggregates and the target table that
- *                               sequences are read from don't keep NOT NULL, and a cast can't
- *                               add it back.
+ *                               from the flow's resolved DataFrame at flow setup time.
  */
 case class Scd2BatchProcessor(
     changeArgs: ChangeArgs,
     resolvedSequencingType: DataType) {
+
+  /**
+   * [[resolvedSequencingType]] with all nested fields nullable, the type that the intermediate
+   * DataFrames use for sequences. Aggregates and tables don't always keep NOT NULL of the fields
+   * of a struct sequence, and a cast can't add it back.
+   */
+  private val nullableSequencingType: DataType = resolvedSequencingType.asNullable
 
   /**
    * Backtick-quoted key column names. Use when the name flows through an expression parser
@@ -164,7 +168,7 @@ case class Scd2BatchProcessor(
   private def extendMicrobatchRowsWithStartAt(microbatchDf: DataFrame): DataFrame = {
     microbatchDf.withColumn(
       colName = Scd2BatchProcessor.startAtColName,
-      col = changeArgs.sequencing.cast(resolvedSequencingType)
+      col = changeArgs.sequencing.cast(nullableSequencingType)
     )
   }
 
@@ -186,7 +190,7 @@ case class Scd2BatchProcessor(
           case None =>
             F.lit(null)
         }
-      ).cast(resolvedSequencingType)
+      ).cast(nullableSequencingType)
     )
   }
 
@@ -202,7 +206,7 @@ case class Scd2BatchProcessor(
       col = Scd2BatchProcessor.constructCdcMetadataCol(
         recordStartAt = changeArgs.sequencing,
         versionMap = F.lit(null),
-        sequencingType = resolvedSequencingType
+        sequencingType = nullableSequencingType
       )
     )
   }
@@ -586,11 +590,11 @@ case class Scd2BatchProcessor(
           withOriginalSchemaPreserved(
             colName,
             Scd2BatchProcessor.constructCdcMetadataCol(
-              recordStartAt = F.lit(null).cast(resolvedSequencingType),
+              recordStartAt = F.lit(null).cast(nullableSequencingType),
               // Decomposition tails are synthetic rows that carry no column-level authorship; they
               // are instead row wide delete markers. They should always hold a null version map.
               versionMap = F.lit(null),
-              sequencingType = resolvedSequencingType
+              sequencingType = nullableSequencingType
             )
           )
         case colName =>
@@ -861,7 +865,7 @@ case class Scd2BatchProcessor(
       )
 
     val finalStartAt =
-      F.when(isDecompositionTail, F.lit(null).cast(resolvedSequencingType))
+      F.when(isDecompositionTail, F.lit(null).cast(nullableSequencingType))
         .when(isUpsertRepresentingRow, runStartAt)
         .otherwise(startAtCol)
 
@@ -876,7 +880,7 @@ case class Scd2BatchProcessor(
         // land in the target table (the run tail) versus the aux table (interior no-op rows)
         // happens in a later transform (SPARK-57378), keyed off the reconciled run shape rather
         // than `endAt` alone. A run therefore never fully disappears from the target.
-        .when(currentIsNoOpUpsertWithNext, F.lit(null).cast(resolvedSequencingType))
+        .when(currentIsNoOpUpsertWithNext, F.lit(null).cast(nullableSequencingType))
         // The row already closes strictly before the next event (e.g., a tombstone or a
         // closed upsert that ended before the next event arrived), so there is nothing to
         // re-close.
@@ -1164,7 +1168,7 @@ case class Scd2BatchProcessor(
             // Tombstone rows carry no column-level authorship; they are instead row wide delete
             // markers. They should always hold a null version map.
             versionMap = F.lit(null),
-            sequencingType = resolvedSequencingType
+            sequencingType = nullableSequencingType
           )
         ).otherwise(F.col(c)).as(c, metadata)
       case c if c == Scd2BatchProcessor.startAtColName =>
