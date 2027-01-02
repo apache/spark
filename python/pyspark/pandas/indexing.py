@@ -1650,7 +1650,10 @@ class iLocIndexer(LocIndexerLike):
             step = 1
 
         if start is None and step == 1:
-            return None, stop, None
+            if stop is None or stop <= np.iinfo(np.int32).max:
+                return None, stop, None
+            if stop > np.iinfo(np.int64).max:
+                return None, None, None
 
         sdf = self._internal.spark_frame
         sequence_scol = sdf[self._sequence_col]
