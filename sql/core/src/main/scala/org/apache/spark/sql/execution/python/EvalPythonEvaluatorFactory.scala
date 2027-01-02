@@ -27,7 +27,7 @@ import org.apache.spark.internal.config.Python.PYTHON_UDF_PIPELINED_EXECUTION
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.execution.python.EvalPythonExec.ArgumentMetadata
-import org.apache.spark.sql.types.{DataType, StructField, StructType}
+import org.apache.spark.sql.types.{StructField, StructType}
 import org.apache.spark.util.Utils
 
 /**
@@ -56,53 +56,54 @@ abstract class EvalPythonEvaluatorFactory(
   override def createEvaluator(): PartitionEvaluator[InternalRow, InternalRow] =
     new EvalPythonPartitionEvaluator
 
+  private def collectFunctions(
+      udf: PythonUDF): ((ChainedPythonFunctions, Long), Seq[Expression]) = {
+    udf.children match {
+      case Seq(u: PythonUDF) =>
+        val ((chained, _), children) = collectFunctions(u)
+        ((ChainedPythonFunctions(chained.funcs ++ Seq(udf.func)), udf.resultId.id), children)
+      case children =>
+        // There should not be any other UDFs, or the children can't be evaluated directly.
+        assert(children.forall(!_.exists(_.isInstanceOf[PythonUDF])))
+        ((ChainedPythonFunctions(Seq(udf.func)), udf.resultId.id), children)
+    }
+  }
+
+  // Prepare the input layout on the driver: semanticEquals can canonicalize a scalar subquery,
+  // whose physical plan nodes may need an active SparkSession when copied.
+  private val (pyFuncs, inputExpressions, argMetas, schema) = {
+    val (functions, inputs) = udfs.map(collectFunctions).unzip
+    val allInputs = new ArrayBuffer[Expression]
+    val argumentMetadata = inputs.map { input =>
+      input.map { e =>
+        val (key, value) = e match {
+          case NamedArgumentExpression(name, argument) => (Some(name), argument)
+          case _ => (None, e)
+        }
+        val existing = allInputs.indexWhere(_.semanticEquals(value))
+        if (existing >= 0) {
+          ArgumentMetadata(existing, key)
+        } else {
+          allInputs += value
+          ArgumentMetadata(allInputs.length - 1, key)
+        }
+      }.toArray
+    }.toArray
+    val inputSchema = StructType(allInputs.zipWithIndex.map { case (input, i) =>
+      StructField(s"_$i", input.dataType)
+    }.toArray)
+    (functions, allInputs.toSeq, argumentMetadata, inputSchema)
+  }
+
   private class EvalPythonPartitionEvaluator
       extends PartitionEvaluator[InternalRow, InternalRow] {
-    private def collectFunctions(
-        udf: PythonUDF): ((ChainedPythonFunctions, Long), Seq[Expression]) = {
-      udf.children match {
-        case Seq(u: PythonUDF) =>
-          val ((chained, _), children) = collectFunctions(u)
-          ((ChainedPythonFunctions(chained.funcs ++ Seq(udf.func)), udf.resultId.id), children)
-        case children =>
-          // There should not be any other UDFs, or the children can't be evaluated directly.
-          assert(children.forall(!_.exists(_.isInstanceOf[PythonUDF])))
-          ((ChainedPythonFunctions(Seq(udf.func)), udf.resultId.id), udf.children)
-      }
-    }
     override def eval(
         partitionIndex: Int,
         iters: Iterator[InternalRow]*): Iterator[InternalRow] = {
       val iter = iters.head
       val context = TaskContext.get()
 
-      val (pyFuncs, inputs) = udfs.map(collectFunctions).unzip
-
-      // flatten all the arguments
-      val allInputs = new ArrayBuffer[Expression]
-      val dataTypes = new ArrayBuffer[DataType]
-      val argMetas = inputs.map { input =>
-        input.map { e =>
-          val (key, value) = e match {
-            case NamedArgumentExpression(key, value) =>
-              (Some(key), value)
-            case _ =>
-              (None, e)
-          }
-          if (allInputs.exists(_.semanticEquals(value))) {
-            ArgumentMetadata(allInputs.indexWhere(_.semanticEquals(value)), key)
-          } else {
-            allInputs += value
-            dataTypes += value.dataType
-            ArgumentMetadata(allInputs.length - 1, key)
-          }
-        }.toArray
-      }.toArray
-      val schema = StructType(dataTypes.zipWithIndex.map { case (dt, i) =>
-        StructField(s"_$i", dt)
-      }.toArray)
-
-      val projection = MutableProjection.create(allInputs.toSeq, childOutput)
+      val projection = MutableProjection.create(inputExpressions, childOutput)
       projection.initialize(context.partitionId())
 
       if (passThroughOutput.isEmpty) {
