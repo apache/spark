@@ -17,8 +17,6 @@
 
 package org.apache.spark.sql.protobuf
 
-import java.io.File
-
 import scala.jdk.CollectionConverters._
 
 import com.google.protobuf.DescriptorProtos.FileDescriptorSet
@@ -31,20 +29,8 @@ trait ProtobufTestBase extends QueryTest {
   private val descriptorDir = getWorkspaceFilePath(
     "connector", "protobuf", "target", "generated-test-sources")
 
-  /**
-   * Returns path for a Protobuf descriptor file used in the tests. These files are generated
-   * during the build. Maven and SBT create the descriptor files differently. Maven creates one
-   * descriptor file for each Protobuf file, where as SBT create one descriptor file that includes
-   * all the Protobuf files. As a result actual file path returned in each case is different.
-   */
-  protected def protobufDescriptorFile(fileName: String): String = {
-    val dir = descriptorDir.toFile.getCanonicalPath
-    if (new File(s"$dir/$fileName").exists) {
-      s"$dir/$fileName"
-    } else { // sbt test
-      s"$dir/descriptor-set-sbt.desc"  // Single file contains all the proto files in sbt.
-    }
-  }
+  protected def protobufDescriptorFile(fileName: String): String =
+    descriptorDir.resolve(fileName).toFile.getCanonicalPath
 
   protected def structFromDDL(ddl: String): StructType =
     DataType.fromDDL(ddl).asInstanceOf[StructType]
