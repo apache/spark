@@ -39,6 +39,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.hadoop.fs.audit.CommonAuditContext.currentAuditContext
 import org.apache.hadoop.ipc.{CallerContext => HadoopCallerContext}
 import org.apache.logging.log4j.Level
+import org.apache.logging.log4j.core.Logger
 import org.mockito.Mockito.when
 import org.scalatest.time.SpanSugar._
 import org.scalatestplus.mockito.MockitoSugar.mock
@@ -792,6 +793,11 @@ class UtilsSuite extends SparkFunSuite with ResetSystemProperties {
       assert(rootLogger.getLevel == Level.ERROR)
       assert(!rootLogger.isInfoEnabled())
       assert(rootLogger.isErrorEnabled())
+
+      // Root logger level must be overridden even if it was changed directly.
+      rootLogger.asInstanceOf[Logger].setLevel(Level.WARN)
+      Utils.setLogLevel(Level.ERROR)
+      assert(rootLogger.getLevel == Level.ERROR)
     } finally {
       // Best effort at undoing changes this test made.
       Utils.setLogLevel(current)
