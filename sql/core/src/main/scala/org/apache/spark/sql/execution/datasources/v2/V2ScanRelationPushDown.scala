@@ -185,7 +185,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       // `postScanFilters` and `pushedFilters` can overlap, e.g. the parquet row group filter.
       val partitionPredicateFields = PushDownUtils.getPartitionPredicateSchema(sHolder.relation)
       val (pushedFilters, residuals) = PushDownUtils.pushFilters(
-        sHolder.builder, offers, partitionPredicateFields)
+        sHolder.builder, offers, partitionPredicateFields, sHolder.acceptsObjectType)
       val pushedFiltersStr = if (pushedFilters.isLeft) {
         pushedFilters.swap
           .getOrElse(throw new NoSuchElementException("The left node doesn't have pushedFilters"))
@@ -325,7 +325,8 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
       }
 
       val translatedCondition =
-        normalizedCondition.flatMap(DataSourceV2Strategy.translateFilterV2(_))
+        normalizedCondition.flatMap(DataSourceV2Strategy.translateFilterV2(
+          _, leftHolder.acceptsObjectType && rightHolder.acceptsObjectType))
       val translatedJoinType = DataSourceStrategy.translateJoinType(joinType)
 
       logInfo(log"DSv2 Join pushdown - translated join condition " +
@@ -660,7 +661,7 @@ object V2ScanRelationPushDown extends Rule[LogicalPlan] with PredicateHelper {
 
     // An extraction names its target type, and the connector may not know the OBJECT type.
     if (extractionInfo.exists(e => CatalogV2Util.hasObjectType(e._3.targetType)) &&
-        !CatalogV2Util.acceptsObjectType(sHolder.relation.table, sHolder.relation.catalog)) {
+        !sHolder.acceptsObjectType) {
       sHolder.pushedVariants = Some(new VariantInRelation())
       return originalPlan
     }
@@ -1674,6 +1675,9 @@ case class ScanBuilderHolder(
   var pushedAggOutputMap: AttributeMap[Expression] = AttributeMap.empty[Expression]
 
   var joinedRelations: Seq[DataSourceV2RelationBase] = Seq(relation)
+
+  /** Whether pushed expressions can have an OBJECT: all tables of a pushed join must accept it. */
+  def acceptsObjectType: Boolean = joinedRelations.forall(_.acceptsObjectType)
 
   var joinedRelationsPushedDownOperators: Seq[PushedDownOperators] = Seq.empty[PushedDownOperators]
 

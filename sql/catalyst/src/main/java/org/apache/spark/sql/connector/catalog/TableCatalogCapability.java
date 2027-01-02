@@ -157,16 +157,21 @@ public enum TableCatalogCapability {
    * With this capability, the columns and table changes that Spark passes to the catalog can have
    * the type {@link org.apache.spark.sql.types.SqlObjectType}, also nested in other types, and
    * {@link Table#columns()} must return it. The connector also gets it in the schemas of reads and
-   * writes.
+   * writes, and the V2 predicates that Spark pushes to it can have OBJECT values. The V2
+   * expressions of column defaults, CHECK constraints and generated columns have a STRUCT for an
+   * OBJECT, also with this capability. Spark restores the OBJECT types of defaults and generation
+   * expressions when it reads them.
    * <p>
    * Without this capability, Spark passes a STRUCT with the same fields instead. The metadata of
    * the column, or of the nested field, that contains the OBJECT has the key {@code __OBJECTS},
    * which tells Spark which STRUCTs are OBJECTs. Spark restores the OBJECT types from it when it
    * reads {@link Table#columns()}, so a catalog that keeps the metadata of columns, see
    * {@link Column#metadataInJSON()}, and of nested fields supports OBJECT without any change. In a
-   * catalog that drops this metadata, the column is a STRUCT. An ALTER TABLE statement that adds a
-   * column or nested field with an OBJECT in its type fails, as a {@link TableChange} has no
-   * metadata.
+   * catalog that drops this metadata, the column is a STRUCT. Spark pushes no V2 predicate with an
+   * OBJECT value for a table in this form. A table change that adds a column or nested field with
+   * an OBJECT in its type, or that changes a type to or from one with an OBJECT, fails, as a
+   * {@link TableChange} has no metadata. This applies to ALTER TABLE, to schema evolution in INSERT
+   * and MERGE, and to the schema changes of pipelines.
    * <p>
    * The same applies to the columns of a {@link View} if the catalog is also a
    * {@link ViewCatalog}. A catalog that only has views always gets the STRUCT.

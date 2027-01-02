@@ -42,7 +42,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.ColumnImpl
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, MetadataBuilder, NullType, SqlObjectType, StructField, StructLike, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, Metadata, MetadataBuilder, SqlObjectType, StructField, StructLike, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -931,8 +931,7 @@ private[sql] object CatalogV2Util {
       val restored = ObjectTypeEncoding.restoreTypes(dataType, columnType)
       // The value of a CHAR or VARCHAR attribute is a STRING.
       val expected = CharVarcharUtils.replaceCharVarcharWithString(columnType)
-      Option.when(dataType == NullType || Cast.canAssignDefaultValue(restored, expected))(
-        Literal(value, restored))
+      Option.when(Cast.canAssignDefaultValue(restored, expected))(Literal(value, restored))
     case other => Some(other)
   }
 
@@ -952,6 +951,10 @@ private[sql] object CatalogV2Util {
     }
   }
 
+  /**
+   * Whether the connector of `table` gets the OBJECT type in schemas and pushed expressions. The
+   * columns of the table decide, and `catalog` if they have neither the type nor its stored form.
+   */
   def acceptsObjectType(table: Table, catalog: Option[CatalogPlugin]): Boolean = {
     val columns = table.columns
     columns.exists(col => hasObjectType(col.dataType)) ||
@@ -959,11 +962,21 @@ private[sql] object CatalogV2Util {
   }
 
   /**
+   * Whether `table` itself has the OBJECT type. Push-down that does not know the catalog of the
+   * table must use this instead of [[acceptsObjectType]]: a predicate can also extract an OBJECT
+   * from a VARIANT column of a table that has no OBJECT column.
+   */
+  def hasObjectColumn(table: Table): Boolean =
+    table.columns.exists(col => hasObjectType(col.dataType))
+
+  /**
    * Fails if one of `changes` has an OBJECT type that `catalog` cannot store: a table change has no
    * metadata that could tell which STRUCT is an OBJECT. This also applies to a change of the type
    * of a column that has an OBJECT in the current `schema`, because its marker would stay.
+   * The error names the `operation`.
    */
   def checkObjectTypeInChanges(
+      operation: String,
       catalog: CatalogPlugin,
       ident: Identifier,
       schema: StructType,
@@ -977,7 +990,7 @@ private[sql] object CatalogV2Util {
     }
     if (hasObject && !supportsObjectType(catalog)) {
       throw QueryCompilationErrors.unsupportedTableOperationError(
-        catalog, ident, "ALTER TABLE with the OBJECT type")
+        catalog, ident, s"$operation with the OBJECT type")
     }
   }
 

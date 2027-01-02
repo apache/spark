@@ -66,7 +66,7 @@ class ColumnDomainsSuite extends QueryTest with SharedSparkSession with Predicat
     }.get
     splitConjunctivePredicates(condition.transformUp {
       case e if e.foldable && !e.isInstanceOf[Literal] => Literal.create(e.eval(), e.dataType)
-    }).flatMap(DataSourceV2Strategy.translateFilterV2)
+    }).flatMap(DataSourceV2Strategy.translateFilterV2(_))
   }
 
   private def domains(filter: String): Seq[String] = domains(expr(filter))
@@ -232,7 +232,7 @@ class ColumnDomainsSuite extends QueryTest with SharedSparkSession with Predicat
       case Filter(condition, _) => condition
     }.get
     val optimized =
-      splitConjunctivePredicates(condition).flatMap(DataSourceV2Strategy.translateFilterV2)
+      splitConjunctivePredicates(condition).flatMap(DataSourceV2Strategy.translateFilterV2(_))
     assert(ColumnDomains.derive(optimized, schema).domains.map(_.toString) ==
       Seq("t: 1Y", "sm: (-inf, 10S)"))
   }

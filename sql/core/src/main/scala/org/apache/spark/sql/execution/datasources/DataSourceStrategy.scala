@@ -826,10 +826,12 @@ object DataSourceStrategy
   /**
    * Creates a collation aware filter if the input data type is string with non-default collation
    */
-  private def collationAwareFilter(filter: sources.Filter, dataType: DataType): Filter = {
-    if (!SchemaUtils.hasNonUTF8BinaryCollation(dataType)) {
+  private def collationAwareFilter(filter: sources.Filter, attributeType: DataType): Filter = {
+    if (!SchemaUtils.hasNonUTF8BinaryCollation(attributeType)) {
       return filter
     }
+    // The source may not know the OBJECT type. The value is a Row, as for a STRUCT.
+    val dataType = DataTypeUtils.objectsAsStructs(attributeType)
 
     filter match {
       case sources.EqualTo(attribute, value) =>

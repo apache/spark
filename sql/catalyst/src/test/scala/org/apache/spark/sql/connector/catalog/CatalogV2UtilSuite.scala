@@ -480,6 +480,7 @@ class CatalogV2UtilSuite extends SparkFunSuite {
       Column.create("s", structType, true, null, """{"k":2}"""),
       Column.create("i", IntegerType))
 
+    // Only the capabilities of the catalog matter to columnsForCatalog.
     val catalog = mock(classOf[TableCatalog])
     when(catalog.capabilities()).thenReturn(java.util.Set.of[TableCatalogCapability]())
     val converted = CatalogV2Util.columnsForCatalog(catalog, columns)

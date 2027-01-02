@@ -20,21 +20,30 @@ package org.apache.spark.sql
 import java.util
 
 import scala.collection.mutable
+import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.{SparkConf, SparkThrowable}
 import org.apache.spark.rdd.RDD
+import org.apache.spark.sql.catalyst.{InternalRow, ProjectingInternalRow}
+import org.apache.spark.sql.catalyst.analysis.NamedRelation
+import org.apache.spark.sql.catalyst.expressions.{DynamicPruningExpression, Expression, NamedExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{ReplaceData, WriteDelta}
 import org.apache.spark.sql.connector.catalog._
 import org.apache.spark.sql.connector.catalog.constraints.{Check, Constraint}
 import org.apache.spark.sql.connector.distributions.Distribution
-import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, LiteralValue, SortOrder, Transform, VariantGet => V2VariantGet}
+import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Expression => V2Expression, FieldReference, LiteralValue, NamedReference, SortOrder, Transform, VariantGet => V2VariantGet}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, V1Scan, VariantExtraction}
-import org.apache.spark.sql.connector.write.{LogicalWriteInfo, V1Write, Write, WriteBuilder}
+import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters, SupportsPushDownVariantExtractions, SupportsRuntimeV2Filtering, V1Scan, VariantExtraction}
+import org.apache.spark.sql.connector.write.{LogicalWriteInfo, RowLevelOperationTable, SupportsOverwriteV2, SupportsTruncate, V1Write, Write, WriteBuilder}
+import org.apache.spark.sql.execution.{InSubqueryExec, LocalTableScanExec, SubqueryExec}
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Relation, DataSourceV2ScanRelation, PushDownUtils, V2Writes}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.functions.expr
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig
 import org.apache.spark.sql.sources.{BaseRelation, InsertableRelation, TableScan}
+import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -49,6 +58,9 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
     .set("spark.sql.catalog.objectcat", classOf[ObjectCatalog].getName)
     .set("spark.sql.catalog.stagingcat", classOf[StructOnlyStagingCatalog].getName)
     .set("spark.sql.catalog.filtercat", classOf[StructOnlyV2FilterCatalog].getName)
+    .set("spark.sql.catalog.objectfiltercat", classOf[ObjectV2FilterCatalog].getName)
+    .set("spark.sql.catalog.joincat", classOf[InMemoryTableWithJoinAndSampleCatalog].getName)
+    .set("spark.sql.catalog.objectjoincat", classOf[ObjectJoinCatalog].getName)
     .set("spark.sql.catalog.dropcat", classOf[MetadataDroppingCatalog].getName)
     .set("spark.sql.catalog.v1cat", classOf[V1StructOnlyCatalog].getName)
     .set("spark.sql.catalog.relationcat", classOf[InMemoryRelationCatalog].getName)
@@ -61,6 +73,15 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
   private def storedColumns(catalog: String, table: String): Map[String, Column] =
     spark.sessionState.catalogManager.catalog(catalog).asInstanceOf[TableCatalog]
       .loadTable(Identifier.of(Array("ns"), table)).columns().map(c => c.name -> c).toMap
+
+  private def pushDowns(catalog: String): PushDowns =
+    spark.sessionState.catalogManager.catalog(catalog).asInstanceOf[V2FilterCatalog].pushDowns
+
+  private def scanRelations(df: DataFrame): Seq[DataSourceV2ScanRelation] =
+    df.queryExecution.optimizedPlan.collect { case r: DataSourceV2ScanRelation => r }
+
+  private def hasObject(dataType: DataType): Boolean =
+    dataType.existsRecursively(_.isInstanceOf[SqlObjectType])
 
   private val columns = "id INT, o OBJECT<a INT, B STRING, n OBJECT<x INT, y STRUCT<z: INT>>>, " +
     "l ARRAY<OBJECT<k INT>>, m MAP<STRING, OBJECT<v INT>>, s STRUCT<`p.q`: OBJECT<`r s` INT>>"
@@ -156,7 +177,10 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
       val t = s"$catalog.ns.t"
       withTable(t) {
         val ts = "TIMESTAMP'2020-01-01 00:00:00'"
-        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
+        // Only an ANSI cast to a STRING has a V2 expression.
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "America/Los_Angeles") {
           sql(s"""CREATE TABLE $t (
                  |  id INT,
                  |  o OBJECT<t TIMESTAMP> DEFAULT object('t', $ts),
@@ -165,16 +189,19 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
                  |  c OBJECT<t TIMESTAMP>,
                  |  h OBJECT<c CHAR(3), t TIMESTAMP> DEFAULT object('c', 'a', 't', $ts),
                  |  r STRUCT<t: TIMESTAMP> DEFAULT named_struct('t', $ts),
+                 |  g OBJECT<t TIMESTAMP> GENERATED ALWAYS AS (object('t', $ts)),
                  |  CONSTRAINT k CHECK (
                  |    id = 1 OR CAST(c AS STRING) <> CAST(object('t', $ts) AS STRING))) USING foo
                  |""".stripMargin)
         }
-        withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+        withSQLConf(
+            SQLConf.ANSI_ENABLED.key -> "true",
+            SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
           sql(s"INSERT INTO $t (id) VALUES (1)")
           checkAnswer(
-            sql(s"SELECT o.t = r.t, n.p.t = r.t, s = CAST(r AS STRING), h.t = r.t, h.c, c, " +
-              s"CAST(r AS STRING) FROM $t"),
-            Row(true, true, true, true, "a  ", null, "{2020-01-01 08:00:00}"))
+            sql(s"SELECT o.t = r.t, n.p.t = r.t, s = CAST(r AS STRING), h.t = r.t, g.t = r.t, " +
+              s"h.c, c, CAST(r AS STRING) FROM $t"),
+            Row(true, true, true, true, true, "a  ", null, "{2020-01-01 08:00:00}"))
           val e = intercept[Exception] {
             sql(s"INSERT INTO $t (id, c) VALUES (2, object('t', TIMESTAMP'2020-01-01 08:00:00'))")
           }
@@ -269,6 +296,106 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
       sql(s"CREATE OR REPLACE TABLE $t USING foo AS SELECT object('c', 3) AS o")
       checkAnswer(sql(s"SELECT * FROM $t"), Row(Row(3)))
       assert(columnTypes(t) === Map("o" -> "object<c:int>"))
+      sql(s"REPLACE TABLE $t (o OBJECT<d INT>) USING foo")
+      assert(columnTypes(t) === Map("o" -> "object<d:int>"))
+      sql(s"CREATE OR REPLACE TABLE $t (l ARRAY<OBJECT<e INT>>) USING foo")
+      assert(columnTypes(t) === Map("l" -> "array<object<e:int>>"))
+    }
+  }
+
+  test("SPARK-63486: DESCRIBE EXTENDED and SHOW TABLE EXTENDED") {
+    val t = "structcat.ns.t"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id INT, o OBJECT<a INT> DEFAULT object('a', 1)) USING foo")
+      val defaults = sql(s"DESCRIBE TABLE EXTENDED $t").collect()
+        .dropWhile(_.getString(0) != "# Column Default Values").tail
+      assert(defaults.head === Row("o", "object<a:int>", "object('a', 1)"))
+      val info = sql("SHOW TABLE EXTENDED IN structcat.ns LIKE 't'").head().getString(3)
+      assert(info.contains(" |-- o: object (nullable = true)"), info)
+    }
+  }
+
+  test("SPARK-63486: writes in continuous mode") {
+    val t = "structcat.ns.t"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id INT, o OBJECT<a INT>) USING foo")
+      withTempDir { dir =>
+        val query = spark.readStream.format("rate").option("numPartitions", 1)
+          .option("rowsPerSecond", 100).load()
+          .selectExpr("CAST(value AS INT) AS id", "object('a', CAST(value AS INT)) AS o")
+          .writeStream.option("checkpointLocation", dir.getCanonicalPath)
+          .trigger(Trigger.Continuous("100 milliseconds")).toTable(t)
+        try {
+          eventually(timeout(60.seconds)) {
+            query.exception.foreach(throw _)
+            checkAnswer(sql(s"SELECT o, o.a FROM $t WHERE id = 1"), Row(Row(1), 1))
+          }
+        } finally {
+          query.stop()
+        }
+      }
+    }
+  }
+
+  test("SPARK-63486: streaming reads with column pruning") {
+    val t = "structcat.ns.t"
+    withSQLConf(SQLConf.STREAMING_V2_COLUMN_PRUNING_ENABLED.key -> "true") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id INT, o OBJECT<a INT>, i INT) USING foo " +
+          s"TBLPROPERTIES ('${InMemoryBaseTable.STREAMING_COLUMN_PRUNING}' = 'true')")
+        sql(s"INSERT INTO $t VALUES (1, object('a', 2), 3)")
+        val catalog = spark.sessionState.catalogManager.catalog("structcat")
+          .asInstanceOf[StructOnlyCatalog]
+        catalog.readSchemas.clear()
+        val query = spark.readStream.table(t).select("o")
+          .writeStream.format("memory").queryName("object_stream").start()
+        try {
+          query.processAllAvailable()
+          checkAnswer(spark.table("object_stream"), Row(Row(2)))
+        } finally {
+          query.stop()
+          spark.catalog.dropTempView("object_stream")
+        }
+        // The stream did not fall back to a scan of all the columns.
+        assert(catalog.readSchemas.map(_.fieldNames.toSeq).toSet === Set(Seq("o")))
+      }
+    }
+  }
+
+  test("SPARK-63486: a table that accepts any schema") {
+    val t = "structcat.ns.t"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id INT) USING foo TBLPROPERTIES ('accept-any-schema' = 'true')")
+      val catalog = spark.sessionState.catalogManager.catalog("structcat")
+        .asInstanceOf[StructOnlyCatalog]
+      catalog.writeSchemas.clear()
+      sql("SELECT 1 AS id, object('a', 1) AS o").writeTo(t).append()
+      assert(catalog.writeSchemas.map(_("o").dataType.catalogString) === Seq("struct<a:int>"))
+    }
+  }
+
+  test("SPARK-63486: schema evolution in INSERT and MERGE") {
+    withTable("structcat.ns.t", "rowcat.ns.t", "objectcat.ns.t") {
+      val source = "SELECT 1 AS id, object('a', 1) AS o"
+      Seq("structcat", "rowcat", "objectcat").foreach { catalog =>
+        sql(s"CREATE TABLE $catalog.ns.t (id INT) USING foo")
+      }
+      Seq(
+        "structcat" -> s"INSERT WITH SCHEMA EVOLUTION INTO structcat.ns.t $source",
+        "rowcat" -> (s"MERGE WITH SCHEMA EVOLUTION INTO rowcat.ns.t t USING ($source) s " +
+          "ON t.id = s.id WHEN NOT MATCHED THEN INSERT *")
+      ).foreach { case (catalog, statement) =>
+        checkError(
+          exception = intercept[AnalysisException](sql(statement)),
+          condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+          parameters = Map(
+            "tableName" -> s"`$catalog`.`ns`.`t`",
+            "operation" -> "schema evolution with the OBJECT type"))
+        assert(columnTypes(s"$catalog.ns.t") === Map("id" -> "int"))
+      }
+      sql(s"INSERT WITH SCHEMA EVOLUTION INTO objectcat.ns.t $source")
+      checkAnswer(sql("SELECT * FROM objectcat.ns.t"), Row(1, Row(1)))
+      assert(columnTypes("objectcat.ns.t") === Map("id" -> "int", "o" -> "object<a:int>"))
     }
   }
 
@@ -294,42 +421,212 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
     }
   }
 
-  test("SPARK-63486: pushed expressions do not have an OBJECT") {
-    val t = "filtercat.ns.t"
-    withTable(t) {
-      sql(s"CREATE TABLE $t (id INT, o OBJECT<a INT>, l ARRAY<OBJECT<a INT>>, v VARIANT) USING foo")
-      sql(s"INSERT INTO $t SELECT id, object('a', id), array(object('a', id)), " +
-        "parse_json(concat('{\"x\": {\"y\": ', id, '}}')) FROM VALUES (1), (2), (3) AS s(id)")
-      val catalog = spark.sessionState.catalogManager.catalog("filtercat")
-        .asInstanceOf[StructOnlyV2FilterCatalog]
-      val objects = (1 to 20 by 2).map(i => s"object('a', $i)")
-      Seq(
-        "o = object('a', 1)" -> Seq(1),
-        s"o IN (${objects.take(3).mkString(", ")})" -> Seq(1, 3),
-        s"o IN (${(objects :+ "object('a', 21)").mkString(", ")})" -> Seq(1, 3),
-        "l = array(object('a', 2))" -> Seq(2),
-        "CAST(o AS STRING) = '{3}'" -> Seq(3),
-        "CAST(o AS STRUCT<b: INT>) = named_struct('b', 3)" -> Seq(3),
-        "variant_get(v, '$.x', 'OBJECT<y INT>') = object('y', 2)" -> Seq(2),
-        "variant_get(v, '$.x', 'OBJECT<y INT>') IS NOT NULL" -> Seq(1, 2, 3)
-      ).foreach { case (filter, expected) =>
-        catalog.pushed.clear()
-        checkAnswer(sql(s"SELECT id FROM $t WHERE $filter AND id < 10"), expected.map(Row(_)))
-        assert(catalog.pushed.exists(_.toString.contains("id < 10")), filter)
-      }
-      catalog.pushed.clear()
-      checkAnswer(
-        sql(s"SELECT id, o.a FROM $t WHERE o.a = 1 AND o IS NOT NULL"), Row(1, 1))
-      assert(catalog.pushed.exists(_.toString.contains("o.a = 1")))
+  test("SPARK-63486: a scan that reports elements and values in an OBJECT as nullable") {
+    withTable("structcat.ns.t") {
+      // SQL cannot declare such a type.
+      val objectType = SqlObjectType(Array(
+        StructField("l", ArrayType(IntegerType, containsNull = false)),
+        StructField("m", MapType(StringType, IntegerType, valueContainsNull = false))))
+      val catalog = spark.sessionState.catalogManager.catalog("structcat")
+        .asInstanceOf[TableCatalog]
+      catalog.createTable(Identifier.of(Array("ns"), "t"), new TableInfo.Builder()
+        .withColumns(
+          CatalogV2Util.columnsForCatalog(catalog, Array(Column.create("o", objectType))))
+        .build())
+      sql("INSERT INTO structcat.ns.t VALUES (object('l', array(1), 'm', map('k', 2)))")
+      val df = sql("SELECT o FROM structcat.ns.t WHERE o.l[0] = 1")
+      checkAnswer(df, Row(Row(Seq(1), Map("k" -> 2))))
+      assert(df.queryExecution.analyzed.schema("o").dataType === objectType)
+      assert(df.queryExecution.optimizedPlan.schema("o").dataType === objectType)
+    }
+  }
 
-      withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true") {
-        catalog.extractions.clear()
-        checkAnswer(
-          sql(s"SELECT try_variant_get(v, '$$.x', 'OBJECT<y INT>') FROM $t WHERE id = 1"),
-          Row(Row(1)))
-        assert(catalog.extractions.isEmpty)
-        checkAnswer(sql(s"SELECT try_variant_get(v, '$$.x.y', 'INT') FROM $t WHERE id = 1"), Row(1))
-        assert(catalog.extractions.map(_.expectedDataType).toSet === Set(IntegerType))
+  test("SPARK-63486: pushed expressions have an OBJECT only if the connector accepts it") {
+    Seq("filtercat", "objectfiltercat").foreach { name =>
+      val t = s"$name.ns.t"
+      // Only an ANSI cast to a STRING has a V2 expression.
+      withSQLConf(SQLConf.ANSI_ENABLED.key -> "true") {
+        withTable(t) {
+          checkPushedExpressions(t, pushDowns(name), acceptsObjects = name == "objectfiltercat")
+        }
+      }
+    }
+  }
+
+  private def checkPushedExpressions(
+      t: String,
+      pushDowns: PushDowns,
+      acceptsObjects: Boolean): Unit = {
+    sql(s"CREATE TABLE $t (id INT, o OBJECT<a INT>, l ARRAY<OBJECT<a INT>>, v VARIANT) USING foo")
+    sql(s"INSERT INTO $t SELECT id, object('a', id), array(object('a', id)), " +
+      "parse_json(concat('{\"x\": {\"y\": ', id, '}}')) FROM VALUES (1), (2), (3) AS s(id)")
+    val objects = (1 to 20 by 2).map(i => s"object('a', $i)")
+    Seq(
+      "o = object('a', 1)" -> Seq(1),
+      s"o IN (${objects.take(3).mkString(", ")})" -> Seq(1, 3),
+      s"o IN (${(objects :+ "object('a', 21)").mkString(", ")})" -> Seq(1, 3),
+      "l = array(object('a', 2))" -> Seq(2),
+      "CAST(o AS STRING) = '{3}'" -> Seq(3),
+      "CAST(o AS STRUCT<b: INT>) = named_struct('b', 3)" -> Seq(3),
+      "variant_get(v, '$.x', 'OBJECT<y INT>') = object('y', 2)" -> Seq(2),
+      "variant_get(v, '$.x', 'OBJECT<y INT>') IS NOT NULL" -> Seq(1, 2, 3)
+    ).foreach { case (filter, expected) =>
+      pushDowns.predicates.clear()
+      checkAnswer(sql(s"SELECT id FROM $t WHERE $filter AND id < 10"), expected.map(Row(_)))
+      assert(pushDowns.predicates.exists(_.toString.contains("id < 10")), filter)
+      // A cast to a STRUCT is not pushed for any connector.
+      assert(pushDowns.predicates.exists(PushDowns.typesOf(_).exists(hasObject)) ===
+        (acceptsObjects && !filter.contains("STRUCT")), filter)
+    }
+    pushDowns.predicates.clear()
+    checkAnswer(
+      sql(s"SELECT id, o.a FROM $t WHERE o.a = 1 AND o IS NOT NULL"), Row(1, 1))
+    assert(pushDowns.predicates.exists(_.toString.contains("o.a = 1")))
+
+    withSQLConf(SQLConf.PUSH_VARIANT_INTO_SCAN.key -> "true") {
+      pushDowns.extractions.clear()
+      checkAnswer(
+        sql(s"SELECT try_variant_get(v, '$$.x', 'OBJECT<y INT>') FROM $t WHERE id = 1"),
+        Row(Row(1)))
+      assert(pushDowns.extractions.map(_.expectedDataType.catalogString).toSet ===
+        (if (acceptsObjects) Set("object<y:int>") else Set.empty))
+      pushDowns.extractions.clear()
+      checkAnswer(sql(s"SELECT try_variant_get(v, '$$.x.y', 'INT') FROM $t WHERE id = 1"), Row(1))
+      assert(pushDowns.extractions.map(_.expectedDataType).toSet === Set(IntegerType))
+
+      pushDowns.acceptExtractions = true
+      try {
+        // The scan only serves the planning.
+        val Seq(scan) = scanRelations(sql(s"SELECT try_variant_get(v, '$$.x.y', 'INT'), o FROM $t"))
+        assert(scan.scan.readSchema.fieldNames.toSet === Set("o", "v"))
+        assert(hasObject(scan.scan.readSchema) === acceptsObjects)
+        assert(scan.output.find(_.name == "o").get.dataType.catalogString === "object<a:int>")
+      } finally {
+        pushDowns.acceptExtractions = false
+      }
+    }
+  }
+
+  test("SPARK-63486: predicates pushed to a source without a catalog") {
+    val schema = StructType.fromDDL("id INT, o OBJECT<a INT>")
+    val df = spark.read.format(classOf[V2FilterSource].getName).schema(schema).load()
+      .where("o = object('a', 1)")
+    V2FilterSource.pushDowns.predicates.clear()
+    checkAnswer(df, Nil)
+    assert(V2FilterSource.pushDowns.predicates.exists(PushDowns.typesOf(_).exists(hasObject)))
+  }
+
+  test("SPARK-63486: predicates pushed to a streaming read") {
+    withSQLConf(SQLConf.STREAMING_V2_FILTER_PUSHDOWN_ENABLED.key -> "true") {
+      Seq(
+        ("filtercat", "o = object('a', 1)", false),
+        ("filtercat", "variant_get(v, '$.x', 'OBJECT<y INT>') IS NOT NULL", false),
+        ("objectfiltercat", "o = object('a', 1)", true),
+        ("objectfiltercat", "variant_get(v, '$.x', 'OBJECT<y INT>') IS NOT NULL", true)
+      ).foreach { case (catalog, filter, pushed) =>
+        val t = s"$catalog.ns.t"
+        withTable(t) {
+          // Without the OBJECT column, the table does not show whether the connector has the type.
+          val column = if (filter.startsWith("o")) "o OBJECT<a INT>" else "v VARIANT"
+          sql(s"CREATE TABLE $t (id INT, $column) USING foo " +
+            s"TBLPROPERTIES ('${InMemoryBaseTable.STREAMING_FILTER_PUSHDOWN}' = 'true')")
+          val value = if (filter.startsWith("o")) {
+            "object('a', 1)"
+          } else {
+            "parse_json('{\"x\": {\"y\": 1}}')"
+          }
+          sql(s"INSERT INTO $t VALUES (1, $value)")
+          pushDowns(catalog).predicates.clear()
+          val query = spark.readStream.table(t).where("id < 10").where(filter).select("id")
+            .writeStream.format("memory").queryName("object_stream").start()
+          try {
+            query.processAllAvailable()
+            checkAnswer(spark.table("object_stream"), Row(1))
+          } finally {
+            query.stop()
+            spark.catalog.dropTempView("object_stream")
+          }
+          val predicates = pushDowns(catalog).predicates
+          assert(predicates.exists(_.toString.contains("id < 10")), filter)
+          assert(predicates.exists(PushDowns.typesOf(_).exists(hasObject)) === pushed, filter)
+        }
+      }
+    }
+  }
+
+  test("SPARK-63486: predicates of DELETE and of an overwrite") {
+    withTable("filtercat.ns.t", "objectfiltercat.ns.t") {
+      Seq("filtercat", "objectfiltercat").foreach { catalog =>
+        val t = s"$catalog.ns.t"
+        sql(s"CREATE TABLE $t (id INT, o OBJECT<a INT>) USING foo")
+        val predicates = pushDowns(catalog).predicates
+        Seq[() => Unit](
+          () => sql(s"DELETE FROM $t WHERE o = object('a', 1)"),
+          () => sql("SELECT 1 AS id, object('a', 1) AS o").writeTo(t)
+            .overwrite(expr("o = object('a', 1)"))
+        ).foreach { statement =>
+          predicates.clear()
+          if (catalog == "objectfiltercat") {
+            statement()
+            assert(predicates.exists(PushDowns.typesOf(_).exists(hasObject)))
+          } else {
+            val e = intercept[AnalysisException](statement())
+            assert(e.getMessage.contains("annot translate expression to source filter"))
+            assert(predicates.isEmpty)
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-63486: runtime filters over an OBJECT key") {
+    withTable("structcat.ns.t", "objectcat.ns.t") {
+      Seq("structcat", "objectcat").foreach { catalog =>
+        sql(s"CREATE TABLE $catalog.ns.t (o OBJECT<a INT>, id INT) USING foo")
+        val relation = spark.table(s"$catalog.ns.t").queryExecution.analyzed.collectFirst {
+          case r: DataSourceV2Relation => r
+        }.get
+        var pushed = Seq.empty[Predicate]
+        val scan = new Scan with SupportsRuntimeV2Filtering {
+          override def readSchema: StructType = relation.schema
+          override def filterAttributes: Array[NamedReference] = Array(FieldReference.column("o"))
+          override def filter(predicates: Array[Predicate]): Unit = pushed ++= predicates
+        }
+        def runtimeFilter(key: Expression, value: Any): Expression = DynamicPruningExpression(
+          InSubqueryExec(key, SubqueryExec("dpp", LocalTableScanExec(Nil, Nil, None)),
+            NamedExpression.newExprId, isDynamicPruning = true, resultBroadcast = null,
+            result = Array(value)))
+        PushDownUtils.pushRuntimeFilters(
+          scan,
+          Seq(runtimeFilter(relation.output.head, InternalRow(1)),
+            runtimeFilter(relation.output(1), 2)),
+          relation.table,
+          relation.output)
+        val onId = new Predicate("IN", Array(FieldReference("id"), LiteralValue(2, IntegerType)))
+        val onObject = new Predicate("IN", Array(
+          FieldReference("o"), LiteralValue(InternalRow(1), relation.output.head.dataType)))
+        assert(pushed.toSet === (if (catalog == "objectcat") Set(onId, onObject) else Set(onId)))
+      }
+    }
+  }
+
+  test("SPARK-63486: a pushed join") {
+    withSQLConf(SQLConf.DATA_SOURCE_V2_JOIN_PUSHDOWN.key -> "true") {
+      withTable("joincat.ns.t", "objectjoincat.ns.t") {
+        Seq("joincat", "objectjoincat").foreach { catalog =>
+          val t = s"$catalog.ns.t"
+          sql(s"CREATE TABLE $t (id INT, o OBJECT<a INT>) USING foo")
+          def scans(condition: String): Seq[DataSourceV2ScanRelation] = scanRelations(
+            sql(s"SELECT x.o AS xo, y.o AS yo FROM $t x JOIN $t y ON $condition"))
+
+          val Seq(joined) = scans("x.id = y.id")
+          assert(joined.output.map(_.dataType.catalogString) ===
+            Seq("int", "object<a:int>", "int", "object<a:int>"))
+          assert(hasObject(joined.scan.readSchema) === (catalog == "objectjoincat"))
+          // This condition has an OBJECT.
+          assert(scans("x.id = y.id OR x.o = object('a', 1)").size ===
+            (if (catalog == "objectjoincat") 1 else 2))
+        }
       }
     }
   }
@@ -357,7 +654,9 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
   }
 
   test("SPARK-63486: a catalog that drops the metadata of columns returns a STRUCT") {
-    withTable("dropcat.ns.t", "dropcat.ns.t2", "dropcat.ns.t3") {
+    withTable("dropcat.ns.t", "dropcat.ns.t2", "dropcat.ns.t3", "dropcat.ns.t5") {
+      sql("CREATE TABLE dropcat.ns.t5 (s STRUCT<p: OBJECT<b INT>>) USING foo")
+      assert(columnTypes("dropcat.ns.t5") === Map("s" -> "struct<p:struct<b:int>>"))
       sql(s"CREATE TABLE dropcat.ns.t (id INT, o OBJECT<a INT, b STRING>) USING foo")
       assert(columnTypes("dropcat.ns.t")("o") === "struct<a:int,b:string>")
       // An OBJECT must be cast explicitly, as for any STRUCT column.
@@ -742,6 +1041,52 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
     }
   }
 
+  Seq("supports-deltas", "column-update", "column-update-cow").foreach { property =>
+    test(s"SPARK-63486: all the schemas of a row-level write, $property") {
+      val t = "rowcat.ns.t"
+      withTable(t) {
+        sql(s"CREATE TABLE $t (pk INT NOT NULL, dep STRING, o OBJECT<a INT>) USING foo " +
+          s"PARTITIONED BY (dep) TBLPROPERTIES ('$property' = 'true')")
+        val update = spark.sessionState.sqlParser.parsePlan(
+          s"UPDATE $t SET o = object('a', 1) WHERE pk = 1")
+        val objectType = SqlObjectType(Array(StructField("m", IntegerType)))
+        // The test table has no metadata column and no row ID with an OBJECT.
+        def withObjects(projection: ProjectingInternalRow): ProjectingInternalRow =
+          ProjectingInternalRow(
+            StructType(projection.schema.map(_.copy(dataType = objectType))),
+            projection.colOrdinals)
+        var table: InMemoryRowLevelOperationTable = null
+        def setTable(relation: NamedRelation): Unit = table = relation
+          .asInstanceOf[DataSourceV2Relation].table.asInstanceOf[RowLevelOperationTable].table
+          .asInstanceOf[InMemoryRowLevelOperationTable]
+        V2Writes(spark.sessionState.analyzer.execute(update).transform {
+          case w: WriteDelta =>
+            setTable(w.table)
+            w.copy(projections = w.projections.copy(
+              rowIdProjection = withObjects(w.projections.rowIdProjection),
+              metadataProjection = w.projections.metadataProjection.map(withObjects)))
+          case w: ReplaceData =>
+            setTable(w.table)
+            w.copy(projections = w.projections.copy(
+              metadataProjection = w.projections.metadataProjection.map(withObjects)))
+        })
+
+        val info = table.lastWriteInfo
+        val narrow = property != "supports-deltas"
+        val rowSchema = if (narrow) info.columnUpdateSchema.get else info.schema
+        assert(rowSchema("o").dataType.catalogString === "struct<a:int>")
+        assert(info.columnUpdateSchema.isPresent === narrow)
+        val other = Seq(info.metadataSchema.get) ++
+          Option.when(property != "column-update-cow")(info.rowIdSchema.get)
+        other.foreach { schema =>
+          assert(schema.nonEmpty)
+          assert(schema.forall(_.dataType.catalogString == "struct<m:int>"), schema)
+        }
+        assert(!hasObject(info.schema))
+      }
+    }
+  }
+
   Seq("STRUCT" -> "named_struct", "OBJECT" -> "object").foreach { case (kind, function) =>
     test(s"SPARK-63486: UPDATE and MERGE of fields, $kind") {
       val t = "rowcat.ns.t"
@@ -809,6 +1154,8 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
         assert(df.schema("o").dataType.isInstanceOf[SqlObjectType])
         assert(columnTypes("relationcat.ns.v") ===
           Map("o" -> "object<a:int>", "l" -> "array<object<a:int>>"))
+        assert(sql("DESCRIBE TABLE relationcat.ns.v o").collect().toSeq
+          .contains(Row("data_type", "object<a:int>")))
         assert(spark.catalog.listColumns("relationcat.ns.v").collect().map(_.dataType) ===
           Array("object<a:int>", "array<object<a:int>>"))
       }
@@ -834,6 +1181,10 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
       checkAnswer(sql(s"SELECT * FROM $t"), Seq(Row(1, Row(1, Seq(Row(2)))), Row(2, null)))
       checkAnswer(sql(s"SELECT o.l FROM $t WHERE o.a = 1"), Row(Seq(Row(2))))
       assert(spark.table(t).schema("o").dataType.isInstanceOf[SqlObjectType])
+
+      sql(s"INSERT OVERWRITE $t VALUES (3, object('a', 3, 'l', NULL))")
+      assert(DataType.equalsIgnoreNullability(V1StructOnlyCatalog.lastWrite._1, schema))
+      checkAnswer(sql(s"SELECT * FROM $t"), Row(3, Row(3, null)))
     }
   }
 
@@ -855,6 +1206,21 @@ class SqlObjectV2CatalogSuite extends SharedSparkSession {
         assert(schema("o").dataType.isInstanceOf[SqlObjectType])
         assert(schema("o").metadata === Metadata.empty)
       }
+      // The statements above create the tables through the V1 path. This is the V2 path.
+      withTable("t3") {
+        val tableColumns =
+          CatalogV2Util.structTypeToV2Columns(StructType.fromDDL(columns))
+        val stored = CatalogV2Util.columnsForCatalog(catalog, tableColumns)
+        assert(stored.map(_.dataType).forall(!hasObject(_)))
+        catalog.createTable(Identifier.of(Array("default"), "t3"), new TableInfo.Builder()
+          .withColumns(stored)
+          .withProperties(util.Map.of(TableCatalog.PROP_PROVIDER, "parquet"))
+          .build())
+        val schema = spark.sessionState.catalog
+          .getTableMetadata(catalyst.TableIdentifier("t3")).schema
+        assert(schema === StructType.fromDDL(columns))
+        assert(!schema.json.contains("__OBJECTS"))
+      }
     }
   }
 }
@@ -868,6 +1234,7 @@ private object StructOnly {
     check(column.dataType)
     Option(column.defaultValue).toSeq.flatMap(d => Option(d.getValue) ++ Option(d.getExpression))
       .foreach(check)
+    Option(column.columnGenerationExpression).flatMap(g => Option(g.getExpression)).foreach(check)
   }
 
   def check(expression: V2Expression): Unit = {
@@ -885,6 +1252,9 @@ private object StructOnly {
 
 /** A connector that does not know the OBJECT type. */
 class StructOnlyCatalog extends InMemoryTableCatalog {
+  val readSchemas = mutable.ArrayBuffer.empty[StructType]
+  val writeSchemas = mutable.ArrayBuffer.empty[StructType]
+
   // scalastyle:off argcount
   override protected def newInMemoryTable(
       name: String,
@@ -911,6 +1281,7 @@ class StructOnlyCatalog extends InMemoryTableCatalog {
         new InMemoryScanBuilder(schema(), options) {
           override def pruneColumns(requiredSchema: StructType): Unit = {
             StructOnly.check(requiredSchema)
+            readSchemas += requiredSchema
             // As connectors that do not keep NOT NULL.
             super.pruneColumns(requiredSchema.asNullable)
           }
@@ -918,6 +1289,7 @@ class StructOnlyCatalog extends InMemoryTableCatalog {
 
       override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
         StructOnly.check(info.schema)
+        writeSchemas += info.schema
         super.newWriteBuilder(info)
       }
     }
@@ -942,42 +1314,150 @@ class StructOnlyStagingCatalog extends StagingInMemoryTableCatalog {
   }
 }
 
-/** The same for a connector that gets V2 predicates and variant extractions. */
-class StructOnlyV2FilterCatalog extends InMemoryTableCatalog {
-  val pushed = mutable.ArrayBuffer.empty[Predicate]
+/** What a connector got from push-down. */
+class PushDowns(acceptsObjects: Boolean) {
+  val predicates = mutable.ArrayBuffer.empty[Predicate]
   val extractions = mutable.ArrayBuffer.empty[VariantExtraction]
+  @volatile var acceptExtractions = false
 
-  override def loadTable(ident: Identifier): Table = {
-    val table = super.loadTable(ident).asInstanceOf[InMemoryTable]
-    new Table with SupportsRead with SupportsWrite {
-      override def name: String = table.name
-      override def columns: Array[Column] = table.columns
-      override def capabilities: util.Set[TableCapability] = table.capabilities
-      override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder =
-        table.newWriteBuilder(info)
-      override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
-        val builder = table.newScanBuilder(options).asInstanceOf[SupportsPushDownRequiredColumns]
-        new SupportsPushDownV2Filters
-            with SupportsPushDownRequiredColumns
-            with SupportsPushDownVariantExtractions {
-          override def pruneColumns(requiredSchema: StructType): Unit =
-            builder.pruneColumns(requiredSchema)
-          override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
-            predicates.foreach(StructOnly.check)
-            pushed ++= predicates
-            predicates
+  def add(pushed: Array[Predicate]): Unit = {
+    if (!acceptsObjects) pushed.foreach(StructOnly.check)
+    predicates ++= pushed
+  }
+
+  def add(pushed: Array[VariantExtraction]): Unit = {
+    if (!acceptsObjects) pushed.foreach(e => StructOnly.check(e.expectedDataType))
+    extractions ++= pushed
+  }
+
+  def checkSchema(schema: StructType): Unit = if (!acceptsObjects) StructOnly.check(schema)
+}
+
+object PushDowns {
+  /** The types that `expression` has for values. */
+  def typesOf(expression: V2Expression): Seq[DataType] = {
+    val own = expression match {
+      case l: LiteralValue[_] => Seq(l.dataType)
+      case c: V2Cast => Seq(c.expressionDataType, c.dataType)
+      case v: V2VariantGet => Seq(v.targetType)
+      case _ => Nil
+    }
+    own ++ expression.children.flatMap(typesOf)
+  }
+}
+
+/**
+ * Records the V2 predicates and variant extractions that it gets. It evaluates no predicate, so a
+ * DELETE changes nothing, and an overwrite only appends.
+ */
+class V2FilterTable(table: InMemoryTable, pushDowns: PushDowns)
+  extends Table with SupportsRead with SupportsWrite with SupportsDeleteV2 {
+
+  override def name: String = table.name
+  override def id: String = table.id
+  override def columns: Array[Column] = table.columns
+  override def capabilities: util.Set[TableCapability] = table.capabilities
+
+  override def canDeleteWhere(predicates: Array[Predicate]): Boolean = {
+    pushDowns.add(predicates)
+    true
+  }
+  override def deleteWhere(predicates: Array[Predicate]): Unit = {}
+
+  override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
+    val builder = table.newWriteBuilder(info)
+    new WriteBuilder with SupportsOverwriteV2 {
+      override def canOverwrite(predicates: Array[Predicate]): Boolean = {
+        pushDowns.add(predicates)
+        true
+      }
+      override def overwrite(predicates: Array[Predicate]): WriteBuilder = this
+      override def build(): Write = builder.build()
+    }
+  }
+
+  override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder = {
+    val builder = table.newScanBuilder(options).asInstanceOf[SupportsPushDownRequiredColumns]
+    new SupportsPushDownV2Filters
+        with SupportsPushDownRequiredColumns
+        with SupportsPushDownVariantExtractions {
+      private var accepted = Seq.empty[VariantExtraction]
+
+      override def pruneColumns(requiredSchema: StructType): Unit = {
+        pushDowns.checkSchema(requiredSchema)
+        builder.pruneColumns(requiredSchema)
+      }
+      override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
+        pushDowns.add(predicates)
+        predicates
+      }
+      override def pushedPredicates: Array[Predicate] = Array.empty
+      override def pushVariantExtractions(all: Array[VariantExtraction]): Array[Boolean] = {
+        pushDowns.add(all)
+        if (pushDowns.acceptExtractions) accepted = all.toSeq
+        all.map(_ => pushDowns.acceptExtractions)
+      }
+      override def build(): Scan = {
+        val scan = builder.build()
+        if (accepted.isEmpty) {
+          scan
+        } else {
+          val variant = StructType(accepted.zipWithIndex.map { case (e, i) =>
+            StructField(i.toString, e.expectedDataType, nullable = true, e.metadata)
+          })
+          new Scan {
+            override def readSchema: StructType = StructType(scan.readSchema.map { field =>
+              if (field.dataType == VariantType) field.copy(dataType = variant) else field
+            })
           }
-          override def pushedPredicates: Array[Predicate] = Array.empty
-          override def pushVariantExtractions(all: Array[VariantExtraction]): Array[Boolean] = {
-            all.foreach(e => StructOnly.check(e.expectedDataType))
-            extractions ++= all
-            all.map(_ => false)
-          }
-          override def build(): Scan = builder.build()
         }
       }
     }
   }
+}
+
+trait V2FilterCatalog extends InMemoryTableCatalog {
+  def pushDowns: PushDowns
+
+  override def loadTable(ident: Identifier): Table =
+    new V2FilterTable(super.loadTable(ident).asInstanceOf[InMemoryTable], pushDowns)
+
+  override def loadTable(ident: Identifier, privileges: util.Set[TableWritePrivilege]): Table =
+    loadTable(ident)
+}
+
+/** A connector with V2 predicates that does not know the OBJECT type. */
+class StructOnlyV2FilterCatalog extends V2FilterCatalog {
+  override val pushDowns: PushDowns = new PushDowns(acceptsObjects = false)
+}
+
+/** A connector with V2 predicates that supports the OBJECT type. */
+class ObjectV2FilterCatalog extends ObjectCatalog with V2FilterCatalog {
+  override val pushDowns: PushDowns = new PushDowns(acceptsObjects = true)
+}
+
+/** The same without a catalog, for an empty table. */
+class V2FilterSource extends TableProvider {
+  override def supportsExternalMetadata: Boolean = true
+  override def inferSchema(options: CaseInsensitiveStringMap): StructType = new StructType()
+  override def getTable(
+      schema: StructType,
+      partitioning: Array[Transform],
+      properties: util.Map[String, String]): Table = {
+    val table = new InMemoryTable(
+      "t", CatalogV2Util.structTypeToV2Columns(schema), partitioning, properties)
+    new V2FilterTable(table, V2FilterSource.pushDowns)
+  }
+}
+
+object V2FilterSource {
+  val pushDowns = new PushDowns(acceptsObjects = true)
+}
+
+/** A connector with join push-down that supports the OBJECT type. */
+class ObjectJoinCatalog extends InMemoryTableWithJoinAndSampleCatalog {
+  override def capabilities: util.Set[TableCatalogCapability] =
+    (super.capabilities.asScala.toSet + TableCatalogCapability.SUPPORTS_OBJECT_TYPE).asJava
 }
 
 /** A connector that supports the OBJECT type. */
@@ -990,13 +1470,20 @@ class ObjectCatalog extends InMemoryTableCatalog {
 class MetadataDroppingCatalog extends StructOnlyCatalog {
   override def createTable(ident: Identifier, tableInfo: TableInfo): Table = {
     val columns = tableInfo.columns.map { c =>
-      Column.create(c.name, c.dataType, c.nullable, c.comment, c.defaultValue, null)
+      Column.create(
+        c.name, withoutMetadata(c.dataType), c.nullable, c.comment, c.defaultValue, null)
     }
     super.createTable(ident, new TableInfo.Builder()
       .withColumns(columns)
       .withPartitions(tableInfo.partitions)
       .withProperties(tableInfo.properties)
       .build())
+  }
+
+  private def withoutMetadata(dataType: DataType): DataType = dataType.transformRecursively {
+    case StructType(fields) => StructType(fields.map { f =>
+      f.copy(dataType = withoutMetadata(f.dataType), metadata = Metadata.empty)
+    })
   }
 }
 
@@ -1008,7 +1495,8 @@ class V1StructOnlyCatalog extends InMemoryTableCatalog {
       override def name: String = ident.toString
       override def columns: Array[Column] = tableInfo.columns
       override def capabilities: util.Set[TableCapability] =
-        util.EnumSet.of(TableCapability.BATCH_READ, TableCapability.V1_BATCH_WRITE)
+        util.EnumSet.of(TableCapability.BATCH_READ, TableCapability.V1_BATCH_WRITE,
+          TableCapability.TRUNCATE)
       override def newScanBuilder(options: CaseInsensitiveStringMap): ScanBuilder =
         () => new V1Scan {
           override def readSchema: StructType = V1StructOnlyCatalog.lastWrite._1
@@ -1022,7 +1510,9 @@ class V1StructOnlyCatalog extends InMemoryTableCatalog {
         }
       override def newWriteBuilder(info: LogicalWriteInfo): WriteBuilder = {
         StructOnly.check(info.schema)
-        new WriteBuilder {
+        new WriteBuilder with SupportsTruncate {
+          // Each write replaces the rows.
+          override def truncate(): WriteBuilder = this
           override def build(): Write = new V1Write {
             override def toInsertableRelation: InsertableRelation = (data: DataFrame, _: Boolean) =>
               V1StructOnlyCatalog.lastWrite = (data.schema, data.collect())

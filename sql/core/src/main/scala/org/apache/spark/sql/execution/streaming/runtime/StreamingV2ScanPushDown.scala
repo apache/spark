@@ -554,6 +554,8 @@ private[sql] object StreamingV2ScanPushDown
    * @param reads what the query reads from the relation, or None to read all its columns with no
    *              filter
    * @param source the name of the source in the errors of its scan, see `sourceName`
+   * @param acceptsObjects whether the source gets predicates with an OBJECT, see
+   *                       `CatalogV2Util.acceptsObjectType`
    */
   def buildScan(
       table: SupportsRead,
@@ -561,7 +563,8 @@ private[sql] object StreamingV2ScanPushDown
       output: Seq[AttributeReference],
       conf: SQLConf,
       reads: => Option[Reads],
-      source: Seq[String])(
+      source: Seq[String],
+      acceptsObjects: Boolean)(
       createStream: Scan => SparkDataStream): StreamingScan = {
     val capabilities = table.capabilities()
     val returnsReadSchema = capabilities.contains(TableCapability.STREAMING_COLUMN_PRUNING)
@@ -587,7 +590,8 @@ private[sql] object StreamingV2ScanPushDown
     // These builders also get the other filters that all the reads apply and that cannot fail
     // (see `ExprUtils.canEvaluateUnconditionally`), wherever they are, after the leading ones.
     // `PushDownUtils.pushFilters` decides which filters the builder gets in the same way.
-    def gets(filter: Expression): Boolean = PushDownUtils.getsFilter(builder, filter)
+    def gets(filter: Expression): Boolean =
+      PushDownUtils.getsFilter(builder, filter, acceptsObjects)
     val filters = known.filter(_ => pushesFilters)
       .map { r =>
         builder match {
@@ -613,7 +617,8 @@ private[sql] object StreamingV2ScanPushDown
         // Each micro-batch checks that its plan applies these filters to all the rows that it
         // reads from the source, see `checkPushedFilters`, so the scan may apply any of them, in
         // any form.
-        val (pushed, _) = PushDownUtils.pushFilters(builder, filters, partitionFields = None)
+        val (pushed, _) = PushDownUtils.pushFilters(
+          builder, filters, partitionFields = None, acceptsObjects)
         val taken = pushed.fold(_.mkString(", "), _.mkString(", "))
         logInfo(log"The scan builder of the streaming table " +
           log"${MDC(LogKeys.STREAMING_TABLE, table)} took the filters " +

@@ -557,6 +557,17 @@ class ObjectTypeEncodingSuite extends SparkFunSuite with SQLHelper {
     assert(restoreTypes(nullable, notNull) ===
       schemaOf("o OBJECT<a INT, s STRUCT<b: INT>, c INT>, s STRUCT<d: INT>"))
 
+    def collections(hasNull: Boolean): StructType = {
+      val fields = Array(
+        StructField("l", ArrayType(IntegerType, containsNull = hasNull)),
+        StructField("m", MapType(StringType, IntegerType, valueContainsNull = hasNull)))
+      StructType(Array(StructField("o", SqlObjectType(fields))))
+    }
+    assert(restoreTypes(
+      DataTypeUtils.objectsAsStructs(collections(hasNull = true)),
+      collections(hasNull = false),
+      likeNullability = true) === collections(hasNull = false))
+
     // A field that only the read schema has keeps its type.
     val extra = new StructType().add("z", new StructType().add("a", IntegerType))
     assert(restoreTypes(extra, schema) === extra)

@@ -751,9 +751,10 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
           }
           // fail if any filter cannot be converted.
           // correctness depends on removing all matching data.
+          val acceptsObjects = r.acceptsObjectType
           val filters = DataSourceStrategy.normalizeExprs(Seq(condition), output)
               .flatMap(splitConjunctivePredicates(_).map {
-                f => DataSourceV2Strategy.translateFilterV2(f).getOrElse(
+                f => DataSourceV2Strategy.translateFilterV2(f, acceptsObjects).getOrElse(
                   throw QueryCompilationErrors.cannotTranslateExpressionToSourceFilterError(f))
               }).toArray
 
@@ -1023,6 +1024,7 @@ class DataSourceV2Strategy(session: SparkSession) extends Strategy with Predicat
       ResolveTableConstraints.validateCatalogForTableChange(
         a.changes, table.catalog, table.identifier)
       CatalogV2Util.checkObjectTypeInChanges(
+        "ALTER TABLE",
         table.catalog, table.identifier, table.schema, a.changes)
       AlterTableExec(
         table.catalog,
@@ -1124,8 +1126,13 @@ private[sql] object DataSourceV2Strategy extends Logging {
   /**
    * Translates a Catalyst [[Expression]] to a data source V2 [[Predicate]] if the entire
    * expression can be translated.
+   *
+   * @param acceptsObjects whether the predicate can have an OBJECT, see
+   *                       [[CatalogV2Util.acceptsObjectType]].
    */
-  protected[sql] def translateFilterV2(predicate: Expression): Option[Predicate] = {
+  protected[sql] def translateFilterV2(
+      predicate: Expression,
+      acceptsObjects: Boolean = false): Option[Predicate] = {
     predicate match {
       case And(left, right) =>
         // See SPARK-12218 for detailed discussion
@@ -1138,21 +1145,20 @@ private[sql] object DataSourceV2Strategy extends Logging {
         // Pushing one leg of AND down is only safe to do at the top level.
         // You can see ParquetFilters' createFilter for more details.
         for {
-          leftFilter <- translateFilterV2(left)
-          rightFilter <- translateFilterV2(right)
+          leftFilter <- translateFilterV2(left, acceptsObjects)
+          rightFilter <- translateFilterV2(right, acceptsObjects)
         } yield new V2And(leftFilter, rightFilter)
 
       case Or(left, right) =>
         for {
-          leftFilter <- translateFilterV2(left)
-          rightFilter <- translateFilterV2(right)
+          leftFilter <- translateFilterV2(left, acceptsObjects)
+          rightFilter <- translateFilterV2(right, acceptsObjects)
         } yield new V2Or(leftFilter, rightFilter)
 
       case Not(child) =>
-        translateFilterV2(child).map(new V2Not(_))
+        translateFilterV2(child, acceptsObjects).map(new V2Not(_))
 
-      case PushablePredicate(expr) => Some(expr)
-      case _ => None
+      case _ => PushablePredicate.translate(predicate, acceptsObjects)
     }
   }
 
@@ -1162,14 +1168,16 @@ private[sql] object DataSourceV2Strategy extends Logging {
    * Runtime filters usually contain a subquery that must be evaluated before the translation.
    * If the underlying subquery hasn't completed yet, this method will throw an exception.
    */
-  protected[sql] def translateRuntimeFilterV2(expr: Expression): Option[Predicate] = expr match {
+  protected[sql] def translateRuntimeFilterV2(
+      expr: Expression,
+      acceptsObjects: Boolean = false): Option[Predicate] = expr match {
     case TrueLiteral => None
     case in: InSubqueryExec if in.isResultUnavailable =>
       None
     case in: InSubqueryExec if in.values().exists(_.isEmpty) =>
       Some(new AlwaysFalse())
-    // A connector may not know the OBJECT type of the values.
-    case in: InSubqueryExec if CatalogV2Util.hasObjectType(in.child.dataType) =>
+    case in: InSubqueryExec if !acceptsObjects &&
+        CatalogV2Util.hasObjectType(in.child.dataType) =>
       unsupportedRuntimeFilter(in)
     case in @ InSubqueryExec(PushableColumnAndNestedColumn(name), _, _, _, _, _) =>
       val literals = subqueryValues(in).map(LiteralValue(_, in.child.dataType))
@@ -1212,8 +1220,10 @@ private[sql] object DataSourceV2Strategy extends Logging {
    * some sources fail on it. [[replaceNullPredicates]] replaces such a predicate.
    */
   protected[sql] def translateScalarSubqueryFilterV2(
-      expr: Expression): Option[Predicate] = {
-    translateFilterV2(ExecScalarSubquery.replaceWithLiterals(expr)).map(replaceNullPredicates(_))
+      expr: Expression,
+      acceptsObjects: Boolean = false): Option[Predicate] = {
+    translateFilterV2(ExecScalarSubquery.replaceWithLiterals(expr), acceptsObjects)
+      .map(replaceNullPredicates(_))
   }
 
   /**
@@ -1339,5 +1349,8 @@ private[sql] object DataSourceV2Strategy extends Logging {
  * Get the expression of DS V2 to represent catalyst predicate that can be pushed down.
  */
 object PushablePredicate extends Logging {
-  def unapply(e: Expression): Option[Predicate] = new V2ExpressionBuilder(e, true).buildPredicate()
+  def unapply(e: Expression): Option[Predicate] = translate(e, acceptsObjects = false)
+
+  def translate(e: Expression, acceptsObjects: Boolean): Option[Predicate] =
+    new V2ExpressionBuilder(e, isPredicate = true, acceptsObjects = acceptsObjects).buildPredicate()
 }

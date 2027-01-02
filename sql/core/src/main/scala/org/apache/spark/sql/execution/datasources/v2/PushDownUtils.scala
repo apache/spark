@@ -61,9 +61,12 @@ object PushDownUtils extends Logging {
    * [[SupportsPushDownCatalystFilters]] builder. The other filters are only evaluated after the
    * scan. [[pushFilters]] decides with the same functions.
    */
-  def getsFilter(scanBuilder: ScanBuilder, filter: Expression): Boolean = scanBuilder match {
+  def getsFilter(
+      scanBuilder: ScanBuilder,
+      filter: Expression,
+      acceptsObjects: Boolean): Boolean = scanBuilder match {
     case _: SupportsPushDownFilters => toDataSourceFilter(filter, None).isDefined
-    case _: SupportsPushDownV2Filters => toPredicate(filter).isDefined
+    case _: SupportsPushDownV2Filters => toPredicate(filter, acceptsObjects).isDefined
     case _: SupportsPushDownCatalystFilters => getsCatalystFilter(filter)
     case _ => false
   }
@@ -78,9 +81,9 @@ object PushDownUtils extends Logging {
   }
 
   // A nondeterministic filter is only evaluated after the scan, see `pushFilters`.
-  private def toPredicate(filter: Expression): Option[Predicate] = {
+  private def toPredicate(filter: Expression, acceptsObjects: Boolean): Option[Predicate] = {
     if (filter.deterministic) {
-      DataSourceV2Strategy.translateFilterV2(filter)
+      DataSourceV2Strategy.translateFilterV2(filter, acceptsObjects)
     } else {
       None
     }
@@ -133,12 +136,15 @@ object PushDownUtils extends Logging {
    * @param partitionFields When non-empty, metadata for [[Table#partitioning()]].
    *                        When set and the scan supports V2 filters,
    *                        [[PartitionPredicate]] can be pushed for a second pass.
+   * @param acceptsObjects Whether V2 predicates can have an OBJECT, see
+   *                       [[CatalogV2Util.acceptsObjectType]].
    * @return pushed filter and post-scan filters.
    */
   def pushFilters(
       scanBuilder: ScanBuilder,
       filters: Seq[Expression],
-      partitionFields: Option[Seq[PartitionPredicateField]])
+      partitionFields: Option[Seq[PartitionPredicateField]],
+      acceptsObjects: Boolean = false)
       : (Either[Seq[sources.Filter], Seq[Predicate]], Seq[Expression]) = {
     // Both V2 filter APIs keep non-deterministic filters for post-scan evaluation. A source may
     // evaluate a pushed predicate a different number of times or at a different point than Spark,
@@ -181,7 +187,7 @@ object PushDownUtils extends Logging {
         // Keep the whole original for each offer: CAST and TRY_CAST, for example, can
         // translate to the same V2 predicate.
         val (translated, untranslatableExprs) = deterministicFilters.partitionMap { expr =>
-          toPredicate(expr).map(_ -> expr).toLeft(expr)
+          toPredicate(expr, acceptsObjects).map(_ -> expr).toLeft(expr)
         }
         val offered = translated.map(_._1)
         val returned = r.pushPredicates(offered.toArray).toImmutableArraySeq
@@ -285,10 +291,12 @@ object PushDownUtils extends Logging {
 
       case filterableScan: SupportsRuntimeV2Filtering if pushableFilters.nonEmpty =>
         // Push down translatable runtime filters.
+        val acceptsObjects = CatalogV2Util.hasObjectColumn(table)
         val filtersToTranslated = pushableFilters.flatMap { f =>
           (f match {
-            case DynamicPruningExpression(e) => DataSourceV2Strategy.translateRuntimeFilterV2(e)
-            case o => DataSourceV2Strategy.translateScalarSubqueryFilterV2(o)
+            case DynamicPruningExpression(e) =>
+              DataSourceV2Strategy.translateRuntimeFilterV2(e, acceptsObjects)
+            case o => DataSourceV2Strategy.translateScalarSubqueryFilterV2(o, acceptsObjects)
           }).map(f -> _)
         }.toMap
 

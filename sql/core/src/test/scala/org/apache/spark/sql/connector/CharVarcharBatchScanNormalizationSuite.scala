@@ -1649,7 +1649,7 @@ private class FilteringExternalRowTable(v2: Boolean) extends CharVarcharV1ScanTa
         Nil
       }
       override def pushedFilters: Array[Predicate] =
-        predicates.flatMap(DataSourceV2Strategy.translateFilterV2).toArray
+        predicates.flatMap(DataSourceV2Strategy.translateFilterV2(_)).toArray
       override def build(): Scan = {
         val bound = predicates.map(_.transform {
           case a: AttributeReference =>

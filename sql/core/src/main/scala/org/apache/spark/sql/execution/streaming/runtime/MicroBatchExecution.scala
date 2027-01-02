@@ -39,7 +39,7 @@ import org.apache.spark.sql.catalyst.trees.TreePattern.CURRENT_LIKE
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.classic.{Dataset, SparkSession}
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
-import org.apache.spark.sql.connector.catalog.{SupportsRead, SupportsWrite, TableCapability, TransactionalCatalogPlugin}
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, SupportsRead, SupportsWrite, TableCapability, TransactionalCatalogPlugin}
 import org.apache.spark.sql.connector.read.streaming.{MicroBatchStream, Offset => OffsetV2, ReadLimit, SparkDataStream, SupportsAdmissionControl, SupportsRealTimeMode, SupportsTriggerAvailableNow}
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{SparkPlan, SQLExecution}
@@ -383,7 +383,8 @@ class MicroBatchExecution(
             // readSchema().
             val streamingScan = StreamingV2ScanPushDown.buildScan(
               table, options, output, streamConf, columnsAndFiltersOfSources.get(s),
-              StreamingV2ScanPushDown.sourceName(table, catalog, identifier))(
+              StreamingV2ScanPushDown.sourceName(table, catalog, identifier),
+              CatalogV2Util.acceptsObjectType(table, catalog))(
               _.toMicroBatchStream(metadataPath))
             val relation = StreamingDataSourceV2Relation(
                 table,
