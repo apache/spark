@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   caseSensitiveResolution,
   Resolver
 }
+import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.util.FieldMetadataUtils.FIELD_ID_METADATA_KEY
 import org.apache.spark.sql.connector.catalog.TableChange
 import org.apache.spark.sql.internal.SQLConf
@@ -42,6 +43,7 @@ import org.apache.spark.sql.types.{
   ArrayType, DataType, MapType, Metadata, MetadataBuilder,
   StructField, StructType
 }
+import org.apache.spark.util.ArrayImplicits._
 
 
 object SchemaInferenceUtils extends Logging {
@@ -230,19 +232,32 @@ object SchemaInferenceUtils extends Logging {
    * Exact keying also avoids silently collapsing two genuinely distinct declared columns that
    * differ only in case (`value` and `Value`) into an arbitrary one of the two.
    *
+   * Catalogs commonly change a type in place only to a wider one, so a column whose new type is
+   * not a widening is dropped and added back, if it is one of `replaceableColumns`. A type change
+   * is a widening if `Cast.canUpCast` accepts it; a nested field that is added or removed is not
+   * one. The column is added back as nullable, with the type and comment it has in
+   * `targetSchema`, and is then made NOT NULL if `targetSchema` says so, as a catalog may refuse
+   * to add a NOT NULL column.
+   *
    * TODO (SPARK-59269): Support changes to field default value in the target schema.
    *
    * @param currentSchema The current schema of the table
    * @param targetSchema The target schema that we want the table to have
+   * @param replaceableColumns Top-level columns that may be dropped and added back, which loses
+   *                           their values.
    * @return A sequence of TableChange objects representing the necessary changes
    */
-  def diffSchemas(currentSchema: StructType, targetSchema: StructType): Seq[TableChange] =
+  def diffSchemas(
+      currentSchema: StructType,
+      targetSchema: StructType,
+      replaceableColumns: Set[String] = Set.empty): Seq[TableChange] =
     diffStructs(
       currentStruct = currentSchema,
       targetStruct = targetSchema,
       // Root call: path is empty because current and target are the
       // top-level schemas.
-      pathToStruct = Seq.empty
+      pathToStruct = Seq.empty,
+      replaceableColumns = replaceableColumns
     )
 
   /**
@@ -253,11 +268,13 @@ object SchemaInferenceUtils extends Logging {
    * @param pathToStruct Path segments from the top-level schema to this
    *                     struct, if this is a nested struct. Empty for the
    *                     root call.
+   * @param replaceableColumns See [[diffSchemas]]. Empty for a nested struct.
    */
   private def diffStructs(
       currentStruct: StructType,
       targetStruct: StructType,
-      pathToStruct: Seq[String]): Seq[TableChange] = {
+      pathToStruct: Seq[String],
+      replaceableColumns: Set[String] = Set.empty): Seq[TableChange] = {
     val topLevelFieldsInCurrent = currentStruct.fields.map(field => field.name -> field).toMap
     val topLevelFieldsInTarget = targetStruct.fields.map(field => field.name -> field).toMap
 
@@ -294,15 +311,46 @@ object SchemaInferenceUtils extends Logging {
       fieldInCurrent =>
         topLevelFieldsInTarget.get(fieldInCurrent.name).toSeq.flatMap {
           fieldInTarget =>
-            diffField(
+            val pathToField = pathToStruct :+ fieldInCurrent.name
+            val changesInPlace = diffField(
               currentField = fieldInCurrent,
               targetField = fieldInTarget,
-              pathToField = pathToStruct :+ fieldInCurrent.name
+              pathToField = pathToField
             )
+            if (replaceableColumns.contains(fieldInCurrent.name) &&
+                !changesInPlace.forall(isWidening(currentStruct, _))) {
+              // In this order, as `TableCatalog.alterTable` applies changes in the order given.
+              Seq(
+                TableChange.deleteColumn(pathToField.toArray, false),
+                TableChange.addColumn(
+                  pathToField.toArray,
+                  fieldInTarget.dataType,
+                  true,
+                  fieldInTarget.getComment().orNull
+                )
+              ) ++ Option.when(!fieldInTarget.nullable)(
+                TableChange.updateColumnNullability(pathToField.toArray, false)
+              )
+            } else {
+              changesInPlace
+            }
         }
     }
 
     columnsAdded ++ columnsDeleted ++ columnsUpdated
+  }
+
+  /**
+   * Whether `change`, which [[diffField]] emitted for a column of `currentSchema`, leaves the type
+   * of the column as it is or widens it (see [[diffSchemas]]).
+   */
+  private def isWidening(currentSchema: StructType, change: TableChange): Boolean = change match {
+    case typeChange: TableChange.UpdateColumnType =>
+      currentSchema
+        .findNestedField(typeChange.fieldNames().toImmutableArraySeq, includeCollections = true)
+        .exists { case (_, leaf) => Cast.canUpCast(leaf.dataType, typeChange.newDataType()) }
+    case _: TableChange.AddColumn | _: TableChange.DeleteColumn => false
+    case _ => true
   }
 
   /**

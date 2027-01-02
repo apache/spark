@@ -40,6 +40,7 @@ import org.apache.spark.sql.connector.catalog.{
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructType
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, Transform}
 import org.apache.spark.sql.execution.command.CreateViewCommand
+import org.apache.spark.sql.pipelines.autocdc.AutoCdcReservedNames
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
 import org.apache.spark.sql.pipelines.util.{
   PipelinesCatalogUtils,
@@ -436,14 +437,25 @@ object DatasetManager extends Logging {
     // existing data is wiped and the schema is taken directly from this run's computed schema.
     val isTableIncrementallyUpdated = table.isStreamingTable && !isFullRefresh
 
-    // Wipe the data if we need to
-    if (existingTableOpt.isDefined && !isTableIncrementallyUpdated) {
-      context.spark.sql(s"TRUNCATE TABLE ${table.identifier.quotedString}")
-    }
-
     val autoCdcAuxTableSpecOpt = auxiliaryTableSpecOpt.collect {
         case autoCdcSpec: AutoCdcAuxiliaryTableSpec => autoCdcSpec
       }
+
+    // Wipe the data if we need to
+    if (!isTableIncrementallyUpdated) {
+      existingTableOpt.foreach { existingTable =>
+        // The caller checks the same after materialization, which is too late for a target
+        // wiped here.
+        if (autoCdcAuxTableSpecOpt.isDefined) {
+          requireAutoCdcTargetSupportsRowLevelOps(
+            targetTable = table,
+            targetTableCatalogEntity = existingTable
+          )
+        }
+        context.spark.sql(s"TRUNCATE TABLE ${table.identifier.quotedString}")
+      }
+    }
+
     val effectiveCaseSensitive = effectiveCaseSensitivityFor(
       resolvedDataflowGraph, table.identifier, context)
     val effectiveResolver = SchemaInferenceUtils.resolverFor(effectiveCaseSensitive)
@@ -494,6 +506,19 @@ object DatasetManager extends Logging {
           // The legacy setting restores keeping the table's metadata, as in Spark 4.4.
           mergeWithDesiredMetadata =
             !context.spark.sessionState.conf.legacyPipelinesKeepStreamingTableColumnMetadata,
+          // A full refresh is how the sequencing type or the SCD type of an AutoCDC flow changes,
+          // as an incremental run rejects either as drift. They decide the types of the reserved
+          // columns of the target, which was wiped above.
+          replaceableColumns = autoCdcAuxTableSpecOpt match {
+            case Some(autoCdcSpec) if !isTableIncrementallyUpdated =>
+              val reservedColumnNames =
+                AutoCdcReservedNames.reservedColumnNames(autoCdcSpec.expectedScdType)
+              // By the resolver, as a declared schema may spell a reserved column in another case.
+              outputSchema.fieldNames
+                .filter(name => reservedColumnNames.exists(effectiveResolver(name, _)))
+                .toSet
+            case _ => Set.empty
+          },
           caseSensitive = effectiveCaseSensitive
         )
       case None =>
@@ -618,6 +643,7 @@ object DatasetManager extends Logging {
             // alters this table, nor fails the update when the drift sits under nested complex
             // types that `diffSchemas` cannot evolve.
             mergeWithDesiredMetadata = false,
+            replaceableColumns = Set.empty,
             caseSensitive = caseSensitive
           )
         case None =>
@@ -752,6 +778,9 @@ object DatasetManager extends Logging {
    * @param mergeWithDesiredMetadata whether shared columns take their metadata from the desired
    *                                schema (see `mergeSchemasWithDataMetadata`) rather than keeping
    *                                the table's.
+   * @param replaceableColumns      the columns that `diffSchemas` may drop and add back. Only for
+   *                                a table whose rows the caller has removed, as a replaced
+   *                                column loses its values.
    * @param caseSensitive           whether the additive schema merge treats field names differing
    *                                only in case as distinct columns. Callers should pass the
    *                                effective `spark.sql.caseSensitive` used to resolve the schema
@@ -770,6 +799,7 @@ object DatasetManager extends Logging {
       properties: Map[String, String],
       mergeWithExistingSchema: Boolean,
       mergeWithDesiredMetadata: Boolean,
+      replaceableColumns: Set[String],
       caseSensitive: Boolean): Unit = {
     val currentSchema = v2ColumnsToStructType(existingTable.columns())
     val targetSchema = if (mergeWithExistingSchema && mergeWithDesiredMetadata) {
@@ -786,7 +816,18 @@ object DatasetManager extends Logging {
     // above has already folded a case-only-differing incoming field onto the persisted one. On the
     // non-merging paths (materialized views, full refresh), `targetSchema` is the declared schema
     // as-is, where exact-name matching keeps a case-only rename visible as a schema change.
-    val columnChanges = diffSchemas(currentSchema, targetSchema)
+    val columnChanges = diffSchemas(currentSchema, targetSchema, replaceableColumns)
+    // A dropped column that the target still defines was replaced, not removed.
+    val replacedColumns = columnChanges.collect {
+      case c: TableChange.DeleteColumn if c.fieldNames().length == 1 => c.fieldNames().head
+    }.filter(targetSchema.fieldNames.contains)
+    if (replacedColumns.nonEmpty) {
+      logInfo(
+        log"Dropping and adding back columns " +
+        log"${MDC(LogKeys.COLUMN_NAMES, replacedColumns.mkString(", "))} of table " +
+        log"${MDC(LogKeys.TABLE_NAME, tableIdentifier)}, whose types or nested fields changed."
+      )
+    }
     // A comment change can remove a comment that was set directly on the table, which the
     // pipeline cannot restore, so record which columns had theirs changed.
     val columnsWithCommentChange = columnChanges.collect {

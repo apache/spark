@@ -40,4 +40,14 @@ private[pipelines] object AutoCdcReservedNames {
    * Note that the schema of the CDC metadata column however can and does differ on the SCD-type.
    */
   val cdcMetadataColName: String = s"${prefix}metadata"
+
+  /**
+   * Names of the reserved columns that an AutoCDC flow of the given SCD type adds to its target
+   * table, next to the columns it selects from its source. Their types follow from the flow's
+   * sequencing type and SCD type.
+   */
+  def reservedColumnNames(scdType: ScdType): Set[String] = scdType match {
+    case ScdType.Type1 => Set(cdcMetadataColName)
+    case ScdType.Type2 => Scd2BatchProcessor.reservedFrameworkColNames
+  }
 }
