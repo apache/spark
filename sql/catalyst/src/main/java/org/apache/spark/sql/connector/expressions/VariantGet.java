@@ -30,6 +30,9 @@ import org.apache.spark.sql.types.DataType;
  * {@link #failOnError()} selects between them (throw vs. return null on a cast failure), and
  * {@link #timeZoneId()} binds the time zone used for timestamp casts. {@code V2ExpressionBuilder}
  * produces it so data sources can push variant extractions down (for example into filters).
+ * <p>
+ * The path can contain the array wildcard {@code [*]}. See
+ * {@link org.apache.spark.sql.connector.read.VariantExtraction} for what such a path returns.
  *
  * @since 4.3.0
  */
