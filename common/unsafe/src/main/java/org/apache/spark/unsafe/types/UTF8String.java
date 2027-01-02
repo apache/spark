@@ -2376,6 +2376,12 @@ public final class UTF8String implements Comparable<UTF8String>, Externalizable,
    */
   @Override
   public String toString() {
+    if (base instanceof byte[] bytes && offset >= BYTE_ARRAY_OFFSET && numBytes >= 0) {
+      final long arrayOffset = offset - BYTE_ARRAY_OFFSET;
+      if (arrayOffset <= (long) bytes.length - numBytes) {
+        return new String(bytes, (int) arrayOffset, numBytes, StandardCharsets.UTF_8);
+      }
+    }
     return new String(getBytes(), StandardCharsets.UTF_8);
   }
 

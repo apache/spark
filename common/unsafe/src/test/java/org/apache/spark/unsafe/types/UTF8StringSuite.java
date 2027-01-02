@@ -1208,9 +1208,11 @@ public class UTF8StringSuite {
       array[i] = buffer.getInt();
     }
 
+    UTF8String str = fromAddress(array, Platform.INT_ARRAY_OFFSET, length);
+    // Also covers the non-byte[] fallback in toString() (SPARK-63407).
+    assertEquals("大千世界", str.toString());
     final ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-    fromAddress(array, Platform.INT_ARRAY_OFFSET, length)
-        .writeTo(outputStream);
+    str.writeTo(outputStream);
     assertEquals("大千世界", outputStream.toString(StandardCharsets.UTF_8.name()));
   }
 
@@ -1969,6 +1971,78 @@ public class UTF8StringSuite {
       sb.appendCodePoint(i);
       assert(usb.build().equals(UTF8String.fromString(sb.toString())));
     }
+  }
+
+  @Test
+  public void toStringFromSlice() {
+    byte[] bytes = new byte[] {
+      'x', 'x', 'a', 'b', 'c', (byte) 0xE4, (byte) 0xB8, (byte) 0xAD,
+      (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80, 'y', 'y'
+    };
+    String expected = new StringBuilder("abc")
+        .appendCodePoint(0x4E2D)
+        .appendCodePoint(0x1F600)
+        .toString();
+    UTF8String slice = fromBytes(bytes, 2, 10);
+    assertEquals(expected, slice.toString());
+    UTF8String full = fromBytes(new byte[] {'a', 'b', 'c'});
+    assertEquals("abc", full.toString());
+    UTF8String empty = fromBytes(new byte[0]);
+    assertEquals("", empty.toString());
+    UTF8String invalid = fromBytes(new byte[] {'x', (byte) 0xFF, 'a', 'y'}, 1, 2);
+    String invalidStr = invalid.toString();
+    assertEquals(2, invalidStr.length());
+    assertEquals(0xFFFD, invalidStr.charAt(0));
+    assertEquals('a', invalidStr.charAt(1));
+
+    // Slices that start or end inside a multi-byte UTF-8 sequence must be decoded independently.
+    // Decoding the whole array first would produce a valid character, not replacement characters.
+    UTF8String midStart =
+        fromBytes(new byte[] {(byte) 0xE4, (byte) 0xB8, (byte) 0xAD, 'z'}, 1, 2);
+    String midStartStr = midStart.toString();
+    assertEquals(2, midStartStr.length());
+    assertEquals(0xFFFD, midStartStr.charAt(0));
+    assertEquals(0xFFFD, midStartStr.charAt(1));
+
+    UTF8String midEnd =
+        fromBytes(new byte[] {'a', (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80, 'z'}, 1, 3);
+    String midEndStr = midEnd.toString();
+    assertEquals(1, midEndStr.length());
+    assertEquals(0xFFFD, midEndStr.charAt(0));
+  }
+
+  @Test
+  public void toStringWithSharedBackingArray() {
+    byte[] shared = "first:second:third".getBytes(StandardCharsets.UTF_8);
+    UTF8String s1 = fromBytes(shared, 0, 5);
+    UTF8String s2 = fromBytes(shared, 6, 6);
+    UTF8String s3 = fromBytes(shared, 13, 5);
+    UTF8String overlap = fromBytes(shared, 3, 6);
+    assertEquals("first", s1.toString());
+    assertEquals("second", s2.toString());
+    assertEquals("third", s3.toString());
+    assertEquals("st:sec", overlap.toString());
+
+    String before1 = s1.toString();
+    String before2 = s2.toString();
+    String before3 = s3.toString();
+    shared[6] = 'S';
+    shared[7] = 'E';
+    // Previously returned Strings are copies and do not change with the backing array.
+    assertEquals("first", before1);
+    assertEquals("second", before2);
+    assertEquals("third", before3);
+    // New conversions read the current contents of each slice.
+    assertEquals("first", s1.toString());
+    assertEquals("SEcond", s2.toString());
+    assertEquals("third", s3.toString());
+    assertEquals("st:SEc", overlap.toString());
+
+    // Views created from explicit addresses (UnsafeRow style) on the same backing array.
+    UTF8String addr1 = fromAddress(shared, BYTE_ARRAY_OFFSET, 5);
+    UTF8String addr2 = fromAddress(shared, BYTE_ARRAY_OFFSET + 6, 6);
+    assertEquals("first", addr1.toString());
+    assertEquals("SEcond", addr2.toString());
   }
 
   @Test
