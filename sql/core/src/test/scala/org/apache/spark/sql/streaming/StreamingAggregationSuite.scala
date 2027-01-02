@@ -214,6 +214,31 @@ class StreamingAggregationSuite extends StateStoreMetricsTest with Assertions {
     }
   }
 
+  testWithAllStateVersions("SPARK-63533: restart fails if the aggregates are reordered") {
+    withTempDir { dir =>
+      val inputData = MemoryStream[(String, Long, Long)]
+      val totals = inputData.toDF()
+        .toDF("uid", "amount", "fee")
+        .groupBy($"uid")
+        .agg(sum($"amount").as("amount"), sum($"fee").as("fee"))
+
+      testStream(totals, Update)(
+        StartStream(checkpointLocation = dir.getAbsolutePath),
+        AddData(inputData, ("u1", 10L, 1L)),
+        CheckLastBatch(("u1", 10L, 1L)),
+        StopStream
+      )
+
+      testStream(totals.select($"uid", $"fee", $"amount"), Update)(
+        StartStream(checkpointLocation = dir.getAbsolutePath),
+        AddData(inputData, ("u1", 7L, 2L)),
+        ExpectFailure[StateStoreValueSchemaNotCompatible] { e =>
+          assert(e.getMessage.contains("aggregates in order"))
+        }
+      )
+    }
+  }
+
   testWithAllStateVersions("count distinct") {
     val inputData = MemoryStream[(Int, Seq[Int])]
 

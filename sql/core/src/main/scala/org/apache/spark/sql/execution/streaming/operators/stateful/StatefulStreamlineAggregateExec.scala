@@ -34,7 +34,7 @@ import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.aggregate.{BaseAggregateExec, SortAggregateExec}
 import org.apache.spark.sql.execution.metric.SQLMetric
-import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorCustomMetric, StatefulOperatorCustomSumMetric, StatefulOperatorStateInfo, StatefulOperatorsUtils, StateStoreWriter, StreamingAggregationStateManager, WatermarkSupport}
+import org.apache.spark.sql.execution.streaming.operators.stateful.{AggregationStateColumns, StatefulOperatorCustomMetric, StatefulOperatorCustomSumMetric, StatefulOperatorStateInfo, StatefulOperatorsUtils, StateStoreWriter, StreamingAggregationStateManager, WatermarkSupport}
 import org.apache.spark.sql.execution.streaming.state.{NoPrefixKeyStateEncoderSpec, StateSchemaCompatibilityChecker, StateSchemaValidationResult, StateStore, StateStoreColFamilySchema, StateStoreOps}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.OutputMode
@@ -105,8 +105,10 @@ case class StatefulStreamlineAggregateExec(
   // `mapPartitionsWithStateStore` site read these.
   private val stateKeySchema: StructType =
     WidenStatefulOpNullability.widenStateSchema(keyExpressions.toStructType)
-  private val stateValueSchema: StructType =
-    WidenStatefulOpNullability.widenStateSchema(stateManager.getStateValueSchema)
+  private val stateValueSchema: StructType = AggregationStateColumns.withAggregates(
+    WidenStatefulOpNullability.widenStateSchema(stateManager.getStateValueSchema),
+    if (stateFormatVersion == 1) child.output else child.output.diff(keyExpressions),
+    aggregateExpressions)
 
   private val incrementalCleanupFactor = session.sessionState.conf.getConf(
     SQLConf.STREAMING_STATE_INCREMENTAL_CLEANUP_FACTOR)
@@ -119,7 +121,8 @@ case class StatefulStreamlineAggregateExec(
     val newStateSchema = List(StateStoreColFamilySchema(StateStore.DEFAULT_COL_FAMILY_NAME,
       0, stateKeySchema, 0, stateValueSchema))
     List(StateSchemaCompatibilityChecker.validateAndMaybeEvolveStateSchema(getStateInfo,
-      hadoopConf, newStateSchema, session.sessionState, stateSchemaVersion))
+      hadoopConf, newStateSchema, session.sessionState, stateSchemaVersion,
+      valueSchemaValidator = Some(AggregationStateColumns.checkSameOrder _)))
   }
 
   override protected def doExecute(): RDD[InternalRow] = {
