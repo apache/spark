@@ -403,7 +403,7 @@ public class CollationAwareUTF8String {
   private static UTF8String toUpperCaseSlow(final UTF8String target) {
     // Note: In order to achieve the desired behavior, we use the ICU UCharacter class to
     // convert the string to uppercase, which only accepts a Java strings as input.
-    return UTF8String.fromString(UCharacter.toUpperCase(target.toValidString()));
+    return UTF8String.fromString(UCharacter.toUpperCase(ULocale.ROOT, target.toValidString()));
   }
 
   /**
@@ -439,7 +439,7 @@ public class CollationAwareUTF8String {
   private static UTF8String toLowerCaseSlow(final UTF8String target) {
     // Note: In order to achieve the desired behavior, we use the ICU UCharacter class to
     // convert the string to lowercase, which only accepts a Java strings as input.
-    return UTF8String.fromString(UCharacter.toLowerCase(target.toValidString()));
+    return UTF8String.fromString(UCharacter.toLowerCase(ULocale.ROOT, target.toValidString()));
   }
 
   /**
