@@ -324,6 +324,20 @@ case class StreamingSymmetricHashJoinExec(
   val nullLeft = new GenericInternalRow(left.output.map(_.withNullability(true)).length)
   val nullRight = new GenericInternalRow(right.output.map(_.withNullability(true)).length)
 
+  // A filter added on restart can make a column non-nullable even though state still holds
+  // nulls. Bind state values and the two-sided predicate (also for left semi joins) using the
+  // execution setting pinned in the offset log, independently of the reported output schema.
+  // TODO(SPARK-63373): Checkpoints with widening pinned off, including queries started before
+  // 4.3.0, still use the current child nullability when reading stored rows.
+  private val (leftStateAttributes, rightStateAttributes) = {
+    if (WidenStatefulOpNullability.isEnabled) {
+      (left.output.map(WidenStatefulOpNullability.deepWidenAttribute),
+        right.output.map(WidenStatefulOpNullability.deepWidenAttribute))
+    } else {
+      (left.output, right.output)
+    }
+  }
+
   override def requiredChildDistribution: Seq[Distribution] =
     StatefulOpClusteredDistribution(leftKeys, getStateInfo.numPartitions) ::
       StatefulOpClusteredDistribution(rightKeys, getStateInfo.numPartitions) :: Nil
@@ -846,7 +860,7 @@ case class StreamingSymmetricHashJoinExec(
     val checkpointIds = SymmetricHashJoinStateManager.getStateStoreCheckpointIds(
       partitionId, stateInfo.get.stateStoreCkptIds, useVirtualColumnFamilies)
 
-    val inputSchema = left.output ++ right.output
+    val inputSchema = leftStateAttributes ++ rightStateAttributes
     val postJoinFilter =
       Predicate.create(condition.bothSides.getOrElse(Literal(true)), inputSchema).eval _
     // Create left and right side hash joiners and store in the joiner manager.
@@ -1136,7 +1150,8 @@ case class StreamingSymmetricHashJoinExec(
 
     private val joinStateManager = SymmetricHashJoinStateManager(
       joinSide = joinSide,
-      inputValueAttributes = inputAttributes,
+      inputValueAttributes =
+        if (joinSide == LeftSide) leftStateAttributes else rightStateAttributes,
       joinKeys = joinKeys,
       stateInfo = stateInfo,
       storeConf = storeConf,
