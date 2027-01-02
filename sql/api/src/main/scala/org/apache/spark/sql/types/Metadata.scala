@@ -95,14 +95,18 @@ sealed class Metadata private[types] (private[types] val map: Map[String, Any])
     if (keysToRemove.isEmpty) {
       this
     } else {
-      new Metadata(this.map -- keysToRemove)
+      val result = new Metadata(this.map -- keysToRemove)
+      if (runtimeMap != null) result.setRuntimeMap(runtimeMap -- keysToRemove)
+      result
     }
   }
 
   /** Return a copy with a key removed */
   def withKeyRemoved(keyToRemove: String): Metadata = {
     if (map.contains(keyToRemove)) {
-      new Metadata(map - keyToRemove)
+      val result = new Metadata(map - keyToRemove)
+      if (runtimeMap != null) result.setRuntimeMap(runtimeMap - keyToRemove)
+      result
     } else {
       this
     }

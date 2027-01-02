@@ -145,6 +145,25 @@ class MetadataSuite extends SparkFunSuite {
     assert(meta1.hashCode == meta4.hashCode)
   }
 
+  test("SPARK-63072: removing a key keeps the expressions of the other keys") {
+    val meta = new MetadataBuilder()
+      .putString("key", "value")
+      .putExpression("expr", "1 + 2", Some(Add(Literal(1), Literal(2))))
+      .putExpression("other", "3", Some(Literal(3)))
+      .build()
+    for (removed <- Seq(meta.withKeyRemoved("key"), meta.withKeysRemoved(Seq("key", "other")))) {
+      assert(!removed.contains("key"))
+      assert(removed.getExpression[Expression]("expr") ==
+        ("1 + 2", Some(Add(Literal(1), Literal(2)))))
+    }
+    val withoutExpr = meta.withKeyRemoved("expr")
+    assert(!withoutExpr.contains("expr"))
+    assert(withoutExpr.getExpression[Expression]("other") == ("3", Some(Literal(3))))
+    // The removed key's expression does not come back when the key is added again.
+    val readded = new MetadataBuilder().withMetadata(withoutExpr).putString("expr", "4").build()
+    assert(readded.getExpression[Expression]("expr") == ("4", None))
+  }
+
   private def checkMetadataExpressions(serializer: SerializerInstance): Unit = {
     val meta = new MetadataBuilder()
       .putString("key", "value")
