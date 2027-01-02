@@ -23,7 +23,8 @@ trait BaseCoreExecutionTest extends ExecutionTest {
   import testImplicits._
 
   /**
-   * Materializes the given graph using the provided context.
+   * Materializes the given graph using the provided context, after the declared format check that
+   * `PipelineExecution.startPipeline` runs before it materializes.
    * If no context is provided, a default context is created.
    */
   protected def materializeGraph(
@@ -34,6 +35,7 @@ trait BaseCoreExecutionTest extends ExecutionTest {
     val contextToUse = contextOpt.getOrElse(
       TestPipelineUpdateContext(spark = spark, unresolvedGraph = graph, storageRoot = storageRoot)
     )
+    DatasetManager.validateDeclaredFormats(graph, contextToUse)
     DatasetManager.materializeDatasets(graph, contextToUse)
   }
 }
